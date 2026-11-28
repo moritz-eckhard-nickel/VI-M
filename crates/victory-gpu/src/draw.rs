@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
+/// äººè„¸é‡å®šä½è®¡ç®— CS_DefragHeap_ComputeRelocations çš„è°ƒåº¦ç»Ÿè®¡ã€‚
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
 /// and indirect dispatches whose group count is not known here.
 static DEFRAG_DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -689,14 +689,14 @@ pub(crate) struct State {
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
     host_rests: u64,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
+    /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
+    /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<
@@ -715,13 +715,13 @@ pub(crate) struct State {
     /// go when the dynamic slots are given back.
     shared: Vec<(usize, u64, u32)>,
     /// Root views the list bound at a 256-aligned address (root SRVs, CBVs
-    /// not copied to scratch): (address, SRV) → list epoch, count of buffer
+    /// not copied to scratch): (address, SRV) â†’ list epoch, count of buffer
     /// changes, GPU address, bytes. The same view again before either
     /// moves finds the same copy and asks the refresh the list already
     /// holds, so it is bound without looking (`VICTORY_ROOT_SAME`).
     root_views: std::collections::HashMap<(u64, u64), (u64, u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The tails of host copies the list's root SRV tables asked to be
-    /// brought up to date: host copy → list epoch, lowest address asked.
+    /// brought up to date: host copy â†’ list epoch, lowest address asked.
     /// A tail runs to the copy's end, so a later ask from at or above that
     /// address is already covered and one below it needs only the bytes up
     /// to it. Forgotten when the epoch moves (it moves at every title
@@ -4346,6 +4346,19 @@ impl State {
                     };
                     tells.tell(index, write, match next {
                         Some((wait, looks)) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
+                        // A texture whose pages the title also has at other
+                        // addresses: what it writes there is told of there
+                        // alone, so it is looked at for good
+                        // ([`recheck_aliased`]).
+                        None if recheck_aliased()
+                            && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize).is_empty() =>
+                        {
+                            let n = ALIASED_RECHECKS.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_power_of_two() {
+                                tracing::info!(n, "aliased textures kept being looked at (VICTORY_RECHECK_ALIASED)");
+                            }
+                            Told::Recheck(frame + recheck_aliased_frames(), (at, len), print, looks, uploaded)
+                        }
                         None => Told::Done(None),
                     });
                     continue;
@@ -4358,7 +4371,7 @@ impl State {
                     painted_at(at);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                if n < 2000 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -7384,6 +7397,34 @@ impl FreshTable {
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
+
+/// `VICTORY_RECHECK_ALIASED=1`: a texture whose memory pages are also mapped at
+/// other addresses keeps being looked at every [`recheck_aliased_frames`]
+/// after its five looks ([`RECHECK_FRAMES`]), not left as it was. The title
+/// writes such textures through the other address (streamed or painted in
+/// later), and a mapping or write is told of at the address it happens at
+/// alone: the host copy kept stale or empty contents for the rest of the run
+/// (black passers-by's faces and walls; every "changed after its upload"
+/// texture logged had blocks shown elsewhere, rtx-2080 runs of 2026-11-28).
+fn recheck_aliased() -> bool {
+    crate::asked_for!("VICTORY_RECHECK_ALIASED")
+}
+
+/// The frames between those looks (`VICTORY_RECHECK_ALIASED_FRAMES`, default
+/// 200: run 27, the diner's faces and walls right; 400 left the face red, run
+/// 26; 120 doubled the preparing and the title crashed, run 25).
+fn recheck_aliased_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_RECHECK_ALIASED_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map_or(200, |n: u64| n.clamp(30, 100_000))
+    })
+}
+
+/// Looks scheduled past the five by [`recheck_aliased`].
+pub(crate) static ALIASED_RECHECKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a table made afresh with no constant views in it is used as it
 /// is by the frame's other lists that ask for the same one
