@@ -773,30 +773,52 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("mesh", shaders, &e, &dxils);
                     // A mesh pipeline is refused with E_OUTOFMEMORY while an
                     // upload burst holds the card's budget, and the draw then
                     // stays dropped for the rest of the run (#2464). Give idle
                     // texture memory back and ask again a few times before
                     // giving up.
-                    if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY {
-                        return None;
-                    }
+                    use windows::Win32::Foundation::E_OUTOFMEMORY;
+                    let out_of_memory = |made: &windows::core::Result<_>| made.as_ref().is_err_and(|e| e.code() == E_OUTOFMEMORY);
                     let mut made = Err(e);
-                    for wait in 1..=4u64 {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        crate::resource::let_go_idle();
-                        crate::host::trim_spare_chunks();
-                        made = mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name);
-                        if made.is_ok() {
-                            tracing::info!(?shaders, wait, "host mesh pipeline after making room");
-                            break;
+                    if out_of_memory(&made) {
+                        // One worker makes room at a time: the sweep that runs
+                        // before a submission is held to once a second
+                        // (`host::sweep`), this one is not, and several
+                        // workers refused in the same burst would each walk
+                        // the texture table four times. The others only ask
+                        // again.
+                        static MAKING_ROOM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                        for wait in 1..=4u64 {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            let room = match MAKING_ROOM.try_lock() {
+                                Ok(guard) => Some(guard),
+                                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                                Err(std::sync::TryLockError::WouldBlock) => None,
+                            };
+                            if room.is_some() {
+                                crate::resource::let_go_idle();
+                                crate::host::trim_spare_chunks();
+                            }
+                            drop(room);
+                            made = mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name);
+                            if made.is_ok() {
+                                tracing::info!(?shaders, wait, "host mesh pipeline after making room");
+                                break;
+                            }
+                            if !out_of_memory(&made) {
+                                break;
+                            }
                         }
                     }
                     match made {
                         Ok(pso) => pso,
-                        Err(_) => return None,
+                        Err(e) => {
+                            // Recorded only now: one made on a retry is not a refusal.
+                            let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                            super::refused::failed("mesh", shaders, &e, &dxils);
+                            return None;
+                        }
                     }
                 }
             };
