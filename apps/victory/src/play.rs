@@ -130,6 +130,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_MARKS", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // Off (2026-11-29, moritz-low-vram): with small copies of #2493 on, an RTX 2080 SUPER
+    // 8 GB run ended two minutes in with "a host command list did not close" (0x80070057)
+    // after 19,294 small copies of which none grew; `--set VICTORY_SMALL_WHEN_FULL=1` again.
+    ("VICTORY_SMALL_WHEN_FULL", "0"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
