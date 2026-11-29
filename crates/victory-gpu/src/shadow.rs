@@ -879,7 +879,15 @@ fn window_fits_in_vram(
     } else {
         used
     };
-    effective.saturating_add(size) <= line.min(room_line)
+    // The texture line itself is still weighed by the card's real use, as
+    // `resource::card_copy_fits` weighed it before: a window is an allocation
+    // of its own and cannot go into a hole of a texture block, so that free
+    // space is room only against the windows' own, lower line. Credited
+    // against `room_line` too, windows could take the card to its budget
+    // less 256 MiB, into the room left for render targets, the upload queue
+    // and DLSS's scratch, which on an 8 GB card is what went over budget
+    // (#971, RTX 3070).
+    effective.saturating_add(size) <= line.min(room_line) && used.saturating_add(size) <= room_line
 }
 
 /// [`window_card_for`] in the card's own memory.
@@ -9740,6 +9748,14 @@ mod window_tests {
         assert!(!window_fits_in_vram(budget, 13300 * MIB, 0, 16 * MIB, line, room_line));
         // Within 256 MiB of `budget`, free space in texture blocks is not credited.
         assert!(!window_fits_in_vram(budget, 15000 * MIB, 3000 * MIB, 16 * MIB, room_line, room_line));
+        // An 8 GB card (budget 7,400 MiB, texture line 6,660 MiB): the card's
+        // real use past the texture line refuses a window, whatever lies free
+        // in texture blocks (`resource::card_copy_fits`, #971).
+        let (budget, line, room_line) = (7400 * MIB, 6000 * MIB, 6660 * MIB);
+        assert!(!window_fits_in_vram(budget, 6700 * MIB, 900 * MIB, 16 * MIB, line, room_line));
+        // Under it, the free space is credited against the windows' own line.
+        assert!(window_fits_in_vram(budget, 6400 * MIB, 900 * MIB, 16 * MIB, line, room_line));
+        assert!(!window_fits_in_vram(budget, 6400 * MIB, 0, 16 * MIB, line, room_line));
     }
 
     /// An ask that may take any window takes the longest that holds all of
