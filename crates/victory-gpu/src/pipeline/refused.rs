@@ -43,7 +43,7 @@ impl PipelineStage {
             return;
         }
         let groups = crate::host::made_host().and_then(|h| h.video_memory_groups());
-        let private = crate::compilemem::process_memory().private;
+        let private = crate::compilemem::process_memory().private.unwrap_or(0);
         tracing::warn!(
             stage = ?self, operation,
             local_usage_bytes = groups.map(|g| g[0][1]), local_budget_bytes = groups.map(|g| g[0][0]),

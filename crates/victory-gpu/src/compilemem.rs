@@ -302,12 +302,12 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
 
 /// The process's memory: private bytes (committed, ours alone) and the
 /// working set.
-struct Process {
-    private: Option<u64>,
+pub(crate) struct Process {
+    pub(crate) private: Option<u64>,
     working: u64,
 }
 
-fn process_memory() -> Process {
+pub(crate) fn process_memory() -> Process {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
