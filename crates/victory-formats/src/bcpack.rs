@@ -1940,8 +1940,10 @@ mod tests {
                             bits: [r.u8(), r.u8()],
                             ..Default::default()
                         };
-                        r.u16();
-                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        // As `Tables::parse` reads them since f9de61c5 (Microsoft's
+                        // decoder): all 32 slots in order, the word after the widths
+                        // included as pixel 0's index.
+                        for v in ix.ix.as_flattened_mut() {
                             *v = r.u16() as i16;
                         }
                         (ep, ix)
