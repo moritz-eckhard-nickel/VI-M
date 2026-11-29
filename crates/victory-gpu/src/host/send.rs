@@ -212,6 +212,23 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
+/// The size a submission's memory is made at, for `size` bytes with `kept`
+/// bytes kept as spares. By doubles, so that the next of about this size
+/// finds it: what submissions send differs from frame to frame. One past what
+/// is kept ([`kept`]) is never kept, so it is made at its own size (in 64 KiB
+/// steps).
+///
+/// At world load one submission sends 1 GB to just past 2 GiB, and the double
+/// of that is 4 GiB: one upload buffer of 4096 MiB or more is refused on an
+/// RTX 5090 (0x8007000E; 4095 MiB is made, test
+/// `upload_sizes_this_card_makes`), with memory to spare. It was asked for, and
+/// refused, in 13 of 27 runs of the opening: all spare buffers were let go for
+/// a second try, and the submission sent from the CPU sides.
+fn made_size(size: u64, kept: u64) -> u64 {
+    let size = size.max(8 << 20);
+    if size.next_power_of_two() > kept { size.next_multiple_of(64 << 10) } else { size.next_power_of_two() }
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -220,9 +237,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = made_size(size, kept());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -567,9 +582,26 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::{
-        COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
+        COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES, made_size,
         pack_copy_tasks, parallel_copy_work,
     };
+
+    #[test]
+    fn a_send_past_what_is_kept_is_made_at_its_own_size() {
+        const MB: u64 = 1 << 20;
+        let kept = 768 * MB;
+        // Doubles while they may be kept, from 8 MiB.
+        assert_eq!(made_size(1, kept), 8 * MB);
+        assert_eq!(made_size(100 * MB, kept), 128 * MB);
+        assert_eq!(made_size(512 * MB, kept), 512 * MB);
+        // Past that, its own size in 64 KiB steps: not 1 GiB, and not the
+        // 4 GiB that one upload buffer may not be.
+        assert_eq!(made_size(600 * MB + 1, kept), 600 * MB + (64 << 10));
+        assert_eq!(made_size(2150 * MB, kept), 2150 * MB);
+        assert!(made_size((2 << 30) + 1, kept) < 4 << 30);
+        // A small host keeps less.
+        assert_eq!(made_size(200 * MB, 128 * MB), 200 * MB);
+    }
 
     #[test]
     fn parallel_copy_threshold_requires_multiple_tasks() {
@@ -703,5 +735,20 @@ mod tests {
             words
         };
         assert_eq!(actual, expected, "changed words and untouched neighbors");
+    }
+
+    /// Which single upload buffers this card makes, one at a time (each let go
+    /// before the next): `cargo test -p victory-gpu --release --lib --
+    /// --ignored upload_sizes_this_card_makes --nocapture`.
+    #[test]
+    #[ignore = "makes buffers of several GiB"]
+    fn upload_sizes_this_card_makes() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        for mib in [1024u64, 2048, 3072, 4032, 4095, 4096, 4097, 5120] {
+            let made = host.make_upload_buffer(mib << 20).map(|_| ());
+            println!("one upload buffer of {mib} MiB: {made:?}");
+        }
     }
 }
