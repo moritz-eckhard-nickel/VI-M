@@ -121,6 +121,12 @@ Revert-Commit: `9351d276`, Begründung steht ausführlich in der Commit-Message.
   `crates/victory-gpu/src/copystat.rs:1349-1352` (`mb` fehlt) und
   `crates/victory-gpu/src/host.rs:9228-9281` (`SubmissionTiming`). CI-Gate 2 ist damit
   auch rot, und `victory-gpu` wird unter `--all-features` nicht vollständig geprüft.
+- `cargo xtask policy` (ganzer Baum, Teil von `cargo test` über
+  `repository_passes_policy`) meldet auf `main` schon einen Verstoß:
+  `crates/victory-loader/src/heap_sites/frame_users.rs: 2022 hex digits in one run`
+  (seit Upstream-Commit `28403581`). Dieser Branch ändert `victory-loader` nicht;
+  `cargo xtask policy --staged` für die eigenen Dateien ist ok. Der Test
+  `repository_passes_policy` wird deshalb auf Windows wohl auch fehlschlagen.
 
 ## Was geprüft ist (Linux, Cross-Build `x86_64-pc-windows-msvc`)
 
