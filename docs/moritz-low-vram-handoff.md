@@ -19,7 +19,7 @@ Bilder oder die 0,2 FPS besser werden, ist offen.
 | Basis | upstream `main` = origin `main` = `f889bb07` (Fork hatte keine eigenen Änderungen) |
 | Backup | `backup/main-before-moritz-low-vram-2026-11-29` = `f889bb07` |
 | Integration | `moritz-low-vram` (dieser Branch) |
-| `main` des Forks | **unverändert, wird nicht angefasst**: gepusht wird nur `moritz-low-vram`, nie `main` (Ansage 2026-11-29) |
+| `main` des Forks | folgt `moritz-low-vram` (Ansage 2026-11-29 abends: Push in den Fork immer okay, auch `main`; nie ins Upstream-Repo, keine PRs dort) |
 
 Upstream als read-only Remote einrichten:
 
@@ -199,12 +199,110 @@ Toolchain: rustup 1.29.3 (winget `Rustlang.Rustup`), Rust 1.98.1, VS Build Tools
 - Spieltest gestartet 2026-11-29 21:09, Profil stable, mit Preload. Log:
   `%LOCALAPPDATA%\victory\logs\victory-nvidia-play-20261129-200915-26980.log`.
 
+## Runde 2, 2026-11-29 abends: Upstream-PRs für 8-GB-Karten
+
+**Spieltest Runde 1** (Nutzer, stable ab 21:09 und performance ab 21:25): "läuft massiv
+besser". Cutscene vorher 2 FPS mit toten Texturen, jetzt 10 FPS mit guten Texturen; im
+Spiel 3 FPS, im Startraum bis 10 FPS.
+
+**Logs der beiden Läufe** (`victory-nvidia-play-20261129-200915-26980.log`, `-202535-13960.log`):
+
+- Karte über Budget: 6.929–6.934 MB belegt bei 6.732–6.797 MB Budget (Texturblöcke 3.776 MB,
+  Render-Targets und geschriebene Texturen 1.383 MB, Kopien von Titel-Puffern 700 MB).
+- `pipeline failures: 115 host pipelines failed (4 compute, 6 graphics, 105 mesh 0x8007000e)`,
+  `retried=0`: die Draws dieser Pipelines fehlen.
+- Memory Guard: `a compile is put off ... free_commit_mb=632 reason="the commit left would fall
+  under its floor"` (Floor 4.096 MB).
+- Lock der Textur-Queue: 914 ms Wartezeit in 5 s.
+- Die Auslagerungsdatei ist **system-verwaltet und aktuell 6,5 GB** (nicht 110 GB wie oben
+  angenommen), Commit-Limit 38,2 GB bei 32 GB RAM. CPU i5-10400F.
+
+**Vorgehen**: alle 593 offenen PRs (API, Stand ca. 21:30) nach Titel gesichtet, 68
+Kandidaten per `git fetch upstream refs/pull/N/head` geholt, mit `git merge-tree` gegen den
+Branch auf Konflikte geprüft, Beschreibungen gelesen, die Diffs der aufgenommenen reviewt.
+Maßstab des Nutzers: FPS zuerst, aber keine neuen Bildfehler, kein Raytracing nötig. Was
+Upstream in `play.rs` wegen Flackern ausgeschaltet hat (`VICTORY_SAMPLED_EVICT=0`,
+`VICTORY_LEVELS_ON_DEMAND=0`, `VICTORY_POOL_SMALL=0`), bleibt aus.
+
+Upstream `main` `cec481f4` eingemergt (`d49d211f`: F1 SAVE AND CLOSE GAME; Wave64-Compute
+zuerst gefaltet, gegen flackerndes Laub bei leerem Shader-Cache).
+
+Aufgenommen, je ein `--no-ff`-Merge (Konflikte nur Nachbarschaft, aufgelöst):
+
+| PR | Warum | Konflikt |
+|---|---|---|
+| #2392 memguard zählt Wachstum der Auslagerungsdatei | genau der Log-Befund oben | – |
+| #2743 verschobener Compile ist keine abgelehnte Pipeline | falsche Zählung, F2-Hinweis | – |
+| #2616 wegen Speicher abgelehnte Pipeline wird bis 3× neu versucht | die 115 fehlenden Pipelines | `make.rs` mit #2886 (`put_off`/`STARVED_AFTER`): beides behalten |
+| #3125 Speicherlage beim ersten OOM je Stufe | Diagnose | `refused.rs`: zwei Testmodule, beide behalten |
+| #2411 BC7-Mip-Offsets, Packed-RGB | Texturfehler | – |
+| #2412 Teil-Readback ohne Nachbarpixel | Texturfehler | – |
+| #2413 Sichtbarkeit erst nach verbrauchtem Readback | verfrühte Eviction | – |
+| #2347 erster Upload erst nach Zulassung angerechnet | Textur-Admission | – |
+| #2349 Textur nach kurzem E_OUTOFMEMORY später gebaut | "tote Texturen" | `resource.rs`: zwei Tests, beide behalten |
+| #2724 Eviction prüft den ganzen Backing-Bereich | nur Sweeps über ausgemappten Speicher | – |
+| #2877 belegter Slot nicht geräumt; 5-s-`VirtualQuery`-Scan in Release aus | Korrektheit, Ruckler | – |
+| #2240 ungenutzte Detile-Puffer gehen bei voller Karte zurück | bis 256 MB VRAM | – |
+| #1911 Series S: 1.536 statt 3.072 MB für Render-Targets | VRAM für Texturen | – |
+| #2770 Depth-Twin nur bei schreibendem Depth-State; Held-Bit statt Map-Lookup | CPU, Lock | – |
+| #2549 Textur-Sweep begrenzt (8.192 / 4 ms), leere Slot-Eviction pausiert | CPU-Spitzen | – |
+
+Von **#1944** (Draft) nur die Residency-Priorität, per `cherry-pick -x`: `3ad4c561`
+(`4672bb24`), `68d12228` (`b2a9c52e`), `098e947c` (`03293907`, ohne `docs/8gb-cards.md`),
+`5eeaea35` (`8fcd44bd`). Render-Targets, Depth und UAVs auf der Karte bekommen
+`D3D12_RESIDENCY_PRIORITY_HIGH`, ab 24 GiB RAM standardmäßig. Nur ein Hinweis an Windows,
+gemessen 3,4 → 14,9 FPS auf einer 4060 Ti 8 GB. Nicht übernommen: `64cfada3` (keine ersten
+Uploads über Budget), denn damit blieben neue Texturen grau/schwarz.
+
+**Fix E**, `b5642ada` (zu #2616): das OOM-Flag ist pro Thread (`thread_local`, wie
+`memguard::DEFERRED`) und wird vor jedem Build gelöscht. Global hat ein Pipeline-Worker die
+Ablehnung eines anderen geschluckt.
+
+**Tests Runde 2** (`cargo test --workspace --locked --no-fail-fast`, nativ, auf `b5642ada`):
+2.211 grün, 3 rot, 81 ignoriert; `victory-shader` 466 von 467 (737 s). Die drei
+BC7-Orakel-Tests sind seit Fix D grün, der `card_steps`-Flake kam diesmal nicht.
+
+| Test | Ursache | Stand |
+|---|---|---|
+| `victory-shader` `emit::cost::tests::every_rewrite_has_a_switch_in_the_fingerprint` | alte Ausgabe des `victory-shader`-Build-Skripts in `target\debug`: Quell-Hash = FNV-Startwert, also keine Datei gelesen. Das Skript nimmt `env!("CARGO_MANIFEST_DIR")` zur Compile-Zeit und war im inzwischen gelöschten Vergleichs-Worktree gebaut (gemeinsamer `target`) | nach `cargo clean -p victory-shader` grün |
+| `victory-gpu` `shader_cache::tests::every_switch_of_the_translator_is_in_the_key` | im Lauf dieselbe leere Liste; danach `VICTORY_SCALAR_SPLITS is not read by the translator any more` | rot wie auf upstream `main` (bekannt) |
+| `xtask` `policy::tests::repository_passes_policy` | `frame_users.rs`, 2022 Hex-Ziffern | rot (bekannt) |
+
+Die Release-Ausgabe des Build-Skripts hatte den echten Hash; `victory.exe` ist davon nicht
+betroffen. Für später: einen Worktree mit eigenem `--target-dir` bauen.
+
+Clippy (`--workspace --all-targets --locked`, ohne `-D`): Exit 0, 34 verschiedene Warnungen,
+alle auf Zeilen aus upstream `main` (`git blame` gegen `cec481f4`); bei den Dead-Code-Warnungen
+ist die Zahl der Verwendungen gleich wie upstream, kein Merge hat einen Aufruf verloren.
+
+**Bewusst nicht**:
+
+| PR | Warum nicht |
+|---|---|
+| #3128, #3127, #3124, #3129 (Sampled Eviction) | `VICTORY_SAMPLED_EVICT` ist wegen Laub-Flackern aus; #3128 schaltet es bis 10 GB an |
+| #2608 | ändert Readback-Timing und Prioritäten, überschneidet sich mit #2413 |
+| #2361 | gibt Slots toter Render-Targets frei, die noch gesampelt werden könnten |
+| #1998 | alte Basis; ausgelagerte Arenas lägen über PCIe im PC-RAM |
+| #3138 | AMD-Megaport (2.797 Zeilen), mehrere Schalter standardmäßig an, auf NVIDIA ungetestet |
+| #2986, #2600 | betreffen `VICTORY_LEVELS_ON_DEMAND=1`, das `play` ausschaltet |
+| #2923 | `PORT_CONSTANTS` hat bei uns 0 Regionen in place, also keine Wirkung |
+| #2657, #2671, #2717, #2234 | für PCs mit 16–24 GB RAM |
+| #2493, #2747, #2338, #3070, #2697, #2776 | groß oder nur opt-in; später einzeln testbar |
+| #3061 | Testfixes; Konflikte mit Fix D und `shader_cache.rs` |
+| #2591, #2633, #2173, #2486, #1472, #3078 u. a. | doppelt zu Aufgenommenem, Konflikte oder für mehr RAM |
+
+**Startskripte**: dazu `moritz-start-framegen.ps1`/`.cmd` (Series S, DLSS Performance,
+`--framegen 2 --fg-type dlss`, MFG Unlocker). Ehrlicher Hinweis im Skript: unter ~30 echten
+FPS bringt Frame Generation wenig und kostet 1,5–2 GB VRAM.
+
 ## Was noch fehlt
 
-1. Spieltest stable auswerten, dann performance; Logs aus `%LOCALAPPDATA%\victory\logs`.
-2. Clippy nativ (`cargo clippy --workspace --all-targets --locked`), Zahl mit der Tabelle oben vergleichen.
-3. `main` des Forks bleibt, wie es ist: kein Merge, kein Push dorthin. Neue Stände nur auf
-   `moritz-low-vram` (kein Force-Push).
+1. Spieltest von Runde 2 (performance zuerst), Logs aus `%LOCALAPPDATA%\victory\logs`.
+2. Auslagerungsdatei: das muss der Nutzer selbst umstellen, siehe Startskripte/Antwort.
+3. Kandidaten für eine Runde 3 einzeln testen: #2493 (`VICTORY_SMALL_WHEN_FULL`),
+   #2747 (`VICTORY_COARSE_AT_PRESSURE=1`), #2338 (`VICTORY_DETILE_LEASE=1`), #3070.
+4. Pushen in den Fork ist immer erlaubt, `main` eingeschlossen (Ansage 2026-11-29 abends).
+   Ins Upstream-Repo nie pushen, keine PRs dort, außer der Nutzer sagt es. Kein Force-Push.
 
 ## Weitermachen auf dem Windows-PC
 
@@ -224,8 +322,9 @@ Get-FileHash .\target\release\victory.exe -Algorithm SHA256
 ```
 
 Danach `moritz-build` anlegen (außerhalb des Spielordners, z. B. neben dem Repo) und
-`target\release\victory.exe` hineinkopieren. **Nicht** in `E:\gta6\gta6` kopieren:
-dort liegende `victory.exe`, Saves und Caches bleiben unangetastet. Saves, Caches,
+`target\release\victory.exe` hineinkopieren. Der Nutzer will `victory.exe` und die
+Startskripte auch in `E:\gta6\gta6` haben (dort startet er), also nach grünen Tests dorthin
+kopieren, wenn das Spiel nicht läuft. Saves, Caches,
 Settings und NVIDIAs DLSS-Dateien liegen unter `%LOCALAPPDATA%\victory` und werden von
 jeder `victory.exe` gemeinsam genutzt; `VICTORY_HOME` deshalb **nicht** umbiegen.
 
