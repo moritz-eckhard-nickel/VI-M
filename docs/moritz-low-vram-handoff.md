@@ -19,7 +19,7 @@ Bilder oder die 0,2 FPS besser werden, ist offen.
 | Basis | upstream `main` = origin `main` = `f889bb07` (Fork hatte keine eigenen Änderungen) |
 | Backup | `backup/main-before-moritz-low-vram-2026-11-29` = `f889bb07` |
 | Integration | `moritz-low-vram` (dieser Branch) |
-| `main` des Forks | **unverändert**: erst nach erfolgreichem Build und Test mergen (kein Force-Push) |
+| `main` des Forks | **unverändert, wird nicht angefasst**: gepusht wird nur `moritz-low-vram`, nie `main` (Ansage 2026-11-29) |
 
 Upstream als read-only Remote einrichten:
 
@@ -158,15 +158,53 @@ Die Menge der Warnungen (Datei und Meldung) ist in jedem Schritt dieselbe wie au
 Tests mit. **Ausgeführt** wurden die Tests noch nicht (der Test-Lauf unter Wine wurde
 abgebrochen); das gehört auf den Windows-PC.
 
+## Windows-Lauf 2026-11-29 (nativ, auf dem Spiele-PC)
+
+Toolchain: rustup 1.29.3 (winget `Rustlang.Rustup`), Rust 1.98.1, VS Build Tools 2026
+(MSVC 14.50.35717), Windows SDK 10.0.26100.0. Upstream als read-only Remote eingerichtet.
+
+- Release-Build von `00a69856`: **ok**, 2 min 34 s. `victory.exe --help` und
+  `play --help`: ok. SHA-256 `e6bfbf45ff00c5bec0d73d0b3448e900b324bf5de1b6805228090bfea5c85842`.
+- `cargo test --workspace --locked --no-fail-fast`: **2183 grün, 6 rot, 81 ignoriert**,
+  `victory-shader` 467 von 467 (787 s). Keiner der roten Tests kommt von den acht PRs oder
+  den Fixes A bis C. Gegengeprüft in einem Worktree von `f889bb07`:
+
+| Test | Ursache | auf upstream `main` |
+|---|---|---|
+| `victory-formats` `bcpack::tests::oracle_parity_*` (3) | `f9de61c5` liest BC7-Dictionary-Indizes neu (`Tables::parse`), das Test-Orakel `ref_oracle` nicht | rot (Quelltext identisch) → **Fix D** |
+| `victory-gpu` `shader_cache::tests::every_switch_of_the_translator_is_in_the_key` | `KEYED` nennt `VICTORY_SCALAR_SPLITS`, das der Translator nicht mehr liest | rot |
+| `victory-gpu` `host::card_steps::tests::places_written_after_sending_are_learned` | Flake: `late::PAGES` ist global und wird nie geleert, wiederverwendete Adressen anderer Tests | Flake (Modul-Lauf: main 1 von 4 rot, Branch 2 von 4) |
+| `xtask` `policy::tests::repository_passes_policy` | `frame_users.rs` (s. o.) | rot |
+
+  Je einmal gekippt, sonst grün: `host::menu::tests::a_change_is_saved_at_once_however_the_game_was_started`,
+  `host::card_steps::tests::shared_scratch_eliminates_flight_settle_end_to_end`.
+- **Fix D**, `8ec29cb9`: `ref_oracle` in
+  `crates/victory-formats/src/bcpack.rs` liest die 32 BC7-Index-Slots wie `Tables::parse`.
+  `cargo test -p victory-formats --lib`: 83 von 83. Nur Testcode, das gebaute `victory.exe`
+  ist davon nicht betroffen.
+- Clippy nativ: **noch nicht gelaufen**.
+- `moritz-build` liegt unter `E:\gta6\moritz-build` (`victory.exe`, `SHA256SUMS.txt`,
+  `BUILD-INFO.md`, `MERGED-PRS.md`, beide `.ps1` plus `.cmd`-Wrapper, weil die
+  ExecutionPolicy dort `.ps1` direkt nicht startet). `victory.exe` und die Skripte liegen
+  außerdem in `E:\gta6\gta6` (dort von Hand hinkopiert, die vorherige `victory.exe` ist ersetzt).
+- **Abweichung vom Plan oben**: die Skripte warnen nicht nur, sie nehmen vor jedem Start
+  `VICTORY_MENU_CONSOLE`, `_DLSS`, `_S_RES`, `_FRAMEGEN` aus `victory-settings.txt` (Sicherung
+  `victory-settings-moritz-<Zeit>.bak` daneben). Vorher standen dort `DLSS=ultraperformance`,
+  `S_RES=360`, `FRAMEGEN=6`, damit wäre keins der Profile wie beschrieben gelaufen. Das
+  F1-Menü schreibt nur Werte, die man dort ändert (`host/menu.rs`, `save`), die übrigen Zeilen
+  (`VICTORY_MFG_UNLOCKER=1`, `VICTORY_MOVIE_GATE=1`) bleiben.
+- Die Skripte hängen beim ersten Start pro Build und Profil `--preload` an (Marke unter
+  `%LOCALAPPDATA%\victory\moritz-preloaded`): `play` macht das von selbst nur mit Frame
+  Generation (`play.rs`, `warmup_mark`), und dieser Build übersetzt alle Shader neu.
+- Spieltest gestartet 2026-11-29 21:09, Profil stable, mit Preload. Log:
+  `%LOCALAPPDATA%\victory\logs\victory-nvidia-play-20261129-200915-26980.log`.
+
 ## Was noch fehlt
 
-1. Release-Build des Branch-Stands und `cargo test --workspace --locked`, **nativ auf
-   Windows** (unter Wine kehren GPU-/WARP-Tests früh zurück, prüfen also wenig).
-2. `victory.exe --help` / `victory.exe play --help` laufen lassen, SHA-256 bilden.
-3. Ordner `moritz-build` mit `victory.exe`, `SHA256SUMS.txt`, `BUILD-INFO.md`,
-   `MERGED-PRS.md`, `moritz-start-stable.ps1`, `moritz-start-performance.ps1`.
-4. Spieltest (stable, dann performance), Logs aus `%LOCALAPPDATA%\victory\logs`.
-5. Erst danach `moritz-low-vram` in `main` des Forks mergen und pushen (kein Force-Push).
+1. Spieltest stable auswerten, dann performance; Logs aus `%LOCALAPPDATA%\victory\logs`.
+2. Clippy nativ (`cargo clippy --workspace --all-targets --locked`), Zahl mit der Tabelle oben vergleichen.
+3. `main` des Forks bleibt, wie es ist: kein Merge, kein Push dorthin. Neue Stände nur auf
+   `moritz-low-vram` (kein Force-Push).
 
 ## Weitermachen auf dem Windows-PC
 
