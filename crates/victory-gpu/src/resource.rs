@@ -3921,10 +3921,16 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
+    // Over the budget, 3 s was too short once sampled eviction lets textures
+    // picked by index go (#3128): an RTX 2080 SUPER 8 GB run (2026-11-29,
+    // moritz-low-vram) let 75,867 textures (9.2 GB) go in 16 minutes and made
+    // 27,198 of them again, 1,131 within 2 s: a texture out of sight for the
+    // turn of a camera went, came back blurred and took upload time (frames of
+    // 2-3 fps). 12 s keeps what a look around shows.
     let evict_idle_ms = if over_budget {
-        3_000
+        12_000
     } else {
-        idle_ms.clamp(4_000, 15_000)
+        idle_ms.clamp(12_000, 20_000)
     };
     let cutoff = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
@@ -3975,7 +3981,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
+    // (A texture that came back is kept 30 s even over the budget: see `evict_idle_ms`.)
+    let protect_ms = if over_budget { 30_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
