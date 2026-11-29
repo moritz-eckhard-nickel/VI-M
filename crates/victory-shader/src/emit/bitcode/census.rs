@@ -189,7 +189,7 @@ impl Module {
             {
                 c.counts[0] += 1;
                 let at = match &self.insts[i as usize].op {
-                    Op::Bin(..) | Op::Cmp(..) => k("arith"),
+                    Op::Bin(..) | Op::FDivArcp(..) | Op::Cmp(..) => k("arith"),
                     Op::Cast(Cast::Bitcast, _) => k("bitcast"),
                     Op::Cast(..) => k("cast"),
                     Op::Select(..) => k("select"),
