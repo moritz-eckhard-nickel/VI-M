@@ -4553,12 +4553,16 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
-        let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        let k = self.s.m.f32(TWO_PI.to_bits());
+        if host_rdna() & super::rdna::TRIG_PLAIN != 0 {
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
+        let zero = self.s.m.f32(0);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
-        let k = self.s.m.f32(TWO_PI.to_bits());
         let angle = self.s.m.bin(c, Bin::Mul, part, k);
         let r = self.unary(if cosine { 12 } else { 13 }, angle);
         let at = if cosine { 0.25f32 } else { 0.5 };
@@ -4585,6 +4589,9 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if host_rdna() & super::rdna::LEGACY_PLAIN != 0 {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
@@ -8057,6 +8064,43 @@ impl<'a> Lower<'a> {
         // A zero stride also describes texture and empty slots. Reading
         // either as a CBV reported GPU validation error 939 in the meshlet
         // dispatch on the RTX 5060. Only a marked CBV takes that branch.
+        // The host's table of strides by heap slot tells a buffer view
+        // (not 0) from anything else, which is still read as a constant
+        // buffer; only the load that fits the slot runs.
+        // With `VICTORY_PORT_CBV=1` (`constants_raw`) and `raw_views != 0`,
+        // both buffer SRVs and CBVs in the view heap have a raw twin at
+        // `index | raw_views`, so a picked `ResourceHeap` scalar load reads
+        // unconditionally through the raw twin without touching `SLOT_STRIDES`
+        // or branching on buffer vs constant buffer.
+        let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+        if kind.is_none() && as_raw && self.is_picked_heap(&src) {
+            let h = self.handle(site, src, false, (11, 0))?;
+            if Self::wide_loads() {
+                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                for k in 0..count {
+                    let b = self.cur;
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(b, Bin::Add, addr, off);
+                    let mask = self.s.m.i8(1);
+                    let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    let r = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    let x = self.s.m.extract(b, r, 0);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            }
+            return Ok(());
+        }
         let picked = match kind {
             None => self.slot_word(src, false)?,
             Some(_) => None,
@@ -9226,6 +9270,18 @@ impl<'a> Lower<'a> {
         let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
         Ok(phi)
+    }
+
+    /// Whether `src` is a descriptor picked directly from the view heap
+    /// (`RootType::ResourceHeap`), matching [`Self::slot_word`]'s `SLOT_STRIDES` branch.
+    fn is_picked_heap(&self, src: &Source) -> bool {
+        let Source::Loaded { load, .. } = src else {
+            return false;
+        };
+        self.scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::ResourceHeap)
     }
 
     /// The bytes per element of the buffer view `src` names, if the program
