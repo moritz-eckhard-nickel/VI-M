@@ -326,6 +326,42 @@ pub(crate) fn preload(exe: &Path) {
     }
 }
 
+/// `victory preload` started by hand: puts into the environment the settings a
+/// start with these options (`victory play`'s defaults) and the F1 menu's saved
+/// choices would, where the environment has none of its own, so that what it
+/// translates is what a start asks the shader cache for. The cache keys a
+/// translation by the switches that shape it (`shader_cache.rs`, `KEYED`), and
+/// a start always sets some of them (`VICTORY_BVH_MISS`, `VICTORY_NAN_SCRUB`,
+/// `VICTORY_EARLY_DEPTH`...): a preload run by hand without them filled the
+/// cache under other keys, and the next start found none of it ("hits=0",
+/// 3,951 shaders translated in play after a full preload, 2026-11-29).
+/// The launcher's own preload ([`preload`]) runs inside a start, which has set
+/// them already (`VICTORY_MENU_FILE` says so): nothing is done then.
+pub(crate) fn settings_for_preload(o: &Play) {
+    if std::env::var_os("VICTORY_MENU_FILE").is_some() {
+        return;
+    }
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let menu = home()
+        .ok()
+        .map(|home| parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default()))
+        .unwrap_or_default();
+    let (s, series_s) = settings(o, &menu, streamline_dir(&here).as_deref());
+    let mut set = 0;
+    for (k, v) in &s {
+        if std::env::var_os(k).is_none() {
+            // SAFETY: called before the preload starts any thread of ours.
+            unsafe { std::env::set_var(k, v) };
+            set += 1;
+        }
+    }
+    println!(
+        "Preloading with the settings a start uses ({}, F1's saved choices): {set} switches set, {} kept as given.",
+        if series_s { "Series S" } else { "Series X" },
+        s.len() - set
+    );
+}
+
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
 /// `\\?\C:\x` becomes `C:\x`, and a network share's `\\?\UNC\server\share\x`
 /// (or a mapped drive's) becomes `\\server\share\x`.
