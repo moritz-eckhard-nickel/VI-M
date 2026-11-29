@@ -220,10 +220,18 @@ pub(crate) fn within_asked<T>(owner: Owner, asked: u64, f: impl FnOnce() -> T) -
 }
 
 fn scoped<T>(now: Option<(Owner, Option<u64>)>, f: impl FnOnce() -> T) -> T {
-    let before = ASKER.with(|a| a.replace(now));
-    let out = f();
-    ASKER.with(|a| a.set(before));
-    out
+    // Put back on drop, also when `f` panics: the pipeline workers catch a
+    // build's panic and go on on the same thread (as the translator's
+    // switches, #2917), and a scope left set would count everything made
+    // there after it for this owner.
+    struct Back(Option<(Owner, Option<u64>)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ASKER.with(|a| a.set(self.0));
+        }
+    }
+    let _back = Back(ASKER.with(|a| a.replace(now)));
+    f()
 }
 
 /// The bytes the title asked for, if the scope named them and is for `owner`.
@@ -588,6 +596,15 @@ mod tests {
             within(Owner::Windows, || assert_eq!(scoped_or(Owner::SharedBuffers), Owner::Windows));
             assert_eq!(scoped_or(Owner::SharedBuffers), Owner::TitleCopies);
         });
+        assert_eq!(scoped_or(Owner::SharedBuffers), Owner::SharedBuffers);
+    }
+
+    /// A scope that panics gives the one before it back (the pipeline
+    /// workers catch a build's panic and go on on the same thread).
+    #[test]
+    fn the_asker_is_put_back_when_its_scope_panics() {
+        let caught = std::panic::catch_unwind(|| within(Owner::Windows, || panic!("a build")));
+        assert!(caught.is_err());
         assert_eq!(scoped_or(Owner::SharedBuffers), Owner::SharedBuffers);
     }
 
