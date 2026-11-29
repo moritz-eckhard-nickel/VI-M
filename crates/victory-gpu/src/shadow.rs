@@ -834,8 +834,25 @@ fn window_mapped_most() -> u64 {
         } else {
             0
         };
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
+        match std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(mb) => mb << 20,
+            None => window_mapped_unset(unset << 20, host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget)),
+        }
     })
+}
+
+/// [`window_mapped_most`] when `VICTORY_WINDOWS_BAR_MB` is not set: `unset`, but never
+/// more than a quarter of the card's budget. Windows are made as the world loads, while the
+/// card is still nearly empty, and keep their place: on an 8 GB card (RTX 5060, budget 7,063
+/// MB) the 4,096 MB of them left the textures 3,125 MB, the card ran 500 MB over its budget
+/// with frame generation on, and Windows moved 5.1 GB of the card's memory into the PC's, the
+/// memory this was to spare (log of 2026-11-29 19:54, v2026.11.29.03). A quarter is 1.7 GB
+/// there, about 3.7 GB on a 16 GB card, and 4,096 MB as before from about 16 GB of budget.
+fn window_mapped_unset(unset: u64, budget: Option<u64>) -> u64 {
+    match budget {
+        Some(budget) if budget > 0 => unset.min(budget / 4),
+        _ => unset,
+    }
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
@@ -10561,3 +10578,22 @@ mod buffer_lookup_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+#[cfg(test)]
+mod window_mapped_tests {
+    use super::window_mapped_unset;
+
+    #[test]
+    fn mapped_windows_take_at_most_a_quarter_of_a_small_card() {
+        const MB: u64 = 1 << 20;
+        // RTX 5060 8 GB: budget 7,063 MB, so a quarter instead of 4,096 MB.
+        assert_eq!(window_mapped_unset(4096 * MB, Some(7063 * MB)), 7063 * MB / 4);
+        // A 16 GB card (budget about 15 GB): a little under 4,096 MB.
+        assert_eq!(window_mapped_unset(4096 * MB, Some(15_000 * MB)), 3750 * MB);
+        // A budget of 20 GB: 4,096 MB as before (a quarter is more).
+        assert_eq!(window_mapped_unset(4096 * MB, Some(20_000 * MB)), 4096 * MB);
+        // Unknown budget, or off: as before.
+        assert_eq!(window_mapped_unset(4096 * MB, None), 4096 * MB);
+        assert_eq!(window_mapped_unset(0, Some(7063 * MB)), 0);
+    }
+}
