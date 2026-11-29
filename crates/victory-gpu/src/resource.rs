@@ -3498,6 +3498,13 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    // Looks that let nothing go wait longer and longer ([`SweepBackoff`]).
+    let used_now = memory.map_or(0, |[_, used, ..]| used);
+    let look_at = crate::host::now_ms();
+    if flush == 0 && sweep_backoff_on() && SWEEP_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).skip(look_at, used_now) {
+        SWEEP_BACKOFF_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
@@ -3814,6 +3821,7 @@ pub(crate) fn let_go_idle() {
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    SWEEP_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).looked(look_at, used_now, went + slot_went);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();
@@ -3847,6 +3855,56 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// When [`let_go_idle`] looks next. Each look walks every texture of the title (over
+/// 100,000 in play) twice, the second time with slot eviction (`slot_evict`), locking each
+/// candidate's copy and asking its interface for references, on the submitting thread: 17.4 ms
+/// a look on average and 34.7 at most in a night scene on a Ryzen 5 5500X3D (not counting
+/// `slot_evict`), once a second, for nothing: the session let no texture go by either part
+/// ("0 textures (0 MB)" since the start; of 29,662 idle-looking textures 24,591 shown by slots
+/// shaders pick by index). So a look that lets nothing go has the next one wait 2 s, then 4,
+/// then 8 at most; one that lets something go, a flush (F7, F8), or the card's use grown by
+/// [`SWEEP_BACKOFF_GROWTH`] since the last look brings the next one back to the next second.
+/// `VICTORY_SWEEP_BACKOFF=0`: every second, as before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SweepBackoff {
+    /// Looks in a row that let nothing go (at most 3).
+    fruitless: u32,
+    /// Not before this (`crate::host::now_ms`).
+    next_ms: u64,
+    /// The card's use at the last look.
+    used: u64,
+}
+
+/// What the card's use may grow by before a waiting look is made at once.
+const SWEEP_BACKOFF_GROWTH: u64 = 256 << 20;
+
+impl SweepBackoff {
+    const fn new() -> Self {
+        SweepBackoff { fruitless: 0, next_ms: 0, used: 0 }
+    }
+
+    /// Whether the look at `now` is left out.
+    fn skip(&self, now: u64, used: u64) -> bool {
+        now < self.next_ms && used < self.used.saturating_add(SWEEP_BACKOFF_GROWTH)
+    }
+
+    /// A look at `now` let `went` copies go.
+    fn looked(&mut self, now: u64, used: u64, went: u64) {
+        self.fruitless = if went > 0 { 0 } else { (self.fruitless + 1).min(3) };
+        self.next_ms = if self.fruitless == 0 { 0 } else { now + (1000 << self.fruitless) };
+        self.used = used;
+    }
+}
+
+static SWEEP_BACKOFF: std::sync::Mutex<SweepBackoff> = std::sync::Mutex::new(SweepBackoff::new());
+/// Looks [`SweepBackoff`] left out, since the start.
+pub(crate) static SWEEP_BACKOFF_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sweep_backoff_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_BACKOFF").is_none_or(|v| v != "0"))
 }
 
 /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
@@ -5930,6 +5988,23 @@ mod tests {
     /// Between the lines nothing starts; over the high one eviction starts
     /// and takes the excess over the low one, a capped step at a time, until
     /// the card is under the low one.
+    #[test]
+    fn sweeps_that_let_nothing_go_wait_longer_and_come_back() {
+        let mut b = super::SweepBackoff::new();
+        assert!(!b.skip(0, 0), "the first look is made");
+        b.looked(1_000, 5 << 30, 0);
+        assert!(b.skip(2_000, 5 << 30) && !b.skip(3_000, 5 << 30), "2 s after one fruitless look");
+        b.looked(3_000, 5 << 30, 0);
+        assert!(b.skip(6_999, 5 << 30) && !b.skip(7_000, 5 << 30), "then 4 s");
+        b.looked(7_000, 5 << 30, 0);
+        b.looked(15_000, 5 << 30, 0);
+        assert_eq!(b.next_ms, 23_000, "8 s at most");
+        assert!(!b.skip(16_000, (5 << 30) + (256 << 20)), "the card's use grew: looked at once");
+        assert!(b.skip(16_000, (5 << 30) + (255 << 20)));
+        b.looked(16_000, 5 << 30, 3);
+        assert!(!b.skip(16_001, 5 << 30), "one that let some go: the next second again");
+    }
+
     #[test]
     fn slot_eviction_starts_high_and_stops_low() {
         let (budget, high, low, cap) = (1000, 85, 75, 50);
