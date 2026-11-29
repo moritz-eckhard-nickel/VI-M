@@ -2726,6 +2726,7 @@ impl State {
                 }
             }
         }
+        let _transitions = crate::list::TransitionBatch::new(&list.list);
         if !self.bind(list, p, false) {
             return None;
         }
@@ -5056,15 +5057,18 @@ impl State {
             self.zero_miss_output(list, p);
             return;
         }
-        if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            DROPS_BY[DROP_UNBOUND].fetch_add(1, Ordering::Relaxed);
-            // A stage of the structure builder that cannot be bound is a
-            // dropped stage: the others stop too.
-            if crate::pipeline::is_builder(self.pipeline as This) {
-                crate::pipeline::builder_rests("one of its dispatches could not be bound");
+        {
+            let _transitions = crate::list::TransitionBatch::new(&list.list);
+            if !self.bind(list, p, true) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                DROPS_BY[DROP_UNBOUND].fetch_add(1, Ordering::Relaxed);
+                // A stage of the structure builder that cannot be bound is a
+                // dropped stage: the others stop too.
+                if crate::pipeline::is_builder(self.pipeline as This) {
+                    crate::pipeline::builder_rests("one of its dispatches could not be bound");
+                }
+                return;
             }
-            return;
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -6841,6 +6845,16 @@ impl State {
         self.quiet = false;
     }
 
+    /// Whether nothing that writes has been recorded in `list` since the last
+    /// full wait (without marking `list` quiet — safe for narrow barriers).
+    pub(crate) fn is_quiet(&mut self, list: &HostList) -> bool {
+        const QUIET_USE: usize = usize::MAX - 0x79;
+        if list.first_use(QUIET_USE) {
+            self.quiet = false;
+        }
+        self.quiet && quiet_waits()
+    }
+
     /// Whether a full wait recorded now in `list` has anything to wait for,
     /// or is kept anyway ([`quiet_waits`]).
     pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
@@ -7182,7 +7196,10 @@ impl State {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
                 MESH => self.prepare_for(list, false, true).is_some(),
                 DISPATCH => {
-                    let bound = self.bind(list, p, true);
+                    let bound = {
+                        let _transitions = crate::list::TransitionBatch::new(&list.list);
+                        self.bind(list, p, true)
+                    };
                     if bound {
                         note_defrag(p, None);
                     }
