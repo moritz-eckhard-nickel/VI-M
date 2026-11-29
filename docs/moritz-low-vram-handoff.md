@@ -295,12 +295,77 @@ ist die Zahl der Verwendungen gleich wie upstream, kein Merge hat einen Aufruf v
 `--framegen 2 --fg-type dlss`, MFG Unlocker). Ehrlicher Hinweis im Skript: unter ~30 echten
 FPS bringt Frame Generation wenig und kostet 1,5–2 GB VRAM.
 
+## Runde 3, 2026-11-29 spät: volle Karte, Texturen laden nicht
+
+**Spieltest Runde 2** (`-210527-25936.log` performance, `-212807-8568.log` framegen): 0
+fehlgeschlagene Pipelines (Runde 1: 251). Performance 17 FPS am Anfang, nach 15 min ~6; im
+Boot "recht gut", im Dorf-Kampf schlecht. Bäume ab ~30 m neongrün/lila, Map-Texturen fehlen.
+Die Logs zeigen, warum es mit der Zeit langsamer wird: Texturblöcke wachsen von 3,6 auf 4,6 GB,
+die Karte endet bei 7,8 GB (framegen 8,4 GB) bei 6,8 GB Budget. Die Slot-Eviction gibt im ganzen
+Lauf 10 MB frei (Runde 1: 0): von ~47.000 ungenutzt aussehenden Texturen zeigt ein Slot, den
+Shader per Index wählen, 17.800; die gibt sie nicht frei, solange `VICTORY_SAMPLED_EVICT=0`.
+Die Sampled Marks sagen, dass 15.513 davon (1.336 MB) seit ihrer Leerlaufzeit kein Shader
+gelesen hat, etwa der Überhang. Am Ende warten 12.642 Texturen auf ihren Upload (die älteste
+seit 20.387 Frames): die nicht geladenen Bäume und Map-Texturen.
+
+Aufgenommen (je ein `--no-ff`-Merge):
+
+| PR | Warum | Konflikt |
+|---|---|---|
+| upstream `main` `7995b81b` | XMem hält 8 GiB des Title-Fensters frei | – |
+| #3124 verzögerte Sampled-Wakes einer abgebauten Heap verwerfen | sonst kann eine Textur in den Slot einer neuen Heap an derselben Adresse | – |
+| #3128 Sampled Eviction bis 10 GB VRAM standardmäßig an | gibt die 1,3 GB frei; 8-GB-Test upstream: 11 → 14–15 FPS, p99 145 → 74–81 ms. Zurück: `--set VICTORY_SAMPLED_EVICT=0` | `sampled.rs` mit #3124: `SampledHeap`/`Wakes` von #3124, `small_card` von #3128, beide Tests |
+| #2493 kleine Mips statt Warten (`VICTORY_SMALL_WHEN_FULL`, an) | eine nicht zugelassene Textur zeigt ihre kleinen Stufen statt Neutral/Grün; wächst bei Platz. Zurück: `--set VICTORY_SMALL_WHEN_FULL=0` | `draw.rs`: Zulassung von HEAD (`WindowAdmission`), danach der Small-Pfad; `resource.rs`: `refused` heißt seit #2349 `creation == CREATION_REFUSED` |
+
+Das Laub-Flackern, wegen dem `play` die Sampled Eviction ausgeschaltet hatte, ist damit wieder
+möglich; der Nutzer zieht nicht geladene Texturen vor (FPS zuerst, keine grünen Bäume).
+
+**Spieltest dieses Builds ("Runde 2.5", `A0CBA01F`)**: `-215433-32104.log` endet nach zwei
+Minuten mit `a host command list did not close (0x80070057)`; davor 19.294 kleine Kopien
+(#2493), keine gewachsen, und Decoration Bakes. Mit `--set VICTORY_SMALL_WHEN_FULL=0`
+(`-220020-3928.log`, 16 min) kein Absturz und am Ende 65 statt 12.642 wartende Texturen, aber
+die Eviction ließ 75.867 Texturen (9,2 GB) gehen und machte 27.198 wieder (1.131 nach unter
+2 s): Bild schlechter, Einbrüche auf 2–3 FPS. Daraufhin:
+
+- `483b42b2`: `play` setzt `VICTORY_SMALL_WHEN_FULL=0` (Ursache des Absturzes nicht gefunden;
+  Verdacht: ein Bake oder Upload kopiert Subresourcen einer kleinen Kopie, der Stufen fehlen).
+- **Fix F** `73de4401`: über dem Budget gilt eine Textur erst nach 12 s (sonst 12–20 s) als frei,
+  nicht nach 3 s, und eine zurückgekommene bleibt 30 s.
+- upstream `main` `716a0c99` eingemergt (nur Workflow).
+
+Tests dazu (`-p victory-gpu -p victory`): 1.040 grün, 2 rot: `shader_cache` (bekannt) und
+`cardmem::tests::a_buffer_and_a_heap_are_counted_until_they_go` (Flake: globale Zähler, einzeln
+4 von 4 grün). Clippy unverändert (34 Warnungen, alle schon upstream).
+
+**Marvisak-PRs** (alle 19 Kandidaten für VRAM/Texturen/Eviction per Cherry-Pick der eigenen
+Commits probiert, `try-marv.ps1`): keiner sauber; die kleinen (#3581, #3456) setzen an Code an,
+den es hier so nicht gibt (`HostHeap::kept` ist hier schon je Slot gelockt).
+
+**Autotest** (`moritz-build\moritz-autotest.ps1`/`.cmd`, nicht im Repo): startet ein Profil,
+drückt Enter, bis zwei Frame-Zeilen über 15 ms liegen und die Texturblöcke über 1.500 MB, lässt
+15 s stehen, hält W 20 s, macht Screenshots (nur lokal, `E:\gta6\moritz-autotest`) und schreibt
+FPS, Karte, Eviction und wartende Texturen in `report.txt`. Rotes Banner auf Bildschirm 2
+(`moritz-test-banner.ps1`) solange.
+
+**Nicht aufgenommen**: #3129 (CPU-Zeit der Marks, baut `sampled.rs` wie #3124 um: Konflikt in
+7 Stellen), #2747 und #3070 (opt-in, Konflikte in `draw.rs`/`resource.rs`/`pool.rs`), #3258
+(`VICTORY_LEVELS_ON_DEMAND` ist bei `play` ohnehin aus).
+
+**Andere Repos** (offene PRs per API gelesen: Marvisak/VIctory 1.300 von ~2.400,
+fxceless/victory-fork 926, DexNom/VIctory 211, ivall/xcl 1.705, foxhound 1; alle GPL-3.0;
+Belobug, cool_fox und 7900XTX gibt es nicht mehr): Marvisak, fxceless und DexNom haben mit
+diesem Branch nur `ffe310e` gemeinsam, ihre PRs gehen nicht direkt. Marvisak #3817 (Schalter
+für LOD-Distanz, Small-Cull, Schatten des Titels) patcht Maschinencode des Titels und hat
+dessen Bytes samt Disassembly im Quelltext: gegen Regel 1 (`docs/asset-policy.md`), nicht
+übernommen. xcl ist eine andere Schicht; Ideen dort (#3098 oberste Mips unter Budget
+auslagern, #2385) nur als Vorbild. "portwatcher" (Nutzer) war im Netz nicht zu finden.
+
 ## Was noch fehlt
 
-1. Spieltest von Runde 2 (performance zuerst), Logs aus `%LOCALAPPDATA%\victory\logs`.
+1. Spieltest von Runde 3 (performance), vor allem: laden ferne Bäume und die Map, flackert Laub.
 2. Auslagerungsdatei: das muss der Nutzer selbst umstellen, siehe Startskripte/Antwort.
-3. Kandidaten für eine Runde 3 einzeln testen: #2493 (`VICTORY_SMALL_WHEN_FULL`),
-   #2747 (`VICTORY_COARSE_AT_PRESSURE=1`), #2338 (`VICTORY_DETILE_LEASE=1`), #3070.
+3. Weitere Kandidaten: #2747 (`VICTORY_COARSE_AT_PRESSURE=1`), #3070 (`VICTORY_TEXTURES_IN_PC`),
+   #3129, #2338 (`VICTORY_DETILE_LEASE=1`); den Rest der Marvisak-PRs lesen; portwatcher-Liste.
 4. Pushen in den Fork ist immer erlaubt, `main` eingeschlossen (Ansage 2026-11-29 abends).
    Ins Upstream-Repo nie pushen, keine PRs dort, außer der Nutzer sagt es. Kein Force-Push.
 
