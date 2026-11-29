@@ -591,7 +591,6 @@ mod analysis;
 pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
-pub(in crate::emit) use analysis::lane_regions;
 pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
@@ -2518,6 +2517,22 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
+                    // (entry EXEC stays with upstream's own machinery: a program
+                    // dispatched with a thread count takes the count's mask there,
+                    // and their test holds it against ours)
+                    None if n == crate::ir::VCC
+                        || n == crate::ir::VCC + 1
+                        || n == crate::ir::M0 =>
+                    {
+                        Val::I32(self.s.m.i32(0))
+                    }
+                    // A user-data dword the records do not name, every read
+                    // of which feeds the heap the code picks descriptors
+                    // from by an index it computes: the base the records of
+                    // other programs name the resource heap root, which the
+                    // host binds to zero, and the index the heap machinery
+                    // recomputes from the load's own operands.
+                    None if self.heap_base_only(v) => Val::I32(self.s.m.i32(0)),
                     // The ordered section's collision id (overlap bit 31 clear,
                     // wave id 1 in bits 16..25, collision id 0 in bits 0..9)
                     // and (`operand`) the exiting wave id (0): wave id !=
@@ -2541,6 +2556,149 @@ impl<'a> Lower<'a> {
             self.vals.insert(v, val);
         }
         Ok(())
+    }
+
+    /// The values one data-flow walk of these gates visits. A patch chain
+    /// is a few operations long and a heap base feeds a couple of loads;
+    /// a walk that would go past this is a program the gates refuse, for
+    /// the walk runs in the bake at game start and must never hang it.
+    const MAX_VISITS: usize = 64;
+
+    /// Whether every read of the descriptor dword `v` that the load at
+    /// `load` brought reaches a descriptor operand of an access the trace
+    /// took to that load: the code recomputes the descriptor's word in
+    /// place (a stride cleared, flag bits set) — often through a join the
+    /// trace followed as [`Source::Phi`] — and what it reads is only ever
+    /// the patch's input. The handle the access lowers to comes from the
+    /// load's own operands, so the dword can stay undefined where nothing
+    /// else keeps it; a read that goes anywhere else (a number the program
+    /// computes with) keeps the refusal.
+    fn patch_only(&self, v: Value, load: Site) -> bool {
+        let mut seen = vec![v];
+        let mut at = 0;
+        while at < seen.len().min(Self::MAX_VISITS) {
+            let w = seen[at];
+            at += 1;
+            // A join the code runs the value through: the descriptor names
+            // the join's result, so the walk follows the paths' own values.
+            for b in &self.x.p.blocks {
+                for p in &b.phis {
+                    if p.args.contains(&w) {
+                        seen.push(p.value);
+                    }
+                }
+            }
+            for (b, block) in self.x.p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if !inst.reads.iter().any(|r| r.1 == w) {
+                        continue;
+                    }
+                    let names = |rsrc: &Operand| -> Option<bool> {
+                        let Operand::Scalar { code, dwords } = *rsrc else {
+                            return None;
+                        };
+                        ((0..u32::from(dwords)).any(|k| {
+                            inst.read(Reg::S(code.wrapping_add(k as u8))) == Some(w)
+                        }))
+                        .then(|| {
+                            self.x.res.descriptors.iter().any(|d| {
+                                d.site == (b, i)
+                                    && d.source.leaves().iter().any(|l| {
+                                        matches!(l, Source::Loaded { load: at, .. } if *at == load)
+                                    })
+                            })
+                        })
+                    };
+                    match &inst.fields {
+                        Fields::Image { rsrc, .. } | Fields::Buffer { rsrc, .. } => {
+                            if names(rsrc) != Some(true) {
+                                return false;
+                            }
+                        }
+                        Fields::Smem { base, .. } if inst.name().starts_with("s_buffer_") => {
+                            if names(base) != Some(true) {
+                                return false;
+                            }
+                        }
+                        // The patch chain the value goes through: the
+                        // results are what the accesses name.
+                        Fields::Sop { .. } | Fields::Valu(_) => {
+                            seen.extend(inst.writes.iter().map(|x| x.1));
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        // Past the cap the walk stops: a chain this long is no patch the
+        // gate follows.
+        seen.len() <= Self::MAX_VISITS
+    }
+
+    /// Whether every read of the input value `v` reaches the address of a
+    /// scalar load the trace took to the heap (`Address::MEMORY`, whose
+    /// index `heap_index` recomputes from the instruction's own operands):
+    /// the dword is the base of the descriptor heap the code picks views
+    /// from by an index it computes. The records of other programs name
+    /// that dword the resource heap root, and the host binds that root to
+    /// zero — those programs translated and ran — so this one binds zero
+    /// too, where the heap machinery recomputes. A read that goes anywhere
+    /// else (a number the program keeps, a join) keeps the refusal.
+    fn heap_base_only(&self, v: Value) -> bool {
+        let mut seen = vec![v];
+        let mut at = 0;
+        while at < seen.len().min(Self::MAX_VISITS) {
+            let w = seen[at];
+            at += 1;
+            for (b, block) in self.x.p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if !inst.reads.iter().any(|r| r.1 == w) {
+                        continue;
+                    }
+                    let heap = matches!(&inst.fields, Fields::Smem { .. })
+                        && inst.name().contains("_load_")
+                        && self
+                            .x
+                            .res
+                            .scalar
+                            .iter()
+                            .any(|(s, a)| *s == (b, i) && a.param == MEMORY);
+                    match &inst.fields {
+                        // The copy the base pair is made of (`s_mov_b32
+                        // s22, s6`): the descriptor loads read its results.
+                        Fields::Sop { .. }
+                            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") =>
+                        {
+                            seen.extend(inst.writes.iter().map(|x| x.1));
+                        }
+                        // The heap load's own base pair or offset: the
+                        // index comes from these operands again.
+                        Fields::Smem { base, soffset, .. } if heap => {
+                            let in_base = match base {
+                                Operand::Scalar { code, .. } => {
+                                    inst.read(Reg::S(*code)) == Some(w)
+                                        || inst.read(Reg::S(code.wrapping_add(1))) == Some(w)
+                                }
+                                _ => false,
+                            };
+                            let in_offset = match soffset {
+                                Operand::Scalar { code, .. } if *code != crate::gfx10::NULL => {
+                                    inst.read(Reg::S(*code)) == Some(w)
+                                }
+                                _ => false,
+                            };
+                            if !in_base && !in_offset {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        // Past the cap the walk stops: a chain this long feeds more than
+        // the heap loads the gate follows.
+        seen.len() <= Self::MAX_VISITS
     }
 
     /// Whether the input SGPR `v` is the POPS collision wave id: a program
@@ -3595,6 +3753,39 @@ impl<'a> Lower<'a> {
         let (h, byte) = self.memory(sum, hi, guard, store);
         self.root_copy = Some(h);
         Some((h, byte))
+    }
+
+    /// The descriptor the access `inst` names (its resource operand's SGPRs)
+    /// when it was built in the code around a computed address
+    /// (`resource::MEMORY`): the host copy of that memory at the byte `off`
+    /// names, with the handle stashed for [`Self::handle`]. `None` for any
+    /// other source.
+    fn memory_descriptor(
+        &mut self,
+        inst: &Inst,
+        src: &Source,
+        code: u8,
+        off: V,
+        guard: Option<V>,
+        store: bool,
+    ) -> Result<Option<(V, V)>, Why> {
+        if !matches!(src, Source::Built { address, .. } if address.param == MEMORY) {
+            return Ok(None);
+        }
+        let v = |l: &mut Self, k: u8| -> Result<V, Why> {
+            let v = inst.read(Reg::S(code + k)).ok_or("a descriptor not in SGPRs")?;
+            l.i32_of(v)
+        };
+        let (lo, hi) = (v(self, 0)?, v(self, 1)?);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let sum = self.s.m.bin(c, Bin::Add, lo, off);
+        let wrapped = self.s.m.cmp(c, pred::IULT, sum, lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
+        let (h, byte) = self.memory(sum, hi, guard, store);
+        self.root_copy = Some(h);
+        Ok(Some((h, byte)))
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -7430,6 +7621,40 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if let Source::Built { address, .. } = &src
+            && address.param == MEMORY
+        {
+            // A descriptor built in the code around a computed address: the
+            // host copy of that memory, at the byte the load names.
+            let Fields::Smem {
+                base: Operand::Scalar { code: rsrc, .. },
+                ..
+            } = &inst.fields
+            else {
+                return Err("a descriptor not in SGPRs");
+            };
+            let (h, byte) = self
+                .memory_descriptor(inst, src, *rsrc, addr, None, false)?
+                .ok_or("a descriptor built around a computed address")?;
+            for k in 0..count {
+                let off = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(self.cur, Bin::Add, byte, off);
+                let mask = self.s.m.i8(1);
+                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let r = self.s.op(
+                    self.cur,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, u, mask, al],
+                );
+                let x = self.s.m.extract(self.cur, r, 0);
+                let x = self.as_int(x);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A buffer the program picks from the view heap by an index it
         // computes (`ResourceHeap`) has no used-resource entry, and the
         // heap holds a buffer view there, not a constant buffer: read as
@@ -8566,7 +8791,7 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src, false)?;
+        let word = self.slot_word(src, true)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -8587,6 +8812,21 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Ok(Some((int, signed)))
+    }
+
+    /// Whether the buffer view `src` names is read from the shader-visible
+    /// table (`RootType::Table`) rather than the view heap (`ResourceHeap`):
+    /// the host's stride table then holds a word for every slot in it,
+    /// constant buffer views included, where the heap holds buffer views
+    /// only.
+    fn slot_is_table(&self, src: &Source) -> bool {
+        let Source::Loaded { load, .. } = src else {
+            return false;
+        };
+        self.scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::Table)
     }
 
     /// The host's word for the buffer view `src` names: its stride and
@@ -12850,6 +13090,7 @@ impl<'a> Lower<'a> {
         let Fields::Buffer {
             data,
             addr,
+            rsrc: rsrc_operand,
             soffset,
             offset,
             offen,
@@ -12959,15 +13200,39 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
         // A buffer the program picks from the view heap by an index it
-        // computes: no used-resource entry gives its stride, the host's
-        // table by heap slot does; the access becomes a raw one at the
-        // element's byte. (Also tells the host this shader reads such
-        // buffers.)
+        // computes, or whose record stride the layout does not declare: the
+        // host's table by heap slot gives the stride, and the access becomes
+        // a raw one at the element's byte. The descriptor's own dwords must
+        // be the entry's (an exact classification): a descriptor the code
+        // recomputed runs at the code's stride, not the entry's. A record of
+        // a constant buffer view stays out: the host's stride table holds
+        // nothing for constant buffer slots (`View::Constant` names an
+        // address and a size, no elements), so the table's word would be 0
+        // and every index would read the buffer's first bytes; the console's
+        // CBV descriptor strides by its 16-byte rows, as the path below
+        // takes it. (Also tells the host this shader reads such buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
-            && let Some(element) = index
+        if let Some(element) = index
             && !typed
-            && used.is_none()
+            && (if self.slot_is_table(src) {
+                // In the table a record names the slot's kind and stride, and
+                // the host's stride table holds a word for every slot in it —
+                // constant buffer views included (`View::Constant` names an
+                // address and a size, no elements), so without a record the
+                // word could be one of those zeros and every index would
+                // read the buffer's first bytes. A record of a stride-0
+                // structured view keeps the table path; a record of a
+                // constant buffer view stays out (the console's CBV
+                // descriptor strides by its 16-byte rows, as the path below
+                // takes it).
+                used.is_some_and(|u| u.stride == 0 && u.kind != ResourceType::Cbv)
+            } else {
+                // The heap holds buffer views only, as upstream's own gate
+                // takes it.
+                used.is_none_or(|u| u.stride == 0 && u.kind != ResourceType::Cbv)
+            })
+            && self.x.res.exact.binary_search(&site).is_ok()
+            && let Some(stride) = self.slot_stride(src)?
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
             off = self.s.m.bin(c, Bin::Add, at, off);
@@ -13027,9 +13292,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if self.root_address(src).is_some() {
+        let memory_descriptor =
+            matches!(src, Source::Built { address, .. } if address.param == MEMORY);
+        if self.root_address(src).is_some() || memory_descriptor {
             // Title memory by address: the byte in the host copy from here on.
             if let Some(element) = index {
+                if memory_descriptor {
+                    // The element's place: the console's built descriptor
+                    // names no stride the translation knows, so an indexed
+                    // one stays out.
+                    return Err("an indexed access through a descriptor built in the code");
+                }
                 if used.is_none_or(|u| u.stride != 1) {
                     return Err("an indexed access through a root view by address");
                 }
@@ -13048,7 +13321,17 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let written = store || atomic.is_some();
-            if let Some((_, byte)) = self.root_memory(src, off, guard, written, inside) {
+            let byte = if memory_descriptor {
+                let Operand::Scalar { code: rsrc, .. } = *rsrc_operand else {
+                    return Err("a descriptor not in SGPRs");
+                };
+                self.memory_descriptor(inst, src, rsrc, off, guard, written)?
+                    .map(|(_, byte)| byte)
+            } else {
+                self.root_memory(src, off, guard, written, inside)
+                    .map(|(_, byte)| byte)
+            };
+            if let Some(byte) = byte {
                 off = byte;
             }
         } else if !store
