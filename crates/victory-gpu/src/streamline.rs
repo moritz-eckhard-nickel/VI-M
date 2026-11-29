@@ -276,6 +276,14 @@ struct Functions {
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
+/// Reflex low latency is on: set with it ([`set_reflex`]), which upstream
+/// turns on only while frame generation is.
+static REFLEX_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether Reflex paces this process (set up with frame generation).
+pub(crate) fn reflex_on() -> bool {
+    REFLEX_ON.load(Acquire)
+}
 
 /// Streamline's proxies kept for frame generation: the device that made the
 /// direct queue and the queue the swap chain is made on.
@@ -1315,6 +1323,7 @@ fn set_reflex(functions: &Functions, on: bool) {
     };
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
+    REFLEX_ON.store(on, Release);
     tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
 }
 
