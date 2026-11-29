@@ -411,6 +411,7 @@ impl Pending {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
                 crate::memguard::take_deferred();
+                crate::pipeline::refused::take_out_of_memory();
                 // Put off again and again while draws still ask for it: held
                 // to the starved floor ([`crate::memguard::starved_compile`]).
                 let starved = self.put_off.load(Ordering::Relaxed) >= STARVED_AFTER;

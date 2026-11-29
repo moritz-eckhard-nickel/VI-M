@@ -232,20 +232,29 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
-/// Set when the host refused a pipeline only because it ran out of memory, and
-/// the device is still there. Such a refusal says nothing about the shader: on a
-/// card whose budget is nearly spent the title's streaming runs the process past
-/// it for a second or two, and a compile that happens to land in that second is
-/// refused, while the same compile a second later succeeds (#2520, where 157
-/// pipelines stayed refused for a whole run and dropped 30-60 % of the draws
-/// after the memory had recovered).
-static OUT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Set when the host refused a pipeline only because it ran out of memory, and
+    /// the device is still there. Such a refusal says nothing about the shader: on a
+    /// card whose budget is nearly spent the title's streaming runs the process past
+    /// it for a second or two, and a compile that happens to land in that second is
+    /// refused, while the same compile a second later succeeds (#2520, where 157
+    /// pipelines stayed refused for a whole run and dropped 30-60 % of the draws
+    /// after the memory had recovered).
+    ///
+    /// Per thread, as `memguard`'s `DEFERRED`: [`failed`] runs on the thread that
+    /// builds the pipeline (`HostPipeline::new`, inside `make::Pending::make_with`),
+    /// and with one flag for the whole process a pipeline worker took the refusal
+    /// of another (built meanwhile, or refused for another reason), which then
+    /// stood for the run after all.
+    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Whether a refusal since the last call was the host running out of memory:
-/// the caller asks this after a build came back empty, and makes the pipeline
-/// again later rather than recording it as refused for the run.
+/// Whether a refusal on this thread since the last call was the host running
+/// out of memory: the caller asks this after a build came back empty, and
+/// makes the pipeline again later rather than recording it as refused for the
+/// run. (Asked before a build too, so nothing earlier on the thread counts.)
 pub(crate) fn take_out_of_memory() -> bool {
-    OUT_OF_MEMORY.swap(false, std::sync::atomic::Ordering::Relaxed)
+    OUT_OF_MEMORY.replace(false)
 }
 
 /// The one code that means "no memory right now" rather than "this cannot be
@@ -299,7 +308,7 @@ pub(crate) fn failed(
     // Out of memory, with the device still there: the pipeline is not refused
     // for the run, only not made yet, and `make` asks again after its wait.
     if hr == E_OUTOFMEMORY && removed.is_none() {
-        OUT_OF_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
+        OUT_OF_MEMORY.set(true);
     }
     let messages = host.and_then(|h| h.log_messages());
     let lacks = lacks(code);
