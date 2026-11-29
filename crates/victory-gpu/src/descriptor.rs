@@ -15,6 +15,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod kept;
 #[cfg(any(windows, test))]
 mod slots;
 
