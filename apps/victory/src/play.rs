@@ -80,6 +80,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+    // Those big write-combined buffers get one copy, in card memory the CPU maps (Resizable BAR),
+    // instead of a copy in the PC's memory plus one on the card: no send of what changed, no hashes,
+    // no compare. Counted with the card copies' limit, so the card holds no more than before; the
+    // PC's memory of the second side is saved. As crbns/victory-tapin's launcher sets it (RTX 3070
+    // 8 GB). Nothing without Resizable BAR. `--set VICTORY_WC_BAR=0` turns it off.
+    ("VICTORY_WC_BAR", "1"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
