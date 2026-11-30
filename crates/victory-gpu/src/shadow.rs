@@ -4926,9 +4926,9 @@ fn wc_no_back_cutoff() -> Option<u64> {
     wc_no_back().then(wc_no_back_min)
 }
 
-/// Bytes shaders were declared to write in write-combined copies and that
-/// were left on the card ([`wc_no_back`]), since the last frame-rate line.
-pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+/// Sum of clipped range lengths for write-combined declarations that skip copy-back
+/// since the last frame-rate line. Repeated declarations each contribute their length.
+pub(crate) static WC_SKIPPED_RANGE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
@@ -7017,7 +7017,7 @@ impl Shadow {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
+            WC_SKIPPED_RANGE_BYTES.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
             }
@@ -7070,7 +7070,7 @@ impl Shadow {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
+            WC_SKIPPED_RANGE_BYTES.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
             }
