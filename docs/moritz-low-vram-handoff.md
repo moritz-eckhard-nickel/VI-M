@@ -560,6 +560,36 @@ aus (nur beim ersten Start, wieder nicht aufgetreten); Verdacht, falls er wieder
 Spiel 20 s weg ohne Ergebnis, endet der Lauf mit Code 2 und einer ABSTURZ-Zeile in
 `results.txt` (mit Modul und Exception-Code aus dem Windows-Ereignisprotokoll).
 
+## Runde 9, 2026-11-30 morgens: stündlicher Scan, Lichtschleife in Innenräumen
+
+Basis Runde 8 (`4451edf6`), Merge `bdddd3f09`.
+
+- Gemergt: #3717 (die geclusterte Schleife über lokale Lichter läuft als lokale Waves vor dem
+  Falten: Innenräume, upstream 4 FPS), #3702 (die Pipeline-Bibliothek wird bei einem kalten
+  Lauf früh gespeichert: nach 200 neuen Pipelines oder 30 s in der Welt), #3698 (ExitProcess bei
+  Geräteverlust, Spielende und Beenden im Menü: der Treiber behält seinen Shader-Cache), #3718,
+  #3712 (fehlerhafte Programme werden abgelehnt, nicht mit Panic), #3722 (von Hand
+  gespeicherte `bindings.ini` wird im Lauf neu gelesen), #2938 (hängende Frame Generation wird
+  neu angestoßen), #3726 (`VICTORY_SEND_OWN_COPIED`, aus).
+- Eigener Fix: `VICTORY_LIGHT_LOOP_LOCAL` (neu mit #3717) steht im Shader-Cache-Key; ohne ihn
+  war `every_switch_of_the_translator_is_in_the_key` rot, und ein Lauf mit umgeschaltetem
+  Schalter hätte die andere Übersetzung aus dem Cache bekommen.
+- Nicht: Konflikte #3699 #3700 (Ladefreezes) #3474 #3108 #3705 #3697 #2783 #3711 #3703 #3701,
+  #3723 (zu groß), #3706 (Raytracing), Wine/CI/Sprache.
+
+Tests: `victory-gpu --lib` 1.086 grün, `victory-hle` 462, `victory-loader` 76,
+`victory-shader` 561 grün.
+
+GPU-Zeit (Diagnose-Build Runde 8, `VICTORY_GPU_TIMES=1`): im Gefängnis 80–137 ms Kartenzeit pro
+Frame in rund 100 Listen. Größter Einzelposten eine Compute-Liste mit 4 Pipelines (Shader
+`2561af95…` und `c06aa621…`), 18–22 ms pro Frame. Probe mit beiden in `VICTORY_LEAVE_OUT`:
+7,5 statt 7,2 FPS (Diagnose), Kartenzeit 77–120 ms, also kaum Gewinn; nicht weiterverfolgt.
+`moritz-autotest.ps1 -Set` trennt Schalter jetzt mit `;` (Kommas bleiben im Wert).
+
+Autotest (2 Läufe, kein Absturz): Log-Median 10,6 und 11,2 FPS, 10-%-Wert 7,9 / 6,6, min 4,8 / 3,8,
+p95 116,2 / 115,4 ms, p99 139,5 / 133,1 ms, preparing 40,1 / 43,9 ms (Runde 8: 10,9 / 6,8 / 4,0 /
+116,6 / 141,1 ms). Gleichauf, Frametimes etwas ruhiger.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
