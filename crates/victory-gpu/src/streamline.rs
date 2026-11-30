@@ -2142,7 +2142,11 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // The nearer plane as the near one, as frame generation has it: the title
+    // names the far plane first (near 10000, far 0.05, inverted depth), which
+    // as named made an endless projection from 10000 on and DLSS linearised
+    // depth against it (a smear, worst where depth tells most apart).
+    let constants = camera.planes_in_order().constants(plan.asked.jitter, plan.asked.mvec);
     {
         // The jitter sequence and the rest of what upscaling is told, now and then: a smear
         // that comes and goes is matched to these by time.
