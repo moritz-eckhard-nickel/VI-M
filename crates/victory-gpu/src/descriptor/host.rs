@@ -970,6 +970,9 @@ const REMAP_LIMIT: usize = 1 << 15;
 
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,
+    // Populated only when an unpublished burst fills the deque. While indexed,
+    // the deque holds published history and the map holds the current burst.
+    indexed: std::collections::BTreeMap<u64, u64>,
     latest: u64,
     evicted: u64,
     published: u64,
@@ -979,6 +982,7 @@ impl RemapQueue {
     const fn new() -> Self {
         Self {
             ranges: VecDeque::new(),
+            indexed: std::collections::BTreeMap::new(),
             latest: 0,
             evicted: 0,
             published: 0,
@@ -989,6 +993,7 @@ impl RemapQueue {
     /// a snapshot of the queue. When full, compact the unpublished suffix
     /// before evicting published history so multi-threaded bursts over the
     /// same texture regions do not force spurious full-heap rescans.
+    #[inline]
     fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
         self.latest += 1;
         if limit == 0 {
@@ -1005,48 +1010,71 @@ impl RemapQueue {
             *last_end = (*last_end).max(end);
             return false;
         }
-        if self.ranges.len() == limit {
-            let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
-            let unpub_len = self.ranges.len() - first_unpub;
-            if unpub_len > 0 {
-                let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(unpub_len + 1);
-                for (_, range) in self.ranges.drain(first_unpub..) {
-                    unpub.push(range);
-                }
-                unpub.push((start, end));
-                join(&mut unpub);
-                let needed = first_unpub + unpub.len();
-                let mut overflow = false;
-                if needed > limit {
-                    let drop_n = needed - limit;
-                    for _ in 0..drop_n.min(self.ranges.len()) {
-                        self.evicted = self.ranges.pop_front().unwrap().0;
-                        overflow = true;
-                    }
-                    let room = limit.saturating_sub(self.ranges.len());
-                    if unpub.len() > room {
-                        self.evicted = self.latest;
-                        overflow = true;
-                        let keep_from = unpub.len() - room;
-                        unpub.drain(..keep_from);
-                    }
-                }
-                for range in unpub {
-                    self.ranges.push_back((self.latest, range));
-                }
-                return overflow;
-            }
-            self.evicted = self.ranges.pop_front().unwrap().0;
+        if self.ranges.len() < limit && self.indexed.is_empty() {
             self.ranges.push_back((self.latest, (start, end)));
+            return false;
+        }
+        self.record_at_capacity(start, end, limit)
+    }
+
+    // Keep tree operations off the ordinary append and tail-coalescing paths.
+    fn record_at_capacity(&mut self, mut start: u64, mut end: u64, limit: usize) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        if self.indexed.is_empty() {
+            let first = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
+            if first == self.ranges.len() {
+                self.evicted = self.ranges.pop_front().unwrap().0;
+                self.ranges.push_back((self.latest, (start, end)));
+                return true;
+            }
+            let mut burst: Vec<_> = self.ranges.drain(first..).map(|(_, range)| range).collect();
+            join(&mut burst);
+            self.indexed = burst.into_iter().collect();
+        }
+
+        if let Some((&left, &right)) = self.indexed.range(..=start).next_back()
+            && start <= right
+        {
+            if end <= right {
+                return false;
+            }
+            start = left;
+        }
+        while let Some((&next, &right)) = self.indexed.range((Excluded(start), Unbounded)).next()
+            && next <= end
+        {
+            self.indexed.remove(&next);
+            end = end.max(right);
+        }
+        self.indexed.insert(start, end);
+
+        // One write adds at most one interval. Drop the oldest published entry
+        // first. Dropping an unpublished interval invalidates all older cursors.
+        if self.ranges.len() + self.indexed.len() > limit {
+            if let Some((sequence, _)) = self.ranges.pop_front() {
+                self.evicted = sequence;
+            } else {
+                self.indexed.pop_first();
+                self.evicted = self.latest;
+            }
             return true;
         }
-        self.ranges.push_back((self.latest, (start, end)));
         false
+    }
+
+    fn publish_indexed(&mut self) {
+        // Each heap must see the complete burst until it takes its own snapshot.
+        let burst = std::mem::take(&mut self.indexed);
+        self.ranges.extend(burst.into_iter().map(|range| (self.latest, range)));
     }
 
     /// `None` means the heap missed an evicted range and must rescan.
     fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
         self.published = self.latest;
+        if !self.indexed.is_empty() {
+            self.publish_indexed();
+        }
         if cursor < self.evicted {
             return None;
         }
@@ -8678,6 +8706,34 @@ void main() {
         assert!(small.record(50, 60, 2));
         assert_eq!(small.snapshot(0), None);
         assert_eq!(small.ranges.len(), 2);
+    }
+
+    #[test]
+    fn remap_history_indexes_only_a_saturated_burst() {
+        const LIMIT: usize = 4096;
+        let mut history = RemapQueue::new();
+        for i in 0..LIMIT as u64 {
+            assert!(!history.record(i * 4, i * 4 + 1, LIMIT));
+        }
+        assert!(history.indexed.is_empty());
+
+        for i in (0..LIMIT as u64).rev() {
+            assert!(!history.record(i * 4 + 1, i * 4 + 2, LIMIT));
+        }
+        assert_eq!(history.indexed.len(), LIMIT);
+        let expected: Vec<_> = (0..LIMIT as u64).map(|i| (i * 4, i * 4 + 2)).collect();
+        let fast = history.latest;
+        assert_eq!(history.snapshot(0).as_ref(), Some(&expected));
+        assert!(history.indexed.is_empty());
+        assert_eq!(history.snapshot(0).as_ref(), Some(&expected));
+
+        // An independent reader behind an evicted range needs a full rescan.
+        assert!(history.record(0, 14, LIMIT));
+        assert!(!history.record(4, 8, LIMIT));
+        assert!(history.indexed.is_empty());
+        assert_eq!(history.snapshot(0), None);
+        assert_eq!(history.snapshot(fast), Some(vec![(0, 14)]));
+        assert_eq!(history.snapshot(history.latest), Some(Vec::new()));
     }
 
     #[test]
