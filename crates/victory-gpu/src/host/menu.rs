@@ -2771,6 +2771,14 @@ mod tests {
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
         assert!(!text.contains(CONSOLE), "{text}");
 
+        let evict = ITEMS.iter().position(|i| i.var == "VICTORY_SAMPLED_EVICT").unwrap();
+        assert!(!live(&ITEMS[evict]));
+        for value in ["1", "0", ""] {
+            menu.change_and_save(evict, 1);
+            let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
+            assert!(text.lines().any(|l| l == format!("VICTORY_SAMPLED_EVICT={value}")));
+        }
+
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
