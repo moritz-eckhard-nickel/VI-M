@@ -16348,7 +16348,7 @@ impl Meter {
                                 "textures made from their small levels for want of room (VICTORY_SMALL_WHEN_FULL), since the \
                                  start: {}, grown to their levels since {}, gone before they grew {}; waiting to grow now {}; \
                                  not made small: switch off {}, not filled by the title {}, not placed {}, an alias {}, refused \
-                                 {}, no smaller level {}, the pass's count reached {}, the card past 97 % {}, no texture view {} \
+                                 {}, no smaller level {}, the pass's count reached {}, the card past {} % {}, no texture view {} \
                                  (none {}, of a buffer {}, unordered {}, other {}); shown from the host copy they had {}; made \
                                  whole, small whole {}",
                                 s[0],
@@ -16362,6 +16362,7 @@ impl Meter {
                                 w[5],
                                 w[6],
                                 w[7],
+                                crate::resource::small_room_percent(),
                                 w[8],
                                 w[9],
                                 v[0],
