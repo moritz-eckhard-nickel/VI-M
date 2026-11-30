@@ -25,7 +25,7 @@
 
 #![allow(non_snake_case)]
 
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -62,19 +62,26 @@ const USAGE_BRAKE: u16 = 0xc5;
 
 const GENERIC_READ: u32 = 0x8000_0000;
 
-/// A pad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Reading {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+#[derive(Clone)]
+pub(super) struct Sample {
+    path: Arc<[u16]>,
+    pub(super) state: PadState,
 }
 
-static READING: Mutex<Option<Reading>> = Mutex::new(None);
+/// Prefer the Stadia mapping in the generic slot for the same HID interface.
+/// Taking its sample also keeps the caller from placing it in a second slot.
+pub(super) fn generic_reading(
+    dedicated: &mut Option<Sample>,
+    path: &[u16],
+    generic: Option<PadState>,
+) -> Option<PadState> {
+    dedicated
+        .take_if(|sample| sample.path.as_ref() == path)
+        .map(|sample| sample.state)
+        .or(generic)
+}
+
+static READING: Mutex<Option<Sample>> = Mutex::new(None);
 static START: Once = Once::new();
 
 /// Whether HID pads are looked for (`VICTORY_HID_PADS=0`: not).
@@ -84,7 +91,7 @@ fn wanted() -> bool {
 }
 
 /// The pad's newest state, starting the reader on first use.
-pub(super) fn latest() -> Option<PadState> {
+pub(super) fn latest() -> Option<Sample> {
     if !wanted() {
         return None;
     }
@@ -93,16 +100,7 @@ pub(super) fn latest() -> Option<PadState> {
             .name("stadia".into())
             .spawn(reader);
     });
-    let r = (*READING.lock().unwrap_or_else(|e| e.into_inner()))?;
-    Some(PadState {
-        buttons: r.buttons,
-        left_trigger: r.left_trigger,
-        right_trigger: r.right_trigger,
-        left_x: r.left_x,
-        left_y: r.left_y,
-        right_x: r.right_x,
-        right_y: r.right_y,
-    })
+    READING.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// An open pad: its input handle, the HID parser's description of it (freed
@@ -111,6 +109,7 @@ struct Pad {
     handle: HANDLE,
     preparsed: isize,
     input_len: usize,
+    path: Arc<[u16]>,
 }
 
 impl Drop for Pad {
@@ -139,7 +138,7 @@ fn reader() {
 fn read_reports(pad: &Pad, until: Option<std::time::Instant>) {
     let mut buf = vec![0u8; pad.input_len.max(64)];
     let log = std::env::var_os("VICTORY_PAD_LOG").is_some_and(|v| v != "0");
-    let mut last: Option<Reading> = None;
+    let mut last: Option<PadState> = None;
     let mut last_usages: Vec<u16> = Vec::new();
     loop {
         if until.is_some_and(|t| std::time::Instant::now() > t) {
@@ -186,7 +185,10 @@ fn read_reports(pad: &Pad, until: Option<std::time::Instant>) {
             continue;
         }
         last = Some(reading);
-        *READING.lock().unwrap_or_else(|e| e.into_inner()) = Some(reading);
+        *READING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sample {
+            path: Arc::clone(&pad.path),
+            state: reading,
+        });
     }
 }
 
@@ -272,6 +274,7 @@ fn open_pad() -> Option<Pad> {
                 handle,
                 preparsed,
                 input_len,
+                path: path.into(),
             });
         }
         // SAFETY: the handle came from CreateFileW above and was not kept.
@@ -406,7 +409,7 @@ fn usage_buttons(preparsed: isize, report: &[u8]) -> Vec<u16> {
 }
 
 /// The pad state from the report's declared fields.
-fn parse(preparsed: isize, report: &[u8], usages: &[u16]) -> Reading {
+fn parse(preparsed: isize, report: &[u8], usages: &[u16]) -> PadState {
     let generic = |usage| usage_value(preparsed, report, HID_USAGE_PAGE_GENERIC, usage);
     let axis = |usage| generic(usage).unwrap_or(128);
     // Triggers: the simulation page's, else the generic Rx/Ry some
@@ -435,7 +438,7 @@ fn parse(preparsed: isize, report: &[u8], usages: &[u16]) -> Reading {
 /// Turns the declared fields into the title's pad state. Buttons by the
 /// Android gamepad numbering (module comment); A, B, X and Y as printed on
 /// the Stadia controller, which has the Xbox layout.
-fn state(sticks: [u32; 4], triggers: [u32; 2], hat: u32, usages: &[u16]) -> Reading {
+fn state(sticks: [u32; 4], triggers: [u32; 2], hat: u32, usages: &[u16]) -> PadState {
     let centered = |v: u32| ((f32::from(v.min(255) as u8) - 127.5) / 127.5).clamp(-1.0, 1.0);
     let mut buttons = 0u32;
     for usage in usages {
@@ -467,7 +470,7 @@ fn state(sticks: [u32; 4], triggers: [u32; 2], hat: u32, usages: &[u16]) -> Read
         7 => UP | LEFT,
         _ => 0,
     };
-    Reading {
+    PadState {
         buttons,
         left_trigger: f32::from(triggers[0].min(255) as u8) / 255.0,
         right_trigger: f32::from(triggers[1].min(255) as u8) / 255.0,
@@ -486,8 +489,22 @@ mod tests {
     const CENTER: [u32; 4] = [128, 128, 128, 128];
     const RELEASED: u32 = 15;
 
-    fn pad(usages: &[u16], hat: u32) -> Reading {
+    fn pad(usages: &[u16], hat: u32) -> PadState {
         state(CENTER, [0, 0], hat, usages)
+    }
+
+    #[test]
+    fn stadia_matching_a_generic_slot_is_reported_once_with_its_own_buttons() {
+        let path = [1, 2];
+        let native = pad(&[1], RELEASED);
+        let generic = Some(PadState { buttons: Y, ..Default::default() });
+        let mut dedicated = Some(Sample { path: Arc::from(path), state: native });
+        // Another collection, even another Stadia on the same machine.
+        assert_eq!(generic_reading(&mut dedicated, &[1, 3], generic), generic);
+        assert_eq!(generic_reading(&mut dedicated, &path, generic), Some(native));
+        assert!(dedicated.is_none(), "the same controller would take a second slot");
+        // With the native reader disabled, the generic reader can still serve this pad.
+        assert_eq!(generic_reading(&mut None, &path, generic), generic);
     }
 
     #[test]

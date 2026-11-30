@@ -3914,21 +3914,22 @@ mod host {
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
                 let generic = super::generic::enabled();
                 let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
+                let mut stadia = super::stadia::latest();
                 let previous_hid = self.hid_slots[0];
                 self.pads = super::playstation::slots(hid_mode, xinput, &mut self.hid_slots, || {
                     let mut pads =
                         if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
                     if generic {
-                        pads.extend(super::generic::pads());
+                        pads.extend(super::generic::pads(&mut stadia));
                     }
                     pads
                 });
                 // A Stadia controller takes the first slot XInput and the
                 // PlayStation pads leave empty (`VICTORY_HID_PADS=0`: not).
-                if let Some(stadia) = super::stadia::latest()
+                if let Some(stadia) = stadia
                     && let Some(free) = self.pads.iter_mut().find(|p| p.is_none())
                 {
-                    *free = Some(stadia);
+                    *free = Some(stadia.state);
                 }
                 let mode = victory_gpu::settings_pad_mode();
                 // XInput and Sony HID can trade slot zero without an empty sample in between.
