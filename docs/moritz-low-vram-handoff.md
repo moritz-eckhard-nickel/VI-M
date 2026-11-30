@@ -599,6 +599,34 @@ warten nie auf Frames). Log: "4096 on the card" schon während der Logos. Autote
 Frame 3.163 / 3.211 ms statt 4.656 / 4.412 ms, Log-Median 11,9 / 10,2 FPS, p95 103,2 / 119,3 ms,
 p99 125,8 / 133,0 ms. `VICTORY_BUFFERS_AHEAD_EARLY=0`: wie vorher.
 
+## Runde 10, 2026-11-30 morgens: stündlicher Scan, 11 Upstream-PRs
+
+Basis Runde 9 mit dem Fix Kartenpuffer früh (`878b2e22`), Merge `b1cd295eb`.
+
+- Gemergt: #3729 (Speicher einer Submission über dem Gehaltenen in eigener Größe: ein
+  4-GiB-Upload-Buffer wurde beim Laden der Welt abgelehnt), #3743 (die Konstanten des
+  DLSS-Upscalings nennen die nähere Ebene als nahe, wie die der Frame Generation: Schmieren),
+  #3759 (VCCZ nach skalaren Schreibzugriffen auf VCC), #2678 (keine doppelte Rundung bei
+  Float-zu-Integer), #3762 (Refresh-Sieben verschmolzen), #3753 (Landing-Bitmap ohne Lock),
+  #3730 (Remap-Bereiche nur bei vollem Burst indiziert), #3751 (Kartenbuchhaltung zählt nur die
+  Ebenen einer Host-Kopie), #3747 (Pipeline-Bibliothek: die neuere Sicherung ersetzt die alte
+  auch, wenn der vorige Lauf sie noch hält), #3740 (Bericht bei Geräteverlust), #2689
+  (Aktualisierung: Seitenverhältnis-Option).
+- Wieder heraus: #3760 (VirtualProtect der Guards außerhalb des GUARDS-Locks): damit war
+  `watch::many_askers_tests::a_hole_noted_absent_in_a_race_is_known_at_the_next_asking` in 10
+  von 10 Läufen rot, ohne in 0 von 5.
+- Nicht: #3749 (leert das Working Set bei wenig freiem RAM: Paging), #3757, #3742 (21:9),
+  #3723 (groß), Doku.
+
+Tests: `victory-gpu --lib` 1.090 grün (ohne #3760), `victory-hle` 463, `victory-loader` 76,
+`victory-shader` 563 grün.
+
+Autotest (2 Läufe, kein Absturz): Log-Median 10,3 / 10,0 FPS, 10-%-Wert 8,3 / 8,1, min 4,8 / 6,0,
+p95 130,4 / 126,6 ms, p99 144,9 / 144,0 ms, längster Frame 3.103 / 2.476 ms, 4.227 / 3.853 Draws
+(Runde 9 + Kartenpuffer früh: 11,9 / 10,2, 8,0 / 5,6, 5,3 / 2,9, 103 / 119 ms, 126 / 133 ms,
+3.163 / 3.211 ms, 3.275 / 3.591 Draws). Mehr Draws, Median etwas tiefer, Einbrüche und längster
+Frame besser: für "stabile Framerate zuerst" behalten.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
