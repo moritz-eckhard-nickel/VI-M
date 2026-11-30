@@ -148,8 +148,12 @@ impl Heat {
     /// it); whether this is its first use in this second.
     #[inline]
     pub fn used_at(&self, now: Moment) -> bool {
+        // A plain store, not a read-modify-write: every thread that uses a
+        // hot object writes this line once a tenth of a second. A thread
+        // with a moment a tick older may move it back one tick, which no
+        // idle time (seconds) can tell.
         if self.last.load(Relaxed) < now.0 {
-            self.last.fetch_max(now.0, Relaxed);
+            self.last.store(now.0, Relaxed);
         }
         self.used.note(now.second())
     }
@@ -230,6 +234,45 @@ mod tests {
         assert_eq!(b.count(1013 + u64::from(HISTORY)), 0);
         b.note(1100);
         assert_eq!((b.count(1100), b.ago(1101)), (1, Some(1)));
+    }
+
+    #[test]
+    fn a_reader_behind_the_newest_note_sees_nothing_and_old_notes_are_ignored() {
+        let b = Bits::new();
+        b.note(5_000);
+        // A reader whose clock is a second behind the writer's: its "now" is
+        // before the newest note, which it must not count as seen.
+        assert_eq!((b.at(4_999), b.count(4_999), b.ago(4_999)), (0, 0, None));
+        // A note from further back than the history (a stale moment) is
+        // ignored, not taken as a new epoch.
+        assert!(!b.note(5_000 - u64::from(HISTORY) - 10));
+        assert_eq!(b.at(5_000), 1);
+    }
+
+    #[test]
+    fn many_threads_noting_the_same_seconds_note_each_once() {
+        let b = std::sync::Arc::new(Bits::new());
+        let firsts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (b, firsts) = (b.clone(), firsts.clone());
+                std::thread::spawn(move || {
+                    for s in 7_000..7_040u64 {
+                        for _ in 0..50 {
+                            if b.note(s) {
+                                firsts.fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        // Each of the 40 seconds noted first by exactly one call.
+        assert_eq!(firsts.load(Relaxed), 40);
+        assert_eq!(b.count(7_039), 40);
     }
 
     #[test]

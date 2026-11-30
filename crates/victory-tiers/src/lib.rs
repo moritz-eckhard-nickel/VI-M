@@ -29,8 +29,8 @@
 //!   last few limits (the system moves a card's budget several times a
 //!   second).
 //!
-//! - [`policy`]: rules deciding from heat and refaults ([`IdleRule`],
-//!   [`Holds`]).
+//! - [`policy`]: rules for what to let go and when ([`IdleRule`],
+//!   [`Holds`], `block_covering`, `commit_cutoff`).
 //! - [`sim`]: a deterministic benchmark replaying a workload (a trace
 //!   recorded in play, or a made-up one) against rules, before against
 //!   after: `cargo run -p victory-tiers --release --example tiers_bench --

@@ -1,13 +1,18 @@
-//! Rules that decide from [`crate::Heat`] and [`crate::Ghosts`]: how long a
-//! copy must be idle before it is let go.
+//! Rules for which copies to let go, and when:
 //!
-//! The first one is for copies an emulator makes again cheaply but not for
-//! free (a buffer to create, a wait for it to be resident, a whole copy):
-//! under memory pressure the host's idle time shrinks to seconds, and a
-//! copy in use, idle for those seconds between two bursts, was let go and
-//! made again at once. The rule never shortens the host's idle time; it
-//! only keeps copies in use, or made again soon after their last let-go,
-//! longer than pressure alone would.
+//! - [`IdleRule`] and [`Holds`]: how long a copy must be idle before it is
+//!   let go, from its heat ([`crate::Heat`]) and its refaults
+//!   ([`crate::Ghosts`]). For copies an emulator makes again cheaply but not
+//!   for free (a buffer to create, a wait for it to be resident, a whole
+//!   copy): under memory pressure the host's idle time shrinks to seconds,
+//!   and a copy in use, idle for those seconds between two bursts, was let
+//!   go and made again at once. The rule never shortens the host's idle
+//!   time; it only keeps copies in use, or made again soon after their last
+//!   let-go, longer than pressure alone would.
+//! - [`block_covering`]: which idle copies to let go when copies share
+//!   blocks that leave the device only when empty.
+//! - [`commit_cutoff`]: which spares kept for reuse to free when commit runs
+//!   short, the coldest first and no more than needed.
 
 use std::collections::HashMap;
 
@@ -27,8 +32,9 @@ pub enum Kept {
 pub struct IdleRule {
     /// A copy used in this many of the last 44 seconds is in use.
     pub hot_seconds: u32,
-    /// The least idle time of a copy in use, and the first step of one made
-    /// again soon after its let-go (doubled per step).
+    /// The least idle time of a copy in use. A copy made again soon after
+    /// its let-go waits this doubled once per step ([`Holds`]): twice it
+    /// after one such remake, four times after two.
     pub floor_ms: u64,
     /// The most a copy made again soon after is held.
     pub hold_most_ms: u64,
@@ -115,12 +121,12 @@ impl Holds {
     }
 }
 
-/// Copies of the device's memory placed in shared blocks (VIctory: 64 MiB
-/// heaps of textures) give the memory back only when the whole block goes.
-/// The guard's eviction weighs that ([`block_covering`]).
 /// A copy [`block_covering`] may let go: its key (VIctory: the title
-/// texture's address), its last use (a moment's low half: older is less), its bytes,
-/// and the block of the pool it lies in (`None`: an allocation of its own).
+/// texture's address), its last use (a moment's low half: older is less),
+/// its bytes, and the block of the pool it lies in (`None`: an allocation
+/// of its own). Copies of the device's memory placed in shared blocks
+/// (VIctory: 64 MiB heaps of textures) give the memory back only when the
+/// whole block goes; [`block_covering`] weighs that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub at: usize,
@@ -298,6 +304,60 @@ mod tests {
         // Nothing cold, no need: none.
         assert_eq!(commit_cutoff(&mut [(50_000, mib)], 60_000, 0, 30_000), None);
         assert_eq!(commit_cutoff(&mut [], 60_000, mib, 30_000), None);
+    }
+
+    #[test]
+    fn the_cutoff_keeps_warm_spares_with_no_need_and_frees_a_tied_group_whole() {
+        let mib = 1u64 << 20;
+        // Warm (older than a second, younger than cold): kept with no need.
+        assert_eq!(
+            commit_cutoff(&mut [(50_000, mib), (55_000, mib)], 60_000, 0, 30_000),
+            None
+        );
+        // Spares given back in the same tick share a time: a need met part
+        // way through them frees them all (the cut is a time).
+        let mut tied = [(40_000, 64 * mib), (40_000, 64 * mib), (40_000, 64 * mib)];
+        assert_eq!(commit_cutoff(&mut tied, 60_000, mib, 30_000), Some(40_000));
+    }
+
+    fn c(at: usize, used: u64, bytes: u64, block: Option<usize>) -> Candidate {
+        Candidate {
+            at,
+            used,
+            bytes,
+            block,
+        }
+    }
+
+    #[test]
+    fn whole_idle_blocks_go_first_then_own_allocations_then_the_weighed_need() {
+        const MIB: u64 = 1 << 20;
+        const BLOCK: u64 = 64 * MIB;
+        // Block 0: 3 MiB live, all idle. Block 1: 1 MiB live, all idle.
+        // Block 2: 8 MiB live, 4 of them idle (older than all the rest).
+        let live = [3 * MIB, MIB, 8 * MIB];
+        let copies = vec![
+            c(0x10, 5, MIB, Some(0)),
+            c(0x11, 6, 2 * MIB, Some(0)),
+            c(0x20, 7, MIB, Some(1)),
+            c(0x30, 1, 4 * MIB, Some(2)),
+            c(0x40, 9, 2 * MIB, None),
+        ];
+        let (out, chosen) = block_covering(copies.clone(), &live, BLOCK, BLOCK, 0, usize::MAX);
+        assert_eq!(
+            out,
+            vec![0x20],
+            "one block's worth: the one with the fewest bytes"
+        );
+        assert_eq!((chosen.blocks, chosen.drainable), (1, 2));
+        let (out, _) = block_covering(copies.clone(), &live, BLOCK, 2 * BLOCK + 1, 0, usize::MAX);
+        assert_eq!(out, vec![0x10, 0x11, 0x20, 0x40]);
+        assert!(
+            !out.contains(&0x30),
+            "a partly idle block never goes for the device's need"
+        );
+        let (out, chosen) = block_covering(copies, &live, BLOCK, 0, 0, usize::MAX);
+        assert!(out.is_empty() && chosen.drainable == 2, "no need: nothing");
     }
 
     #[test]

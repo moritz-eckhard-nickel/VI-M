@@ -138,7 +138,9 @@ impl Lowest {
         }
     }
 
-    /// Notes `limit` and gives the lowest of the last `n` (0s not counted).
+    /// Notes `limit` and gives the lowest of the last `n`. 0s (a look that
+    /// did not know the limit) are not counted: such a look goes by the
+    /// limits known lately, and only with none known is the result 0.
     pub fn note(&mut self, limit: u64) -> u64 {
         self.last[self.next % self.n] = limit;
         self.next = (self.next + 1) % self.n;
@@ -341,6 +343,15 @@ mod tests {
         // One look: the limit itself.
         let mut one = Lowest::new(1);
         assert_eq!((one.note(3), one.note(9)), (3, 9));
+    }
+
+    #[test]
+    fn a_look_that_does_not_know_the_limit_goes_by_the_ones_known() {
+        let mut b = Lowest::new(3);
+        assert_eq!(b.note(0), 0, "none known yet");
+        assert_eq!(b.note(12 * GIB), 12 * GIB);
+        assert_eq!(b.note(0), 12 * GIB);
+        assert_eq!(b.note(14 * GIB), 12 * GIB);
     }
 
     #[test]
