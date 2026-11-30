@@ -1082,6 +1082,25 @@ fn memory_now(video: Option<[u64; 4]>) {
         crate::residency::TRIMS.load(Ordering::Relaxed),
         breakdown
     );
+    if crate::asked_for!("VICTORY_MEMORY_BREAKDOWN") {
+        // Unlike residency's placement totals these are bytes alive now.
+        // Scratch spare is a subset of scratch all. GPU-visible fallback
+        // storage, CPU mirrors and file mappings can overlap other figures;
+        // this is attribution context, not an additive commit accounting.
+        tracing::info!(
+            process_private_mib = c.PagefileUsage >> 20,
+            lists_alive = ALIVE[0].load(Ordering::Relaxed),
+            scratch_all_mib = ALIVE[2].load(Ordering::Relaxed) >> 20,
+            scratch_spare_subset_mib = ALIVE[4].load(Ordering::Relaxed) >> 20,
+            list_other_upload_mib = ALIVE[7].load(Ordering::Relaxed) >> 20,
+            snapshot_idle_mib = crate::shadow::idle_snapshot_bytes() >> 20,
+            texture_staging_live_mib = crate::texture::live_staging_bytes() >> 20,
+            gpu_visible_system_memory_fallback_mib = crate::residency::fallback_live_bytes() >> 20,
+            cpu_private_mirror_mib = crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20,
+            cpu_file_mirror_mib = crate::shadow::FILE_CPU_BYTES.load(Ordering::Relaxed) >> 20,
+            "memory breakdown: live storage, overlapping categories; file mirrors are not private commit"
+        );
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
