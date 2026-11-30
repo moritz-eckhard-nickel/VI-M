@@ -108,6 +108,8 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+#[cfg(all(test, windows))]
+mod pops_tests;
 mod rect;
 #[cfg(all(test, windows))]
 mod sample_offsets_tests;
