@@ -1206,10 +1206,10 @@ pub extern "system" fn XGComputeBufferLayout(desc: *const BufferDesc, out: *mut 
     S_OK
 }
 
-/// The depth formats (XG's numbers are DXGI's): with stencil, 32- and
-/// 24-bit (typed and typeless), 32-bit float and 16-bit.
+/// Depth resource formats, including the Xbox-only D16_UNORM_S8_UINT (118).
+/// Its depth-only and stencil-only shader view formats are 119 and 120.
 fn is_depth_format(format: u32) -> bool {
-    matches!(format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55)
+    matches!(format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55 | 118)
 }
 
 /// `XGComputeOptimalDepthStencilSwizzleMode(format, width, height, depth or
@@ -1435,6 +1435,21 @@ mod tests {
         assert_eq!(XGValidateDescriptor(8, words.as_ptr(), 0), S_OK);
         assert_eq!(XGValidateDescriptor(5, words.as_ptr(), 0), E_INVALIDARG);
         assert_eq!(XGValidateDescriptor(4, std::ptr::null(), 0), E_INVALIDARG);
+    }
+
+    #[test]
+    fn xbox_d16_s8_validates_its_selected_depth_mode() {
+        const D16_UNORM_S8_UINT: u32 = 118;
+        for samples in [1, 2, 4, 8] {
+            let mut mode = NO_MODE;
+            XGComputeOptimalDepthStencilSwizzleMode(D16_UNORM_S8_UINT, 640, 480, 1, samples, 0, 0, 1, &mut mode);
+            assert_eq!(mode, Swizzle::SW_64KB_Z_X.0);
+            assert_eq!(XGValidateDepthStencilSwizzleMode(D16_UNORM_S8_UINT, samples, mode), S_OK);
+            // R16_UNORM_X8_TYPELESS and X16_TYPELESS_G8_UINT are shader views.
+            for view in [119, 120] {
+                assert_eq!(XGValidateDepthStencilSwizzleMode(view, samples, mode), E_INVALIDARG);
+            }
+        }
     }
 
     fn desc(width: u64, height: u32, mips: u16, format: u32, layout: u32) -> ResourceDesc {
