@@ -32,7 +32,9 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
 }
 
 fn main() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // Cargo may reuse the build-script binary across worktrees sharing a target.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
+    let src = Path::new(&manifest).join("src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let mut list = Vec::new();
