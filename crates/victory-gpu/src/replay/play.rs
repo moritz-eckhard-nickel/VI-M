@@ -584,6 +584,9 @@ pub struct Player {
     results: Option<ID3D12Resource>,
     /// Other buffers of ours that commands name.
     extra: HashMap<u32, ID3D12Resource>,
+    /// Resources made here without a place in a heap: an aliasing barrier
+    /// cannot name them ([`Player::barrier`]).
+    committed: HashSet<u32>,
     commands: Vec<Vec<Cmd>>,
     /// Resources in the states of the start (not those of the end).
     fresh: bool,
@@ -656,6 +659,7 @@ impl Player {
             card_writes: HashSet::new(),
             results: None,
             extra: HashMap::new(),
+            committed: HashSet::new(),
             commands,
             fresh: true,
             at: States::default(),
@@ -940,6 +944,9 @@ impl Player {
             };
             match (result, made) {
                 (Ok(()), Some(res)) => {
+                    if !matches!(r.place, Place::Placed { .. }) {
+                        self.committed.insert(r.id);
+                    }
                     // SAFETY: a live resource.
                     let va = if is_buffer {
                         unsafe { res.GetGPUVirtualAddress() }
@@ -3157,6 +3164,14 @@ impl Player {
                 before,
                 after,
             } => {
+                // The host aliases targets it places in shared heaps and names
+                // them here. One that was not placed when the frame was
+                // recorded (or is not placed here) shares no memory, and
+                // D3D12 refuses the whole list at Close for the barrier
+                // (E_INVALIDARG): it is left out.
+                if self.committed.contains(before) || self.committed.contains(after) {
+                    return None;
+                }
                 let side = |id: &u32| -> std::mem::ManuallyDrop<Option<ID3D12Resource>> {
                     // SAFETY: a borrowed pointer (or none) never released.
                     self.resource(*id)
