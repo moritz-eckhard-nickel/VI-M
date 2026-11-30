@@ -4753,10 +4753,27 @@ fn note_held(this: This) {
 /// A title slot was written with a view of the memory at `address` laid out
 /// as `desc`, or away from one: the texture made for such views, if there
 /// is one, is in use now ([`held_grace_ms`]). Never made here.
+///
+/// Called with a title slot's lock held: the table is only tried, never
+/// waited for. `texture_at` holds it while it makes a texture
+/// (`hand_out_resource`, which can wait on other threads); waiting here
+/// closed a circle with a slot write and froze the game (round 16 bench,
+/// 2026-11-30). A note missed now is a hint missed: the grace is a backstop.
 #[cfg(windows)]
 pub(crate) fn placed_named(address: u64, desc: &[u32; 14]) {
-    if let Some(texture) = placed_known(address, desc) {
-        note_held(texture);
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let found = match PLACED_TEXTURES.try_lock() {
+        Ok(map) => map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).copied(),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let map = e.into_inner();
+            map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).copied()
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let Some(texture) = found {
+        note_held(texture as This);
     }
 }
 
