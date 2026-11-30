@@ -1361,14 +1361,33 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // A `Once`, not a flag: a second caller (another thread that saw the
+    // loss, about to end the run) waits until the first has said it all.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+    SAID.call_once(|| {
+        // The device's own data first: the context below takes locks.
+        if dred_any() {
+            // SAFETY: a plain query.
+            if let Some(Err(e)) = host().map(|h| unsafe { h.device.GetDeviceRemovedReason() }) {
+                tracing::error!("device removed: {e}");
+            }
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
+        tracing::error!("when the host device went: {}", removal_context());
+    });
+}
+
+/// For a call that failed with `error` and does not end the run: if the
+/// device is gone (`DXGI_ERROR_DEVICE_REMOVED`, `_HUNG`, `_RESET`), says what
+/// the device-removed data holds, once ([`log_removal_context`]). The first
+/// call to see the loss may be a resource that could not be made, not a wait.
+pub(crate) fn removed_seen(error: &windows::core::Error) {
+    if dred_any() && matches!(error.code().0 as u32, 0x887A_0005..=0x887A_0007) {
+        log_removal_context();
     }
 }
 
@@ -9810,7 +9829,10 @@ impl Host {
                             stood(waiting);
                             working(true);
                         }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                        Err(e) => {
+                            removed_seen(&e);
+                            tracing::warn!(error = %e, "submissions sent ahead not waited for");
+                        }
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -10506,7 +10528,10 @@ impl Host {
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => {
+                        removed_seen(&e);
+                        tracing::warn!(error = %e, "host submission not waited for");
+                    }
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -10993,7 +11018,8 @@ impl HostList {
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if let Err(e) = back.Map(0, Some(&range), Some(&mut data)) {
+                removed_seen(&e);
                 return Vec::new();
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
@@ -11028,7 +11054,8 @@ impl HostList {
         // SAFETY: a read-back buffer the finished list resolved into; the
         // card writes it again only after the next close.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if let Err(e) = back.Map(0, Some(&range), Some(&mut data)) {
+                removed_seen(&e);
                 return;
             }
             let mapped = std::slice::from_raw_parts_mut(data.cast::<u64>(), count + 1);
@@ -14785,6 +14812,7 @@ impl Host {
                 buffer
             }
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -17366,6 +17394,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
@@ -17455,6 +17484,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
             }
@@ -17538,6 +17568,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }
