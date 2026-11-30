@@ -932,6 +932,73 @@ fn save_after_loads() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_AFTER_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// The early saves of a run, in a burst too
+/// (`VICTORY_LIBRARY_SAVE_EARLY=<pipelines>,<seconds>`, default `200,30`;
+/// either 0: not that one; `0`: none, as before): one once `made` pipelines
+/// were added since the last save, one once the title has been `world` in the
+/// world. Each is made once, while the library is still small
+/// ([`EARLY_LARGEST`]); the saves in a burst then come as before, every
+/// `VICTORY_LIBRARY_SAVE_BUSY_S` from the last one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Early {
+    made: u64,
+    world: std::time::Duration,
+}
+
+impl Early {
+    const NONE: Early = Early { made: 0, world: std::time::Duration::ZERO };
+    const DEFAULT: Early = Early { made: 200, world: std::time::Duration::from_secs(30) };
+
+    /// From the switch's value: unset or not numbers, the default.
+    fn of(value: Option<&str>) -> Early {
+        let Some(value) = value.map(str::trim) else {
+            return Early::DEFAULT;
+        };
+        let mut parts = value.split(',').map(|p| p.trim().parse::<u64>().ok());
+        match (parts.next().flatten(), parts.next(), parts.next()) {
+            (Some(0), None, None) => Early::NONE,
+            (Some(made), None, None) => Early { made, ..Early::DEFAULT },
+            (Some(made), Some(Some(secs)), None) => Early { made, world: std::time::Duration::from_secs(secs) },
+            _ => Early::DEFAULT,
+        }
+    }
+
+    /// Which early save is due, if any: 1 by the pipelines added, 2 by the
+    /// time in the world. The library is `bytes` (the last save's size, else
+    /// the file's at launch), `added` pipelines are not saved yet, the title
+    /// has been `in_world` in the world and `done` has the bits of those
+    /// made. None while `loading` says a load is in the driver: it is asked
+    /// last, only of a save that is due, and the save stays due.
+    fn due(
+        self,
+        bytes: u64,
+        added: u64,
+        in_world: Option<std::time::Duration>,
+        done: u8,
+        loading: impl FnOnce() -> bool,
+    ) -> Option<u8> {
+        if added == 0 || bytes >= EARLY_LARGEST {
+            return None;
+        }
+        let which = if self.made > 0 && done & 1 == 0 && added >= self.made {
+            1
+        } else if !self.world.is_zero() && done & 2 == 0 && in_world.is_some_and(|t| t >= self.world) {
+            2
+        } else {
+            return None;
+        };
+        (!loading()).then_some(which)
+    }
+}
+
+/// The early saves are for a library that was cold at launch or still is
+/// small: past this (the last save's size, else the file's at launch) a save
+/// in a burst writes enough to stall the title, and they are not made.
+const EARLY_LARGEST: u64 = 256 << 20;
+
+/// Saves that wrote the library ([`save`]), since the start.
+static SAVES: AtomicU64 = AtomicU64::new(0);
+
 /// As [`save`], from a worker while more pipelines are still queued.
 ///
 /// Every save serialises the whole library (over a gigabyte once it is warm)
@@ -939,8 +1006,8 @@ fn save_after_loads() -> bool {
 /// pipelines (a new area, a cutscene) that is exactly when the title is
 /// waiting on them, and the write competes with texture streaming for the
 /// disk. Saves in a burst are kept to one every `VICTORY_LIBRARY_SAVE_BUSY_S`
-/// seconds (default 180; 20 as before); the save when the queue runs dry and
-/// the one at exit are as they were.
+/// seconds (default 180; 20 as before), after the early ones ([`Early`]); the
+/// save when the queue runs dry and the one at exit are as they were.
 pub(crate) fn save_while_busy() {
     // Not while a load is in the driver: the serialise waits for it and every
     // load after waits behind the serialise. One run's second save held 20.8 s
@@ -955,6 +1022,35 @@ pub(crate) fn save_while_busy() {
         let secs = std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
         std::time::Duration::from_secs(secs)
     });
+    // A run that dies early (a device lost 40 s into the world) kept nothing
+    // it made, and the next start was cold again: the early saves. Never
+    // while a load is in the driver (as above, whatever
+    // VICTORY_LIBRARY_SAVE_AFTER_LOADS says): a later pipeline makes it.
+    static EARLY: OnceLock<Early> = OnceLock::new();
+    static EARLY_DONE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let early = *EARLY.get_or_init(|| Early::of(std::env::var("VICTORY_LIBRARY_SAVE_EARLY").ok().as_deref()));
+    if early != Early::NONE
+        && let Some(library) = library()
+        && let Some(which) = early.due(
+            SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)),
+            library.added.load(Ordering::Relaxed),
+            crate::world_since().map(|t| t.elapsed()),
+            EARLY_DONE.load(Ordering::Relaxed),
+            loads_running,
+        )
+    {
+        let (saves, added) = (SAVES.load(Ordering::Relaxed), library.added.load(Ordering::Relaxed));
+        save(false);
+        if SAVES.load(Ordering::Relaxed) > saves && EARLY_DONE.fetch_or(which, Ordering::Relaxed) & which == 0 {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            tracing::info!(
+                added,
+                by = if which == 1 { "pipelines added" } else { "time in the world" },
+                "host pipeline library saved early (VICTORY_LIBRARY_SAVE_EARLY=0: not)"
+            );
+        }
+        return;
+    }
     // A cold run is one burst from start to end, so it saved nothing until
     // its first 180 s: one made 708 pipelines, died 43 s into the game and
     // left the library as it was at launch (8,262 bytes), and the next run
@@ -1103,6 +1199,7 @@ pub(crate) fn save(now: bool) {
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
+            SAVES.fetch_add(1, Ordering::Relaxed);
             (size, lock)
         }
     };
@@ -1543,6 +1640,73 @@ mod tests {
         assert_eq!(s(1 << 30, None), 80);
         assert_eq!(s(4_781_301_298, None), 356);
         assert_eq!(s(4_781_301_298, Some(20)), 20);
+    }
+
+    /// `VICTORY_LIBRARY_SAVE_EARLY`: unset or unreadable, 200 pipelines and
+    /// 30 s in the world; `0` none; either part 0, not that one.
+    #[test]
+    fn the_early_saves_by_the_switch() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(Early::of(None), Early { made: 200, world: secs(30) });
+        assert_eq!(Early::of(Some("x")), Early::DEFAULT);
+        assert_eq!(Early::of(Some("1,2,3")), Early::DEFAULT);
+        assert_eq!(Early::of(Some("0")), Early::NONE);
+        assert_eq!(Early::of(Some(" 0 , 0 ")), Early::NONE);
+        assert_eq!(Early::of(Some("50")), Early { made: 50, world: secs(30) });
+        assert_eq!(Early::of(Some("50,10")), Early { made: 50, world: secs(10) });
+        assert_eq!(Early::of(Some("0,10")), Early { made: 0, world: secs(10) });
+        assert_eq!(Early::of(Some("50,0")), Early { made: 50, world: secs(0) });
+    }
+
+    /// Each early save once: by the pipelines added since the last save, and
+    /// by the time in the world with something added; nothing added, none.
+    #[test]
+    fn each_early_save_comes_once() {
+        let secs = std::time::Duration::from_secs;
+        let early = Early::DEFAULT;
+        let due = |early: Early, added, in_world, done| early.due(8_262, added, in_world, done, || false);
+        // A cold run in the menus: the first 200 pipelines.
+        assert_eq!(due(early, 199, None, 0), None);
+        assert_eq!(due(early, 200, None, 0), Some(1));
+        assert_eq!(due(early, 5_000, None, 1), None, "made once");
+        // In the world: at 30 s, whether or not the first was made.
+        assert_eq!(due(early, 10, Some(secs(29)), 1), None);
+        assert_eq!(due(early, 10, Some(secs(30)), 1), Some(2));
+        assert_eq!(due(early, 10, Some(secs(30)), 0), Some(2));
+        assert_eq!(due(early, 300, Some(secs(31)), 0), Some(1), "the pipelines' first");
+        assert_eq!(due(early, 300, Some(secs(31)), 1), Some(2), "then the world's");
+        assert_eq!(due(early, 300, Some(secs(500)), 3), None, "both made");
+        assert_eq!(due(early, 0, Some(secs(40)), 1), None, "nothing to save");
+        assert_eq!(due(Early::NONE, 5_000, Some(secs(500)), 0), None);
+        assert_eq!(due(Early { made: 0, ..early }, 5_000, None, 0), None);
+        assert_eq!(due(Early { made: 0, ..early }, 1, Some(secs(30)), 0), Some(2));
+        assert_eq!(due(Early { world: secs(0), ..early }, 199, Some(secs(500)), 0), None);
+    }
+
+    /// No early save of a library past [`EARLY_LARGEST`] (a warm one), and
+    /// none while a load is in the driver; that one is asked only of a save
+    /// that is due, which stays due for a later pipeline.
+    #[test]
+    fn no_early_save_of_a_large_library_or_beside_a_load() {
+        let secs = std::time::Duration::from_secs;
+        let early = Early::DEFAULT;
+        let asked = std::cell::Cell::new(0);
+        let loading = |answer: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                answer
+            }
+        };
+        assert_eq!(early.due(EARLY_LARGEST - 1, 200, None, 0, loading(false)), Some(1));
+        assert_eq!(early.due(EARLY_LARGEST, 200, None, 0, loading(false)), None, "a large library");
+        assert_eq!(early.due(1_352 << 20, 5_000, Some(secs(500)), 0, loading(false)), None, "a warm one");
+        assert_eq!(asked.get(), 1, "loads asked of the due save only");
+        assert_eq!(early.due(1 << 20, 200, None, 0, loading(true)), None, "a load runs");
+        assert_eq!(early.due(1 << 20, 10, Some(secs(40)), 1, loading(true)), None, "a load runs");
+        assert_eq!(early.due(1 << 20, 200, None, 0, loading(false)), Some(1), "still due after the load");
+        assert_eq!(early.due(1 << 20, 10, None, 0, loading(true)), None, "not due");
+        assert_eq!(asked.get(), 4, "not asked when nothing is due");
     }
 
     #[test]
