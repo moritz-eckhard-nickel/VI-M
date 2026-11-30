@@ -606,6 +606,8 @@ thread_local! {
 static GIVEN: Mutex<(u64, std::collections::VecDeque<(usize, usize)>)> = Mutex::new((0, std::collections::VecDeque::new()));
 /// [`GIVEN`]'s count, read with no lock.
 static GIVEN_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Counts allocation notifications even when no refusal has yet marked their vicinity.
+static ALLOCATIONS_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const GIVEN_KEPT: usize = 256;
 
 /// The MiB of address space a refused range touched, hashed to one bit
@@ -648,10 +650,8 @@ fn keep_refusals() -> bool {
 /// (ranges across reservations, and views), the same ranges again every
 /// frame though nothing about them changed, 2.6 ms of kernel calls a
 /// frame. Each thread keeps its own, so asking takes no lock all threads
-/// share. A refusal kept by mistake costs time, not correctness: the range
-/// is guarded, as any range the kernel refuses, and the asking after
-/// finds every page written since. Every 64 frames all are asked again, in
-/// case memory changed with nobody telling.
+/// share. The guarded fallback still watches mapped views. Every 64 frames
+/// all ranges are asked again in case memory changed with nobody telling.
 fn refusals_stand() -> u64 {
     crate::frame::current() / 64
 }
@@ -659,13 +659,14 @@ fn refusals_stand() -> u64 {
 /// The title was given memory at `[at, at + len)`: refusals of ranges that
 /// overlap it are asked again.
 fn refusals_given(at: usize, len: usize) {
-    use std::sync::atomic::Ordering::{Relaxed, Release};
+    use std::sync::atomic::Ordering::{Release, SeqCst};
     if len == 0 || !keep_refusals() {
         return;
     }
+    ALLOCATIONS_TOLD.fetch_add(1, SeqCst);
     let mut near = false;
     near_bits(at, at.saturating_add(len), |word, bit| {
-        near = NEAR[word].load(Relaxed) & bit != 0;
+        near = NEAR[word].load(SeqCst) & bit != 0;
         !near
     });
     if !near {
@@ -708,13 +709,31 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
     })
 }
 
+fn remember_refusal(first: usize, last: usize, allocations: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    near_bits(first * PAGE, last * PAGE, |word, bit| {
+        NEAR[word].fetch_or(bit, SeqCst);
+        true
+    });
+    refusals(|ranges| {
+        // If an allocation was reported since the probe began, its notice
+        // may already have been skipped or consumed above. A later notice
+        // sees the marked bits and will invalidate this entry if it overlaps.
+        if ALLOCATIONS_TOLD.load(SeqCst) == allocations {
+            ranges.insert((first, last));
+        }
+    });
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
+    let keep = keep_refusals();
+    if keep && refusals(|r| r.contains(&(first, last))) {
         return None;
     }
     FOUND.with(|found| {
@@ -724,6 +743,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
+        let allocations = keep.then(|| ALLOCATIONS_TOLD.load(SeqCst));
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
@@ -743,12 +763,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
-            if keep_refusals() {
-                near_bits(first * PAGE, last * PAGE, |word, bit| {
-                    NEAR[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-                    true
-                });
-                refusals(|r| r.insert((first, last)));
+            if let Some(allocations) = allocations {
+                remember_refusal(first, last, allocations);
             }
             return None;
         }
@@ -4517,6 +4533,44 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn a_late_refusal_cannot_hide_a_watched_allocation() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _one = one_view_test();
+        if !keep_refusals() {
+            return;
+        }
+        // SAFETY: private test memory, released below.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        for (offset, already_near) in [false, true].into_iter().enumerate() {
+            let at = p + offset * PAGE;
+            let first = at / PAGE;
+            let last = first + 1;
+            // Simulate a failed probe whose refusal has yet to be recorded.
+            let before = ALLOCATIONS_TOLD.load(SeqCst);
+            if already_near {
+                near_bits(at, at + PAGE, |word, bit| {
+                    NEAR[word].fetch_or(bit, SeqCst);
+                    true
+                });
+            }
+            std::thread::spawn(move || refusals_given(at, PAGE)).join().unwrap();
+            remember_refusal(first, last, before);
+
+            // SAFETY: a byte of the private write-watched allocation.
+            unsafe { (at as *mut u8).write_volatile(1) };
+            let _range = Asking::hold(first, last);
+            let written = kernel_written(first, last).expect("the new allocation is write-watched");
+            assert!(written.iter().any(|&(page, _)| page == first));
+        }
+        // SAFETY: the test's allocation, no longer used.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
