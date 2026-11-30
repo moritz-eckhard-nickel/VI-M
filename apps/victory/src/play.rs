@@ -163,6 +163,19 @@ const KEPT: &[&str] = &[
     "VICTORY_WHEEL_SCROLL_INVERT",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_PROMPTS",
+    // The card's budget and the texture queue's line, set by hand: cleared as
+    // stale switches, they never reached the layer, and a run that set
+    // `VICTORY_VRAM_BUDGET_MB=6000` and `VICTORY_TEXTURE_ROOM_PERCENT=70` in
+    // `play-xss.cmd` kept the 90 % default line and grew to 8,546 MB on an
+    // 8 GB card (0x8007000E). A settings file or `--more` still overrides
+    // these below.
+    "VICTORY_VRAM_BUDGET_MB",
+    "VICTORY_TEXTURE_ROOM_PERCENT",
+    "VICTORY_ROOM_REAL",
+    "VICTORY_FACE_HEADROOM_MB",
+    "VICTORY_CARD_ROOM_FOR_TARGETS_MB",
+    "VICTORY_TEXTURE_BUDGET_MB",
+    "VICTORY_TEXTURE_SOFT_MB",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
