@@ -1843,8 +1843,9 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "the title's writes beside the guards, since the start: {copies} copies (VICTORY_COPY_BESIDE=1), {blocks} blocks, {opened} opened; \
          {stores} stores (VICTORY_STORE_BESIDE=1), {unknown} not understood, {full} blocks opened for too many; left out for changing nothing: {stayed} stores, {copied_same} parts of copies, {records} copies of descriptors; \
-         the busiest stores (left out/changed): {}",
-        crate::titlewrite::busiest()
+         the busiest stores (left out/changed): {}; the code of stores not understood (first bytes, count): {}",
+        crate::titlewrite::busiest(),
+        crate::titlewrite::unknown_codes()
     );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and

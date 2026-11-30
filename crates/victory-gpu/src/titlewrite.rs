@@ -307,6 +307,40 @@ pub(crate) fn busiest() -> String {
     all.iter().take(16).map(of).collect::<Vec<_>>().join(", ")
 }
 
+/// Faulting stores the decoder did not understand, by their first six code
+/// bytes (diagnostics): which forms to teach it next. Lock-free, as it is
+/// counted in the fault handler: a key is the bytes with a mark above them.
+#[cfg(feature = "diagnostics")]
+static UNKNOWN: [[AtomicU64; 2]; 64] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 64];
+
+#[cfg(feature = "diagnostics")]
+fn note_unknown(code: &[u8; 15]) {
+    let mut bytes = [0u8; 8];
+    bytes[..6].copy_from_slice(&code[..6]);
+    let key = u64::from_le_bytes(bytes) | 1 << 56;
+    let start = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+    for i in 0..UNKNOWN.len() {
+        let [k, n] = &UNKNOWN[(start + i) % UNKNOWN.len()];
+        match k.compare_exchange(0, key, Relaxed, Relaxed) {
+            Ok(_) => {}
+            Err(other) if other == key => {}
+            Err(_) => continue,
+        }
+        n.fetch_add(1, Relaxed);
+        return;
+    }
+}
+
+/// The code bytes of the most frequent stores not understood, for the log.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn unknown_codes() -> String {
+    let mut all: Vec<(u64, u64)> =
+        UNKNOWN.iter().map(|[k, n]| (k.load(Relaxed), n.load(Relaxed))).filter(|s| s.0 != 0).collect();
+    all.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
+    let hex = |key: u64| key.to_le_bytes()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>();
+    all.iter().take(12).map(|&(key, n)| format!("{} {n}", hex(key))).collect::<Vec<_>>().join(", ")
+}
+
 /// Does the store that faulted at `at`, a byte of a guarded block, beside the
 /// guards; `false` if it is to open the block (and nothing was done).
 pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) -> bool {
@@ -325,6 +359,10 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
     };
     let Some(store) = there.then(|| decode::store(&code, context)).flatten() else {
         add(4);
+        #[cfg(feature = "diagnostics")]
+        if there {
+            note_unknown(&code);
+        }
         return false;
     };
     const BLOCK: usize = crate::watch::PAGE;
