@@ -587,6 +587,19 @@ fn spawn_backdrop(hwnd: HWND, area: RECT) {
                 height,
                 wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
             );
+            // A window just mapped lands on top whatever Z-order was asked
+            // for: xfwm4 put this black backdrop over the game (2026-11-29,
+            // under Proton; the Alt-Tab thumbnail held the picture). To the
+            // bottom of the stack, where it was meant to be.
+            wm::SetWindowPos(
+                backdrop,
+                1usize as _, // HWND_BOTTOM
+                0,
+                0,
+                0,
+                0,
+                wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE,
+            );
         }
         tracing::info!(rect = ?(x, y, width, height), created = !backdrop.is_null(), "black backdrop for the bars");
     }
