@@ -153,6 +153,16 @@ const SETTINGS: &[(&str, &str)] = &[
     // to a point on every card, Series S and X, RT on and off (#4028 #4055
     // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
     // note in shadow.rs describes. Their gain was 1 fps.
+    // Compute programs folded today (two console lanes per host lane, doubled registers) that the
+    // translator also takes in an exact unfolded form (wave-wide branches, local waves as the
+    // allocation idiom, deep skips; `victory translate --validate` passes for every one, 47
+    // programs, while the other 103 folded ones stay folded). Measured on an RTX 5070 (Series X,
+    // 2560x1440, DLSS balanced): heavy scenes of ~12,700 draws 17-21 fps with the particle light
+    // atlases alone (as #3896), 21.4-24.2 with 23 more, the card's wait for them gone; picture
+    // checked in play. Two are approximate only in a
+    // loop bound (the particle light atlases, read in their code). The foliage culling
+    // (CS_Tree_BatchCull, _ImposterOnly, CS_DrawBatch) is among them: watch trees for flicker.
+    ("VICTORY_WAVE_FOLDED_SKIP", "CS_AlphTransmissionPrefilterMip_610a2fad_Wrapped,CS_CollisionRaytraced_2776e795_Wrapped,CS_GenerateShaderBinOffsets_84edd24c_Wrapped,CS_IrradianceCache_IntegrateIrradianceSH_cb05754f_Wrapped,CS_IrradianceCache_ShadeSecondary_185f8341_Wrapped,CS_IrradianceCache_Shade_823aad37_Wrapped,CS_RayPrePass_Opaque_SSR_a80bdf75_Wrapped,CS_RayPrePass_Water_SSR_5f27049d_Wrapped,CS_ScanMip0_bc5bc6d8_Wrapped,CS_ScanMip3_eb67b668_Wrapped,CS_ShadowRenderTiledCascadesAlpha_9945271c_Wrapped,CS_ShadowRenderTiledCascades_9945271c_Wrapped,CS_ShadowRenderTiledMiscAlpha_9945271c_Wrapped,CS_ShadowRenderTiledMiscCB_9945271c_Wrapped,CS_ShadowRenderTiledMisc_9945271c_Wrapped,CS_SortRayTiles_663796eb_Wrapped,CS_Tiling_Generate_Alpha_fe0149af_Wrapped,CS_Tiling_Generate_Water_4daa67a3_Wrapped,CS_TransmissionVolumetrics_Tiled_LocalLights_ff333313_Wrapped,CS_TransmissionVolumetrics_Tiled_ff333313_Wrapped,CS_UpdateParticles_cbe24474_Wrapped,CS_Visibility_7226f52c_Wrapped,ptfx_CS_PreRenderSprite_851f6c83_Wrapped,ptfx_CS_lightAtlas_Sprite_7939318e_Wrapped,ptfx_CS_lightAtlas_Trail_7939318e_Wrapped,CS_TransmissionVolumetricsSubmerged_bbfb2953_Wrapped,CS_Classification_Water_6fdb6e78_Wrapped,CS_Disocclusion_6789256b_Wrapped,CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped,CS_MinMax_Int_SinglePlane_Parallel_0c37f5de_Wrapped,CS_MinMax_Float_DualPlane_Parallel_8058dcc9_Wrapped,CS_MinMax_Float_SinglePlane_Parallel_8058dcc9_Wrapped,CS_SceneColorTemporalResolveDualOutputDOFAware_ecd3fb1f_Wrapped,CS_TemporalResolve1_Alpha_68979fba_Wrapped,CS_Tiling_Generate_Opaque_fe0149af_Wrapped,CS_VarianceFilterAlpha_b92710bc_Wrapped,CS_ProjDecalReduceClassification_Scalarized_98508564_Wrapped,CS_ShadowRenderTiledMiscHair_9945271c_Wrapped,CS_CalcRasterClassificationListCounts_71bbdf9d_Wrapped,CS_DefragHeap_ComputeRelocations_9e6def81_Wrapped,CS_ScanMip2_4d199c44_Wrapped,CS_ScanMip1_8da49b1b_Wrapped,CS_RayPrePass_Alpha_a80bdf75_Wrapped,CS_Tree_BatchCull_c47eb2b0_Wrapped,CS_Tree_BatchCull_ImposterOnly_c47eb2b0_Wrapped,CS_DrawBatch_678d221c_Wrapped"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
