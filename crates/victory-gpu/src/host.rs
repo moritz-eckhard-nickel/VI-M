@@ -1000,19 +1000,24 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // A `Once`, not a flag: a second caller (another thread that saw the
+    // loss, about to end the run) waits until the first has said it all.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        // SAFETY: a plain query.
-        if let Some(Err(e)) = host().map(|h| unsafe { h.device.GetDeviceRemovedReason() }) {
-            tracing::error!("device removed: {e}");
+    SAID.call_once(|| {
+        // The device's own data first: the context below takes locks.
+        if dred_any() {
+            // SAFETY: a plain query.
+            if let Some(Err(e)) = host().map(|h| unsafe { h.device.GetDeviceRemovedReason() }) {
+                tracing::error!("device removed: {e}");
+            }
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
         }
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
-    }
+        tracing::error!("when the host device went: {}", removal_context());
+    });
 }
 
 /// For a call that failed with `error` and does not end the run: if the
