@@ -443,7 +443,9 @@ Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstöß
 nur berichtet, sondern weitergearbeitet, bis der nächste Schritt fertig ist: offene Runde
 weiterbauen (Merge, Tests, Release-Build, Docs, nach `E:\gta6\gta6` kopieren, Autotest,
 Fork pushen), danach die nächste Runde aus der Kandidatenliste (`RUNDE6-KANDIDATEN.md` im
-Build-Ordner) anfangen. Es gelten weiter: nichts kopieren und keinen Autotest starten,
+Build-Ordner) anfangen. Dabei nicht nur auf PRs anderer warten: Fehler und Engpässe, die
+Logs, Autotest oder Screenshots zeigen, selbst beheben (eigene Commits, mit Messung davor und
+danach im Autotest), auch dort, wo es schon fremde PRs gibt. Es gelten weiter: nichts kopieren und keinen Autotest starten,
 während das Spiel läuft; nie ins Upstream-Repo; kein Force-Push; Regel 1.
 
 ## Was noch fehlt
