@@ -21,6 +21,12 @@
 //! minute). When this was written that sweep found no panic, nor did one
 //! of the same kind in a debug build with overflow checks.
 //!
+//! What it does not reach: every program is a compute program with an empty
+//! root layout, so the vertex and pixel paths of `io::raise` and the lowering,
+//! and `resource::track` with a real layout, are left out. And what it cannot
+//! report: an endless loop in a stage hangs the test instead of failing it, and
+//! a stack overflow ends the process instead of naming a seed.
+//!
 //! The ISA census (`emit::census_tests`) puts each opcode alone in a
 //! straight program; this puts them together, with the branches and EXEC
 //! changes that only `structure` and the lowering of control flow see.
