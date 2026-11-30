@@ -220,7 +220,11 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
     `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
     **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
-    `bindings.ini`.
+    `%LOCALAPPDATA%\victory\bindings.ini` (in `VICTORY_HOME` when that is set;
+    the console names it on its `mouse/keyboard on:` line). That copy is made
+    from the `bindings.ini` in this repository the first time, and editing the
+    repository's file afterwards changes nothing. F1's **KEY BINDINGS** and a
+    save in an editor both take effect while the game runs, within a second.
 
 **Building it yourself instead**
 

@@ -4,7 +4,7 @@ use super::{
 };
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm},
@@ -209,12 +209,55 @@ fn load() -> Option<Bindings> {
 }
 
 /// The bindings, read again each time F1's KEY BINDINGS wrote the file
-/// (`victory_gpu::MNK_BINDINGS_CHANGED`); a file that no longer reads keeps the last ones.
+/// (`victory_gpu::MNK_BINDINGS_CHANGED`) or it was saved by hand ([`hand_edits`]); a file
+/// that no longer reads keeps the last ones.
 fn config() -> Option<Arc<Bindings>> {
     static CONFIG: Mutex<(u32, Option<Option<Arc<Bindings>>>)> = Mutex::new((0, None));
-    let changed = victory_gpu::MNK_BINDINGS_CHANGED.load(Relaxed);
+    let changed = victory_gpu::MNK_BINDINGS_CHANGED.load(Relaxed).wrapping_add(hand_edits());
     let mut c = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     refresh(&mut c, changed, load)
+}
+
+/// How often [`hand_edits`] looks at the bindings file: a save in an editor is in use within a
+/// second, and the pad poll, every few milliseconds, does not ask the file system each time.
+const HAND_EDIT_CHECK: Duration = Duration::from_secs(1);
+
+/// How many times the bindings file (`VICTORY_MNK_BINDINGS`) was saved since the start, by
+/// its modification time. Before, only F1's KEY BINDINGS made [`config`] read it again, so a
+/// key changed in `bindings.ini` with the game running did nothing until a restart (#1283).
+fn hand_edits() -> u32 {
+    static WATCH: Mutex<Stamp> = Mutex::new(Stamp { checked: None, seen: None, edits: 0 });
+    let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    w.note(Instant::now(), || {
+        let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
+        std::fs::metadata(file).and_then(|m| m.modified()).ok()
+    })
+}
+
+/// [`hand_edits`]'s rule: the first look only remembers the modification time (that file is the
+/// one the first read takes); a later one, at most every [`HAND_EDIT_CHECK`], counts an edit
+/// when the time moved, also from or to a file that is not there (an editor that replaces it).
+struct Stamp {
+    checked: Option<Instant>,
+    seen: Option<SystemTime>,
+    edits: u32,
+}
+
+impl Stamp {
+    fn note(&mut self, now: Instant, modified: impl FnOnce() -> Option<SystemTime>) -> u32 {
+        match self.checked {
+            Some(at) if now.saturating_duration_since(at) < HAND_EDIT_CHECK => {}
+            first => {
+                let stamp = modified();
+                if first.is_some() && stamp != self.seen {
+                    self.edits = self.edits.wrapping_add(1);
+                }
+                self.seen = stamp;
+                self.checked = Some(now);
+            }
+        }
+        self.edits
+    }
 }
 
 /// [`config`]'s rule: `state` is the write count last read at and what was read (`None`: not
@@ -442,6 +485,27 @@ mod tests {
         let kept = refresh(&mut state, 2, || parse("RT = LeftClick").ok()).expect("the last bindings kept");
         assert_eq!(kept.axes[1], [1]);
         assert!(refresh(&mut state, 2, || -> Option<Bindings> { panic!("read again with no write") }).is_some());
+    }
+
+    /// A save by hand is an edit once the time moved, looked at no more than once a second;
+    /// the first look is the start, not an edit, and a file replaced (gone, then back) counts.
+    #[test]
+    fn a_bindings_file_saved_by_hand_counts_as_an_edit() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let t = |s| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        let mut w = Stamp { checked: None, seen: None, edits: 0 };
+        assert_eq!(w.note(at(0), || t(100)), 0, "the start is not an edit");
+        assert_eq!(w.note(at(500), || -> Option<SystemTime> { panic!("looked again within the second") }), 0);
+        assert_eq!(w.note(at(1000), || t(100)), 0, "unchanged");
+        assert_eq!(w.note(at(2000), || t(105)), 1, "saved");
+        assert_eq!(w.note(at(3000), || None), 2, "replaced: gone");
+        assert_eq!(w.note(at(4000), || t(107)), 3, "replaced: back");
+        assert_eq!(w.note(at(5000), || t(107)), 3);
+        // With no file named, nothing is ever an edit.
+        let mut none = Stamp { checked: None, seen: None, edits: 0 };
+        assert_eq!(none.note(at(0), || None), 0);
+        assert_eq!(none.note(at(2000), || None), 0);
     }
 
     #[test]
