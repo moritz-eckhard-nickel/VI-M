@@ -17,7 +17,14 @@
 //!   lock, condition and park of the standard library is a `WaitOnAddress`),
 //!   each with the thread that woke it and where it waited;
 //! - kernel calls on the address space that took long;
-//! - the card: when each submission began and ended on it (timestamps).
+//! - the card: when each submission began and ended on it (timestamps);
+//! - instruction and stack samples of the title's submitting threads, with
+//!   a sleep of at least 250 microseconds after each scan. Scan cost and OS
+//!   scheduling jitter determine the actual cadence; this is not a fixed
+//!   4 kHz sampler. Sleeping keeps the observer from busy-waiting on a core,
+//!   at the cost of fewer samples and longer gaps that can miss short work.
+//!   Compare actual sample counts and timestamp intervals, not a presumed
+//!   sampling frequency, when interpreting captures.
 //!
 //! Without the variable nothing is wrapped and a span is one load of a
 //! flag; a build without `diagnostics` has nothing of it.

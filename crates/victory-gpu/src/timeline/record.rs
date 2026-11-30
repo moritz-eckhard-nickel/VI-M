@@ -365,9 +365,10 @@ pub(crate) fn title_thread() {
     }
 }
 
-/// Looks every quarter of a millisecond where the title's submitting threads
-/// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// Samples where the title's submitting threads are while recording:
+/// what they do outside our calls (a loop on a value in memory has no event
+/// of its own). Each scan is followed by at least 250 microseconds asleep;
+/// scan time and the scheduler's wake-up latency set the actual interval.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
@@ -428,15 +429,18 @@ fn sample() {
             }
             put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
         }
-        let until = ticks() + frequency() / 4000;
-        while ticks() < until {
-            std::hint::spin_loop();
-        }
+        sample_pause();
     }
     for (_, handle) in open {
         // SAFETY: opened above.
         unsafe { CloseHandle(handle) };
     }
+}
+
+/// Yield the core between scans: busy-waiting here would make the
+/// profiler itself consume a core throughout the recorded window.
+fn sample_pause() {
+    std::thread::sleep(std::time::Duration::from_micros(250));
 }
 
 /// `frames` among the stacks: its place, plus one.
@@ -724,7 +728,131 @@ pub(super) fn stood_at(object: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{frequency, parse, sample_pause, ticks};
+
+    /// Asset-free measurement of the pause alone: no thread is suspended
+    /// and no recording or GPU work is started. Run with diagnostics and
+    /// `timeline::record::tests::sample_pacing -- --ignored --nocapture`.
+    /// Scheduler-dependent timings are printed, never asserted as CI limits.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn sample_pacing() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+        fn cpu_ticks() -> u64 {
+            let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+            // SAFETY: this thread and four complete, writable FILETIME values.
+            assert_ne!(unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) }, 0);
+            let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+            ticks(kernel) + ticks(user)
+        }
+
+        println!("mode,wall_ms,cpu_ms,cpu_percent,waits,median_us,p95_us,p99_us,max_us");
+        for spin in [true, false, false, true] {
+            let mut waits = Vec::with_capacity(5000);
+            let cpu = cpu_ticks();
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(1) {
+                let at = Instant::now();
+                if spin {
+                    // The previous sampler's pacing, as a control.
+                    let until = ticks() + frequency() / 4000;
+                    while ticks() < until {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    sample_pause();
+                }
+                waits.push(at.elapsed().as_secs_f64() * 1e6);
+            }
+            let wall_ms = began.elapsed().as_secs_f64() * 1000.0;
+            let cpu_ms = (cpu_ticks() - cpu) as f64 / 10_000.0;
+            waits.sort_by(f64::total_cmp);
+            let n = waits.len();
+            let mode = if spin { "spin control" } else { "sampler sleep" };
+            println!("{mode},{wall_ms:.3},{cpu_ms:.3},{:.3},{n},{:.3},{:.3},{:.3},{:.3}",
+                100.0 * cpu_ms / wall_ms, waits[n / 2], waits[n * 95 / 100], waits[n * 99 / 100], waits[n - 1]);
+        }
+    }
+
+    /// Exercise the real sampler against only this test's Rust workers,
+    /// never another process. The recorder has global state, also used by
+    /// report tests: run this exact ignored test in a process of its own.
+    #[test]
+    #[ignore = "samples its own workers; run in a process of its own"]
+    fn own_workers_are_sampled_and_the_sampler_stops() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Stop both kinds of scoped thread even when setup or a join fails.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                super::ON.store(false, Ordering::SeqCst);
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        assert!(!super::on(), "this test needs a process of its own");
+        super::make_room();
+        for count in [0, 1, 3] {
+            let running = AtomicBool::new(true);
+            let entered = AtomicUsize::new(0);
+            let began = Instant::now();
+            let (ids, data, finished_at_end) = std::thread::scope(|scope| {
+                let _stop = Stop(&running);
+                super::begin();
+                let (ready, registered) = std::sync::mpsc::channel();
+                for _ in 0..count {
+                    let (ready, running, entered) = (ready.clone(), &running, &entered);
+                    scope.spawn(move || {
+                        super::title_thread();
+                        ready.send(super::thread()).unwrap();
+                        entered.fetch_add(1, Ordering::Release);
+                        // No locks or allocations while the sampler may
+                        // briefly suspend this owned worker.
+                        while running.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                    });
+                }
+                drop(ready);
+                let ids: Vec<u32> = registered.into_iter().take(count).collect();
+                // Receiving an ID can happen before send() returns. Wait
+                // until every worker has left the channel implementation.
+                while entered.load(Ordering::Acquire) != count {
+                    std::thread::yield_now();
+                }
+                let sampler = scope.spawn(super::sample);
+                std::thread::sleep(Duration::from_millis(100));
+                let data = super::end();
+                // A measurement rather than a scheduler deadline assertion:
+                // a heavily loaded host may resume this thread first.
+                let finished_at_end = sampler.is_finished();
+                sampler.join().expect("the sampler completed");
+                running.store(false, Ordering::Release);
+                (ids, data, finished_at_end)
+            });
+            // Every sampler and worker is joined before inspecting shared
+            // recording state or starting the next capture.
+            assert_eq!(ids.len(), count);
+            assert_eq!(data.lost, 0);
+            let samples: Vec<_> = data.events.iter().filter(|event| event.kind == super::Kind::Sample).collect();
+            assert!(samples.iter().all(|event| ids.contains(&event.thread) && event.a != 0));
+            for id in &ids {
+                assert!(samples.iter().any(|event| event.thread == *id), "worker {id} was not sampled");
+            }
+            assert!(!super::on());
+            assert!(super::TITLES.iter().all(|id| id.load(Ordering::Acquire) == 0));
+            assert_eq!(super::NEXT.load(Ordering::Acquire), 0);
+            assert_eq!(super::NEXT_STACK.load(Ordering::Acquire), 0);
+            println!("workers={count}, samples={}, sampler_finished_at_end={finished_at_end}, elapsed_ms={:.3}",
+                samples.len(), began.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
 
     #[test]
     fn a_timeline_is_asked_for_by_seconds_frames_and_a_file() {
