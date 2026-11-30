@@ -1017,6 +1017,32 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Experimental `VICTORY_ASK_ONCE_GAP_MIB` limits the gap between ranges
+/// in a single asking. Zero merges only touching or overlapping ranges.
+/// Unset or invalid values preserve the original 8 MiB gap. The run size
+/// cap, holds, fallback queries and journal publication are unchanged.
+pub(crate) fn ask_once_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| parse_ask_once_gap(std::env::var("VICTORY_ASK_ONCE_GAP_MIB").ok().as_deref()))
+}
+
+fn parse_ask_once_gap(setting: Option<&str>) -> usize {
+    setting.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n <= 64)
+        .map_or(AHEAD_GAP, |mib| (mib << 20) / PAGE)
+}
+
+#[cfg(test)]
+#[test]
+fn ask_once_gap_override_is_bounded() {
+    for setting in [None, Some("65"), Some("-1"), Some("bad")] {
+        assert_eq!(parse_ask_once_gap(setting), AHEAD_GAP);
+    }
+    assert_eq!(parse_ask_once_gap(Some("0")), 0);
+    assert_eq!(parse_ask_once_gap(Some("1")), (1 << 20) / PAGE);
+    assert_eq!(parse_ask_once_gap(Some("64")), (64 << 20) / PAGE);
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) in a single pass, including lone ranges, and lets that asking
 /// stand until [`ask_once_end`].
@@ -1038,6 +1064,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
+    let gap = ask_once_gap();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -1045,7 +1072,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -2469,9 +2496,34 @@ fn published_after_tell(start: usize, end: usize) -> bool {
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    // Only the benchmark's submitting thread enables this. Never part of
+    // the shipping runtime, and the global counters retain their meaning.
+    static PROFILE_ASKS: std::cell::RefCell<Option<[u64; 13]>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn profile_asks_start() {
+    PROFILE_ASKS.with(|counts| *counts.borrow_mut() = Some([0; 13]));
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn profile_asks_end() -> [u64; 13] {
+    PROFILE_ASKS.with(|counts| counts.borrow_mut().take().unwrap_or_default())
+}
+
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    PROFILE_ASKS.with(|counts| {
+        if let Ok(mut counts) = counts.try_borrow_mut()
+            && let Some(counts) = counts.as_mut()
+        {
+            counts[what] += n;
+        }
+    });
 }
 
 /// [`ASKS`], taken.
@@ -2638,7 +2690,19 @@ fn open_one_view() -> bool {
 fn rest() -> std::time::Duration {
     #[cfg(test)]
     {
-        REST_IN_TEST.get()
+        // The isolated frame benchmark can model the runtime's resting
+        // policy on every worker; ordinary tests keep their local setting.
+        static BENCH_REST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        if let Some(us) = *BENCH_REST.get_or_init(|| {
+            std::env::var("VICTORY_BENCH_GUARD_REST_US")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&us| us <= 100_000)
+        }) {
+            std::time::Duration::from_micros(us)
+        } else {
+            REST_IN_TEST.get()
+        }
     }
     #[cfg(not(test))]
     {
@@ -2676,7 +2740,17 @@ thread_local! {
 fn hot() -> Option<std::time::Duration> {
     #[cfg(test)]
     {
-        let keep = HOT_IN_TEST.get();
+        static BENCH_HOT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let keep = if let Some(ms) = *BENCH_HOT.get_or_init(|| {
+            std::env::var("VICTORY_BENCH_GUARD_HOT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms <= 1000)
+        }) {
+            std::time::Duration::from_millis(ms)
+        } else {
+            HOT_IN_TEST.get()
+        };
         (!keep.is_zero()).then_some(keep)
     }
     #[cfg(not(test))]

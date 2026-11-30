@@ -120,6 +120,12 @@ pub(crate) mod stat {
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
 
+/// Snapshot existing counters without resetting them (isolated benchmark).
+#[cfg(test)]
+pub(crate) fn bench_stats() -> [u64; stat::COUNT] {
+    std::array::from_fn(|i| STATS[i].load(Ordering::Relaxed))
+}
+
 pub(crate) fn count(which: usize, n: u64) {
     STATS[which].fetch_add(n, Ordering::Relaxed);
 }
