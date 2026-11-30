@@ -2106,6 +2106,18 @@ mod tests {
         });
     }
 
+    /// The tests that wait ([`wait_within`]) take turns, each with frames
+    /// later than every frame one of them used before: the frame budgets are
+    /// shared, and a frame older than a budget's own gets no wait there
+    /// ([`time_for_frame`]), so one test's frames could otherwise leave
+    /// another's draws with nothing to wait for.
+    fn wait_turn(frames: u64) -> (std::sync::MutexGuard<'static, ()>, u64) {
+        static TURN: Mutex<()> = Mutex::new(());
+        static NEXT: AtomicU64 = AtomicU64::new(u64::MAX - (1 << 32));
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        (turn, NEXT.fetch_add(frames, Ordering::Relaxed))
+    }
+
     /// A pass over the screen that is not made is waited for its budget once
     /// in all, not in every frame that draws it: then as other draws are.
     /// (Budgets of 300 ms and 20 ms stand for 10 s and 500 ms.)
@@ -2116,7 +2128,7 @@ mod tests {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         assert!(p.waits_as_screen());
         let (screen, draw) = (Duration::from_millis(300), Duration::from_millis(20));
-        let frame = u64::MAX - 1000;
+        let (_turn, frame) = wait_turn(5);
         let began = Instant::now();
         wait_within(&p, frame, screen, draw);
         let first = began.elapsed();
@@ -2139,7 +2151,7 @@ mod tests {
         assert!(p.waits_as_screen());
         let (screen, draw) = (Duration::from_millis(500), Duration::from_millis(20));
         p.screen_waited_us.store(400_000, Ordering::Relaxed);
-        let frame = u64::MAX - 0x3788;
+        let (_turn, frame) = wait_turn(1);
         let second_done = AtomicBool::new(false);
         let await_thread = |ready: &dyn Fn() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -2177,11 +2189,12 @@ mod tests {
         p.screen = true;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         let p = Arc::new(p);
+        let (_turn, frame) = wait_turn(1);
         let waiter = {
             let p = Arc::clone(&p);
             std::thread::spawn(move || {
                 let began = Instant::now();
-                wait_within(&p, u64::MAX - 2000, Duration::from_secs(5), Duration::from_millis(20));
+                wait_within(&p, frame, Duration::from_secs(5), Duration::from_millis(20));
                 began.elapsed()
             })
         };
@@ -2193,6 +2206,7 @@ mod tests {
         let waited = waiter.join().unwrap();
         assert!(p.made.get().is_none() && p.retry_waits(), "put off, not refused");
         assert!(waited < Duration::from_secs(2), "ended with the put-off: {waited:?}");
+        assert!(waited >= Duration::from_millis(30), "it waited for the build until then: {waited:?}");
         let charged = Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed));
         assert!(charged < Duration::from_secs(2), "only what was waited is charged: {charged:?}");
         assert_eq!(p.screen_reserved_us.load(Ordering::Relaxed), 0, "the unused reservation was released");
