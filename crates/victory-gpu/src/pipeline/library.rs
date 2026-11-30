@@ -1035,10 +1035,7 @@ pub(crate) fn pipeline(
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
+        format!("pipeline library: made {label} in {:.1} ms ({})", began.elapsed().as_secs_f64() * 1e3, not_loaded(&refused))
     });
     note_live(&wide, &pso);
     let _all = one_call();
@@ -1054,6 +1051,18 @@ pub(crate) fn pipeline(
         }
     }
     Ok(pso)
+}
+
+/// Why the library did not give a pipeline, for the trail. A load answers
+/// E_INVALIDARG for a name the library does not hold (or holds with another
+/// description): the first time of every pipeline, not a failure, though
+/// device-loss reports quoted "did not load it (0x80070057)" as one.
+fn not_loaded(refused: &windows::core::Error) -> String {
+    if refused.code() == windows::Win32::Foundation::E_INVALIDARG && !never_load() {
+        "new: not in the library yet".to_owned()
+    } else {
+        format!("the library did not load it: {refused}")
+    }
 }
 
 /// Whether a load from the library is running on any thread.
@@ -1879,6 +1888,16 @@ mod tests {
         assert_eq!(s(1 << 30, None), 80);
         assert_eq!(s(4_781_301_298, None), 356);
         assert_eq!(s(4_781_301_298, Some(20)), 20);
+    }
+
+    /// A name the library does not hold is told as new, other refusals as
+    /// they came.
+    #[test]
+    fn a_pipeline_not_in_the_library_is_new() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        assert_eq!(not_loaded(&windows::core::Error::from_hresult(E_INVALIDARG)), "new: not in the library yet");
+        let other = not_loaded(&windows::core::Error::from_hresult(E_OUTOFMEMORY));
+        assert!(other.starts_with("the library did not load it: "), "{other}");
     }
 
     /// `VICTORY_LIBRARY_SAVE_EARLY`: unset or unreadable, 200 pipelines and
