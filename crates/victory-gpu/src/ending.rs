@@ -18,8 +18,24 @@ use windows_sys::Win32::System::Threading::{
 
 /// How long the driver and the DLLs get to end before the process is ended
 /// outright (`VICTORY_EXIT_WAIT_MS`, 0 = end at once as before).
+///
+/// 4 s by default (moritz-low-vram): on native Windows the driver writes its
+/// shader cache while the game runs and the pipeline library is saved before
+/// the wait, so the teardown has little to finish. 15 s left `victory.exe`
+/// behind for up to 20 s after the window closed (with the 3-4 s the title's
+/// suspension takes), which read as "it does not close" on an RTX 2080 SUPER.
 fn exit_wait_ms() -> u32 {
-    std::env::var("VICTORY_EXIT_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
+    std::env::var("VICTORY_EXIT_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4_000)
+}
+
+/// Adds `line` to the play log (`VICTORY_LOG_FILE`, which the reaper inherits),
+/// if there is one: the reaper has no logging of its own.
+fn note_in_log(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("VICTORY_LOG_FILE").filter(|p| !p.is_empty()) else { return };
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 /// Starts `victory reap <this pid> <ms>`: whether it started.
@@ -92,7 +108,11 @@ pub fn reap_from_args() -> bool {
             return true;
         }
         if WaitForSingleObject(h, ms) == WAIT_TIMEOUT {
-            TerminateProcess(h, 1);
+            let ended = TerminateProcess(h, 1) != 0;
+            note_in_log(&format!(
+                "victory reap: process {pid} still there {ms} ms after it began to end (the driver's or a DLL's teardown hung); {}",
+                if ended { "ended it outright" } else { "could not end it" }
+            ));
         }
         CloseHandle(h);
     }
