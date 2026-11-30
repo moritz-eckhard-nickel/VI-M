@@ -163,6 +163,9 @@ $settings = @{
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     VICTORY_BVH_INVERTED_MISS = '1'
+    # Builder memory coherent only where asked; the BVH rehydration programs' loops stop at 32 rounds
+    VICTORY_BVH_COHERENT_GLC = '1'
+    VICTORY_SHADER_LOOP_LIMIT_OF = 'caa78b8ca62bc3d6:32,28918b7150a7aad5:32'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
