@@ -169,6 +169,17 @@ fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     with_state_on(host_list_held(this), this, std::any::type_name_of_val(&f), |_, s| f(s));
 }
 
+/// A contiguous run of root setters in a THIN back list. Like
+/// [`with_binding`], this records no host commands and leaves pending
+/// indirect work alone. The caller accounts for the individual calls.
+#[cfg(windows)]
+fn with_binding_run<T>(this: This, f: impl FnOnce(&mut crate::draw::State) -> T) -> Option<T> {
+    host_list_held(this)?;
+    // SAFETY: as in with_state_on, the caller owns this list while recording.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    Some(f(&mut state.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
 /// As [`with_state`], for a call that sets state straight onto the host
 /// list and records no work (viewports, scissors, targets, the topology): a
 /// mesh pipeline bound stays bound (`crate::mesh_rest`), so the state set

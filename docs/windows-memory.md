@@ -151,6 +151,35 @@ want of one, and the picture was black with subtitles; at 0 pending, about five
 minutes later, the geometry drew. That resolves itself. A texture queue with no
 room draws the geometry untextured, and needs the reserve released.
 
+## Buffer window sizing at native 1440p
+
+`VICTORY_WINDOW_KB` controls the allocation grid for loose buffer copies
+when the requested length is known. The default grid is 4 MiB. Requests
+without a length, including root views, use the full 4 MiB cell and its
+configured reach.
+
+The official `.05` build was tested on an RTX 3080 Ti and a 64 GiB Windows
+host. Both runs used 2560×1440 for the scene and output, with DLSS, FSR and
+frame generation disabled. The runs started from copies of the same
+checkpoint and warmed cache. Texture placements used 64 KiB alignment and
+per-list GPU timing was off. The 1 MiB run preceded the 4 MiB control.
+
+| Buffer grid | Game FPS | p95 frame time | p99 frame time | Median draws | Median local DXGI usage |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 MiB | 9.35 | 186.76 ms | 271.33 ms | 4,987 | 11,571 MiB |
+| 1 MiB | 10.50 | 153.52 ms | 254.99 ms | 4,983.5 | 11,305 MiB |
+
+The measurement covered 84 seconds after 20 seconds of in-world warmup.
+Peak system commit was 56.08 GiB and 56.16 GiB, respectively. Two earlier
+replays using the same capture build showed the same direction of change.
+The result applies to this checkpoint and driver. Smaller windows can
+increase the number of overlapping copies for other access patterns.
+
+To compare the grids, use `--set VICTORY_WINDOW_KB=1024` and
+`--set VICTORY_WINDOW_KB=4096` in separate `play` runs. Give each run its own
+`VICTORY_HOME` seeded from the same checkpoint and cache. Verify that the
+scene and output resolutions match and keep the other settings fixed.
+
 ## Related work
 
 - fxceless reports a similar allocation abort during a scene transition with

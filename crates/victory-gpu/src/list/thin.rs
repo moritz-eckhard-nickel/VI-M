@@ -281,6 +281,8 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Actual acquisitions avoided on host-backed lists, published once per chunk.
+static ROOT_LOCKS_SAVED: AtomicU64 = AtomicU64::new(0);
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -565,6 +567,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
+    }
+    if root_runs() {
+        let saved = ROOT_LOCKS_SAVED.swap(0, Relaxed);
+        tracing::info!(locks_saved_per_frame = saved as f64 / frames,
+            "THIN consecutive root setters (VICTORY_THIN_ROOT_RUNS)");
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -1052,6 +1059,84 @@ impl Drop for Quiet {
     }
 }
 
+fn root_runs() -> bool {
+    // Keep the per-call recording timers on the scalar path in diagnostics builds.
+    !cfg!(feature = "diagnostics") && crate::asked_for!("VICTORY_THIN_ROOT_RUNS")
+}
+
+const ABANDON_POLL_CALLS: u64 = 64;
+
+#[derive(Clone, Copy)]
+enum RootSetter {
+    Table(bool),
+    View(bool),
+    Constant(bool),
+    Constants(bool),
+}
+
+impl RootSetter {
+    fn of(op: u64) -> Option<Self> {
+        match op {
+            n if n == Plain::GRAPHICS_TABLE as u64 => Some(Self::Table(false)),
+            n if n == Plain::COMPUTE_TABLE as u64 => Some(Self::Table(true)),
+            n if n == Plain::GRAPHICS_VIEW as u64 => Some(Self::View(false)),
+            n if n == Plain::COMPUTE_VIEW as u64 => Some(Self::View(true)),
+            n if n == Plain::GRAPHICS_CONSTANT as u64 => Some(Self::Constant(false)),
+            n if n == Plain::COMPUTE_CONSTANT as u64 => Some(Self::Constant(true)),
+            GRAPHICS_CONSTANTS => Some(Self::Constants(false)),
+            COMPUTE_CONSTANTS => Some(Self::Constants(true)),
+            _ => None,
+        }
+    }
+
+    fn apply(self, state: &mut crate::draw::State, w: &[u64]) {
+        let slot = w[0] as u32;
+        match self {
+            Self::Table(compute) => state.set_table(compute, slot, w[1]),
+            Self::View(compute) => state.set_view(compute, slot, w[1]),
+            Self::Constant(compute) => state.set_constants(compute, slot, &[w[1] as u32], w[2] as u32),
+            Self::Constants(compute) => {
+                let count = w[1] as u32 as usize;
+                let data = &w[2..][..count.div_ceil(2)];
+                // SAFETY: constants() copied count dwords into these aligned
+                // stream words. The final odd dword's padding is excluded.
+                let values = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u32>(), count) };
+                state.set_constants(compute, slot, values, (w[0] >> 32) as u32);
+            }
+        }
+    }
+}
+
+/// Include the current call, stop before the next poll of abandonment (call
+/// 64, 128, ...), at the end of the chunk or at the first other operation.
+fn root_setters(mut words: &[u64], call: u64) -> impl Iterator<Item = (RootSetter, &[u64])> {
+    std::iter::from_fn(move || {
+        let &header = words.first()?;
+        let setter = RootSetter::of(header & 0xffff)?;
+        let (args, rest) = words[1..].split_at((header >> 16) as usize);
+        words = rest;
+        Some((setter, args))
+    })
+    .take((ABANDON_POLL_CALLS - call % ABANDON_POLL_CALLS) as usize)
+}
+
+/// Keep singleton and unbacked-list handling on the ordinary path.
+fn apply_root_run(list: This, words: &[u64], call: u64) -> Option<(usize, u64)> {
+    let mut run = root_setters(words, call);
+    let first = run.next()?;
+    let second = run.next()?;
+    super::with_binding_run(list, |state| {
+        let mut used = 0;
+        let mut count = 0;
+        for (setter, args) in [first, second].into_iter().chain(run) {
+            setter.apply(state, args);
+            used += 1 + args.len();
+            count += 1;
+        }
+        (used, count)
+    })
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
@@ -1062,12 +1147,15 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         super::QUIET.set(Some(0));
         Quiet
     });
+    let batch_roots = root_runs();
+    let mut saved = 0;
     while i < stream.len() {
+        let start = i;
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
-        if calls % 64 == 0 {
+        if calls % ABANDON_POLL_CALLS == 0 {
             skip = left();
         }
         if op == UPLOAD {
@@ -1095,6 +1183,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if share && !binds_only(op) && !waits(op) {
             super::QUIET.set(Some(0));
+        }
+        // Every setter in a run is bindings-only, so it leaves wait sharing intact.
+        if batch_roots && let Some((used, count)) = apply_root_run(list, &stream[start..], calls) {
+            i = start + used;
+            calls += count - 1;
+            saved += count - 1;
+            continue;
         }
         if run_plain(op, list, w) {
             continue;
@@ -1181,6 +1276,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+    }
+    if saved != 0 {
+        ROOT_LOCKS_SAVED.fetch_add(saved, Relaxed);
     }
     (calls, closed)
 }
@@ -1501,6 +1599,73 @@ mod tests {
             }
         }
         (calls, closed)
+    }
+
+    fn command(words: &mut Vec<u64>, op: u64, args: &[u64]) {
+        words.push(op | (args.len() as u64) << 16);
+        words.extend_from_slice(args);
+    }
+
+    #[test]
+    fn root_runs_preserve_stage_slot_type_and_partial_constants() {
+        for op in 0..=u16::MAX as u64 {
+            if super::RootSetter::of(op).is_some() {
+                assert!(super::binds_only(op));
+            }
+        }
+        let mut words = Vec::new();
+        command(&mut words, Plain::GRAPHICS_TABLE as u64, &[3, 0x1234]);
+        command(&mut words, Plain::COMPUTE_VIEW as u64, &[3, 0x5678]);
+        command(&mut words, GRAPHICS_CONSTANTS, &[3, 3, 22 << 32 | 11, 33]);
+        command(&mut words, Plain::GRAPHICS_CONSTANT as u64, &[3, 44, 1]);
+        command(&mut words, COMPUTE_CONSTANTS, &[1 << 32 | 4, 0]);
+        command(&mut words, Plain::COMPUTE_CONSTANT as u64, &[4, 55, 1]);
+        command(&mut words, Plain::GRAPHICS_VIEW as u64, &[1, 0x2345]);
+        command(&mut words, Plain::COMPUTE_TABLE as u64, &[1, 0x6789]);
+        let mut scalar = crate::draw::State::default();
+        scalar.set_table(false, 3, 0x1234);
+        scalar.set_view(true, 3, 0x5678);
+        scalar.set_constants(false, 3, &[11, 22, 33], 0);
+        scalar.set_constants(false, 3, &[44], 1);
+        scalar.set_constants(true, 4, &[], 1);
+        scalar.set_constants(true, 4, &[55], 1);
+        scalar.set_view(false, 1, 0x2345);
+        scalar.set_table(true, 1, 0x6789);
+        let mut batch = crate::draw::State::default();
+        assert_eq!(super::root_setters(&words, 1).count(), 8);
+        for (setter, w) in super::root_setters(&words, 1) {
+            setter.apply(&mut batch, w);
+        }
+        let counts = scalar.rebinds();
+        assert_eq!(batch.rebinds(), counts);
+        // Setting all five final values again must change no binding.
+        batch.set_constants(false, 3, &[11, 44, 33], 0);
+        batch.set_view(true, 3, 0x5678);
+        batch.set_constants(true, 4, &[0, 55], 0);
+        batch.set_view(false, 1, 0x2345);
+        batch.set_table(true, 1, 0x6789);
+        assert_eq!(batch.rebinds(), counts);
+    }
+
+    #[test]
+    fn root_runs_end_before_abandon_checks_and_every_other_command() {
+        let mut words = Vec::new();
+        for _ in 0..130 {
+            command(&mut words, Plain::COMPUTE_TABLE as u64, &[0, 0x1000]);
+        }
+        for (call, count) in [(1, 63), (62, 2), (63, 1), (64, 64), (127, 1), (128, 64)] {
+            assert_eq!(super::root_setters(&words, call).count(), count);
+        }
+        for op in [Plain::DRAW as u64, Plain::EXECUTE_INDIRECT as u64, Plain::SET_PIPELINE as u64,
+            RESET, CLOSE, EXTERNAL, UPLOAD, BARRIER, HEAPS, VERTEX_BUFFERS] {
+            let mut words = Vec::new();
+            command(&mut words, Plain::GRAPHICS_VIEW as u64, &[0, 0]);
+            command(&mut words, op, &[]);
+            command(&mut words, Plain::COMPUTE_VIEW as u64, &[1, 1]);
+            assert_eq!(super::root_setters(&words, 1).count(), 1);
+        }
+        assert_eq!(super::root_setters(&[], 1).count(), 0);
+        assert!(super::apply_root_run(std::ptr::null(), &words, 1).is_none());
     }
 
     /// A list that binds a pipeline of the bake is translated at the
