@@ -507,8 +507,17 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Filters `CARDED` by address range before `Weak::upgrade()` in `send_copied`,
+/// and enables byte-balanced parallel fills (`VICTORY_COPIES_FILLS_FAST=1`;
+/// off by default).
+fn copies_fills_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COPIES_FILLS_FAST"))
+}
+
+/// The copies in the card's memory, with immutable `[start, end)` bounds for
+/// fast overlap filtering before `Weak::upgrade()`.
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -526,9 +535,11 @@ fn carded(shadow: &Arc<Shadow>) {
     };
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    let start = shadow.start as usize;
+    let end = start.saturating_add(shadow.len as usize);
+    carded.push((start, end, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -552,7 +563,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
@@ -1343,10 +1354,17 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let fast = copies_fills_fast_on();
+    let dst_end = dst.saturating_add(len);
+    let copies = if fast { carded_overlapping(dst, dst_end) } else { carded_copies() };
+    for shadow in copies {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
+        let (from, to) = (dst.max(start), dst_end.min(end));
         if from >= to {
+            continue;
+        }
+        if fast && !shadow.has_pending.load(Ordering::Acquire) {
+            shadow.copy(from, to);
             continue;
         }
         let busy: Vec<(usize, usize)> =
@@ -1384,7 +1402,20 @@ pub(crate) fn windows_by_use() -> [u64; 10] {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, w)| w.upgrade()).collect()
+}
+
+fn carded_overlapping(dst: usize, dst_end: usize) -> Vec<Arc<Shadow>> {
+    if dst >= dst_end {
+        return Vec::new();
+    }
+    CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(s, e, _)| s < dst_end && e > dst)
+        .filter_map(|(_, _, w)| w.upgrade())
+        .collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
