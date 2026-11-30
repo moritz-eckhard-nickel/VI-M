@@ -13,12 +13,14 @@ jobs:
       - uses: actions/github-script@v7
         env:
           REPLY: |
-            Please attach both logs from the run that went wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
+            Please attach the play log from the run that went wrong. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to find the log folders.
 
             1. The play log, in `%LOCALAPPDATA%\victory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or `victory-nvidia-<date>-<time>.log` (from the script launcher). The window shows its path at the start, on the line `Log: ...`.
-            2. The crash log: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and, if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
+            2. If the run produced a crash log, attach `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` and the matching `victory-<date>-<time>-<number>.crash.log` from `%LOCALAPPDATA%\VIctory\data\7952987A\temp\` if present.
 
-            Also say which GPU, Windows version (10 or 11)
+            If the game hung without writing a crash log, say so and include the last console messages.
+
+            Also include your GPU and Windows version (10 or 11).
         with:
           script: |
             const body = context.payload.issue.body || '';
