@@ -13283,9 +13283,32 @@ fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> b
     }
 }
 
+/// `VICTORY_REFRESH_GRAIN=16` is an experimental override for the light,
+/// scoped refresh path. Unset or invalid values retain the original 8/1
+/// scheduling; larger grains can reduce wakeups but also parallelism.
+fn refresh_grain(check_noop: bool) -> usize {
+    static GRAIN: OnceLock<Option<usize>> = OnceLock::new();
+    GRAIN.get_or_init(|| parse_refresh_grain(std::env::var("VICTORY_REFRESH_GRAIN").ok().as_deref()))
+        .unwrap_or(if check_noop { 8 } else { 1 })
+}
+
+fn parse_refresh_grain(setting: Option<&str>) -> Option<usize> {
+    setting?.trim().parse::<usize>().ok().filter(|n| (1..=256).contains(n))
+}
+
 #[cfg(test)]
 mod wide_refresh_tests {
-    use super::wide_refresh_enabled;
+    use super::{parse_refresh_grain, wide_refresh_enabled};
+
+    #[test]
+    fn refresh_grain_override_is_bounded() {
+        for setting in [None, Some("0"), Some("257"), Some("bad")] {
+            assert_eq!(parse_refresh_grain(setting), None);
+        }
+        for (setting, expected) in [("1", 1), ("16", 16), ("256", 256)] {
+            assert_eq!(parse_refresh_grain(Some(setting)), Some(expected));
+        }
+    }
 
     #[test]
     fn parallel_refresh_is_default_on_multicore_and_can_be_overridden() {
@@ -14194,7 +14217,8 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
+                let grain = refresh_grain(check_noop);
+                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new(*from, *to - *from) {
@@ -18238,17 +18262,38 @@ mod refresh_tests {
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
+        submission_measured::<false>(ranges, flushes);
+    }
+
+    // Test-only phase timing; the ordinary helper has no phase timers.
+    // Flush includes work on helpers and waits for them.
+    fn submission_measured<const PROFILE: bool>(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) -> [u64; 5] {
+        let mut times = [0u64; 5];
+        let mut lap = PROFILE.then(std::time::Instant::now);
+        let mut mark = |phase: usize| {
+            if let Some(before) = lap.as_mut() {
+                let now = std::time::Instant::now();
+                times[phase] += now.duration_since(*before).as_nanos() as u64;
+                *before = now;
+            }
+        };
         let _one = one_submission();
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
+        mark(0);
         crate::watch::ask_once(&asked);
+        mark(1);
         let mut batch = Batch::default();
         for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
             for (shadow, at, len) in part {
                 batch.add(shadow, *at, *len);
             }
+            mark(2);
             batch.flush();
+            mark(3);
         }
         crate::watch::ask_once_end();
+        mark(4);
+        times
     }
 
     /// Whatever is written where, by the title or by us, and whichever
@@ -18821,8 +18866,122 @@ mod refresh_tests {
         let lands = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
         let (mut best, mut asking) = ([f64::MAX; 2], [0f64; 2]);
         let (mut sum, mut landing) = (0.0, 0.0);
+        let (mut frame_wall, mut join_wait) = (0.0, 0.0);
         const FRAMES: usize = 12;
+        // Synthetic landing grouping only: keep the same pages and write data.
+        let land_grain = std::env::var("VICTORY_BENCH_LAND_GRAIN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=55).contains(n))
+            .unwrap_or(4);
+        println!("refresh experiment: landing grain={land_grain}");
+        println!("refresh experiment: guard rest us={:?}; guard hot ms={:?}",
+            std::env::var_os("VICTORY_BENCH_GUARD_REST_US"),
+            std::env::var_os("VICTORY_BENCH_GUARD_HOT_MS"));
+        let profile = std::env::var_os("VICTORY_BENCH_REFRESH_PROFILE").is_some_and(|v| v == "1");
+        println!("refresh experiment: effective ask_once gap={} MiB",
+            (crate::watch::ask_once_gap() * crate::watch::PAGE) >> 20);
+        println!("refresh experiment: effective grains large={} small={}; flush_sift={}",
+            super::refresh_grain(true), super::refresh_grain(false), super::flush_sift());
+        let mut phases = [[0u64; 5]; 2];
+        #[cfg(feature = "diagnostics")]
+        let mut submit_asks = [0u64; 13];
+        #[cfg(feature = "diagnostics")]
+        let mut all_asks = [0u64; 13];
+        #[cfg(feature = "diagnostics")]
+        if profile {
+            crate::watch::asks();
+        }
+        // Compare the original per-submission thread creation with a kept
+        // worker, as used by the runtime. Both finish each landing before the
+        // next submission, and use the same random inputs and byte writes.
+        let kept = std::env::var_os("VICTORY_BENCH_LAND_WORKER").is_some_and(|v| v == "1");
+        println!("refresh experiment: persistent landing worker={kept}");
+        // The real relay already spreads disjoint 64 KiB blocks over this
+        // pool. Model that path rather than forcing a serial synthetic relay.
+        let pooled = std::env::var_os("VICTORY_BENCH_LAND_POOL").is_some_and(|v| v == "1");
+        println!("refresh experiment: landing pool={pooled}; threads={:?}",
+            std::env::var_os("VICTORY_LAND_THREADS"));
+        assert_eq!(big % PAGE, 0);
+        let land_work = move |frame: usize, i: usize, first: usize, lands: Arc<Shadow>| {
+            let now = vec![frame as u8 ^ i as u8 ^ 0x55; PAGE];
+            let started = std::time::Instant::now();
+            let pieces: Vec<_> = (first..first + 55)
+                .map(|p| (p * PAGE + 8, (p + 1) * PAGE - 8, now.as_ptr() as usize))
+                .collect();
+            let job = |j: usize| {
+                let lo = j * land_grain;
+                let hi = (lo + land_grain).min(pieces.len());
+                let mut notes = crate::land::Notes::default();
+                // SAFETY: each job owns disjoint aligned title blocks, and
+                // `now` remains alive and immutable until every job returns.
+                unsafe { lands.land_card(&pieces[lo..hi], 0, &mut notes) };
+                notes.flush();
+            };
+            let jobs = pieces.len().div_ceil(land_grain);
+            if pooled {
+                crate::land::each(jobs, &job);
+            } else {
+                (0..jobs).for_each(job);
+            }
+            started.elapsed().as_secs_f64() * 1e3
+        };
+        let worker = kept.then(|| {
+            let (send, jobs) = std::sync::mpsc::sync_channel::<(usize, usize, usize)>(1);
+            let (done, recv) = std::sync::mpsc::sync_channel::<f64>(1);
+            let lands = lands.clone();
+            let thread = std::thread::spawn(move || {
+                while let Ok((frame, i, first)) = jobs.recv() {
+                    if done.send(land_work(frame, i, first, lands.clone())).is_err() {
+                        break;
+                    }
+                }
+            });
+            (send, recv, thread)
+        });
+        let mut land_before = [0u64; crate::land::stat::COUNT];
+        // Model CPU contention without touching the watched memory. Stop
+        // and join the synthetic title workers even if a test assertion fails.
+        struct Busy {
+            stop: Arc<std::sync::atomic::AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                for thread in self.threads.drain(..) {
+                    let _ = thread.join();
+                }
+            }
+        }
+        let load = std::env::var("VICTORY_BENCH_FRAME_LOAD")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n <= 32)
+            .unwrap_or(0);
+        println!("refresh experiment: CPU load={load}");
+        let mut busy = Busy {
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            threads: Vec::new(),
+        };
+        for _ in 0..load {
+            let stop = busy.stop.clone();
+            busy.threads.push(std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for i in 0..10_000u64 {
+                        x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(i));
+                    }
+                }
+            }));
+        }
+        // Expected title bytes from the deterministic landing workload.
+        let mut expected = vec![1u8; BIG / PAGE];
         for frame in 0..FRAMES {
+            if frame == 2 {
+                land_before = crate::land::bench_stats();
+            }
+            let frame_started = std::time::Instant::now();
             let mut took = [0f64; 2];
             for i in 0..30 {
                 // The title's writes, and the relay's beside the submission.
@@ -18839,33 +18998,69 @@ mod refresh_tests {
                     unsafe { (at as *mut u64).write_volatile(frame as u64) };
                 }
                 let first = random.below(BIG / PAGE - 60);
-                let lands = lands.clone();
-                let land = std::thread::spawn(move || {
-                    let now = vec![frame as u8 ^ i as u8 ^ 0x55; PAGE];
-                    let started = std::time::Instant::now();
-                    for pieces in (first..first + 55).collect::<Vec<_>>().chunks(4) {
-                        let pieces: Vec<_> =
-                            pieces.iter().map(|p| (p * PAGE + 8, (p + 1) * PAGE - 8, now.as_ptr() as usize)).collect();
-                        let mut notes = crate::land::Notes::default();
-                        // SAFETY: the bytes of `now`; nothing else lands here.
-                        unsafe { lands.land_card(&pieces, 0, &mut notes) };
-                        notes.flush();
-                    }
-                    started.elapsed().as_secs_f64() * 1e3
-                });
+                expected[first..first + 55].fill(frame as u8 ^ i as u8 ^ 0x55);
+                let land = if let Some((send, _, _)) = &worker {
+                    send.send((frame, i, first)).unwrap();
+                    None
+                } else {
+                    let lands = lands.clone();
+                    Some(std::thread::spawn(move || land_work(frame, i, first, lands)))
+                };
                 let ranges: Vec<(Arc<Shadow>, usize, usize)> = if i == 0 {
                     small.iter().cloned().chain([heap.clone()]).collect()
                 } else {
                     (0..60).map(|_| small[random.below(4400)].clone()).chain([heap.clone()]).collect()
                 };
+                #[cfg(feature = "diagnostics")]
+                if profile {
+                    crate::watch::profile_asks_start();
+                }
                 let started = std::time::Instant::now();
-                submission(&ranges, 3);
-                took[usize::from(i != 0)] += started.elapsed().as_secs_f64() * 1e3;
-                let put = land.join().unwrap();
+                let phase_times = if profile {
+                    submission_measured::<true>(&ranges, 3)
+                } else {
+                    submission(&ranges, 3);
+                    [0; 5]
+                };
+                let group = usize::from(i != 0);
+                took[group] += started.elapsed().as_secs_f64() * 1e3;
+                #[cfg(feature = "diagnostics")]
+                if profile {
+                    let counts = crate::watch::profile_asks_end();
+                    if frame >= 2 {
+                        for (total, count) in submit_asks.iter_mut().zip(counts) {
+                            *total += count;
+                        }
+                    }
+                }
+                if profile && frame >= 2 {
+                    for (total, ns) in phases[group].iter_mut().zip(phase_times) {
+                        *total += ns;
+                    }
+                }
+                let join_started = std::time::Instant::now();
+                let put = if let Some((_, recv, _)) = &worker {
+                    recv.recv().unwrap()
+                } else {
+                    land.unwrap().join().unwrap()
+                };
                 if frame >= 2 {
+                    join_wait += join_started.elapsed().as_secs_f64() * 1e3;
                     landing += put;
                 }
                 heap.0.take_dirty();
+            }
+            if frame >= 2 {
+                frame_wall += frame_started.elapsed().as_secs_f64() * 1e3;
+            }
+            #[cfg(feature = "diagnostics")]
+            if profile {
+                let counts = crate::watch::asks();
+                if frame >= 2 {
+                    for (total, count) in all_asks.iter_mut().zip(counts) {
+                        *total += count;
+                    }
+                }
             }
             if frame >= 2 {
                 sum += took[0] + took[1];
@@ -18875,6 +19070,33 @@ mod refresh_tests {
                 }
             }
         }
+        drop(busy);
+        let land_after = crate::land::bench_stats();
+        if let Some((send, _, thread)) = worker {
+            drop(send);
+            thread.join().unwrap();
+        }
+        // All jobs have completed. Check every byte of the landed region,
+        // including the untouched eight bytes at both ends of each block.
+        for (block, &value) in expected.iter().enumerate() {
+            // SAFETY: this benchmark owns the fully mapped region, and
+            // all landing and refresh workers are done.
+            let bytes = unsafe { std::slice::from_raw_parts((big + block * PAGE) as *const u8, PAGE) };
+            assert!(bytes[..8].iter().chain(&bytes[PAGE - 8..]).all(|&b| b == 1),
+                "landing changed the untouched edge of block {block}");
+            assert!(bytes[8..PAGE - 8].iter().all(|&b| b == value),
+                "landing bytes differ in block {block}");
+        }
+        println!("landing verification: all title bytes match");
+        let stats: [f64; crate::land::stat::COUNT] = std::array::from_fn(|i| {
+            land_after[i].wrapping_sub(land_before[i]) as f64 / (FRAMES - 2) as f64
+        });
+        use crate::land::stat;
+        println!("landing stats ms/frame: merging_lock={:.4} guard_notes={:.4}",
+            stats[stat::LOCK] / 1000.0, stats[stat::NOTES] / 1000.0);
+        println!("landing stats counts/frame: pieces={:.1} new_pieces={:.1} pages={:.1} new_pages={:.1} direct={:.1} beside={:.1} missing={:.1}",
+            stats[stat::PIECES], stats[stat::NEW_PIECES], stats[stat::PAGES], stats[stat::NEW_PAGES],
+            stats[stat::DIRECT], stats[stat::BESIDE], stats[stat::MISSING]);
         println!(
             "VICTORY_LIGHT_REFRESH {}: a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
              others {:.2} (best {:.2}); the landing thread's puts {:.2}",
@@ -18886,8 +19108,31 @@ mod refresh_tests {
             best[1],
             landing / (FRAMES - 2) as f64,
         );
-        #[cfg(feature = "diagnostics")]
-        println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+        println!("refresh experiment wall ms/frame: full_frame={:.4} join_wait={:.4} holes={holes}",
+            frame_wall / (FRAMES - 2) as f64, join_wait / (FRAMES - 2) as f64);
+        if profile {
+            for (group, ns) in phases.into_iter().enumerate() {
+                let ms = ns.map(|n| n as f64 / (FRAMES - 2) as f64 / 1e6);
+                println!("refresh profile group {group} ms/frame: gather={:.4} ask_once={:.4} add={:.4} flush={:.4} end={:.4}",
+                    ms[0], ms[1], ms[2], ms[3], ms[4]);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                println!("refresh profile submit-thread asks/frame: {:?}", submit_asks.map(|n| n / (FRAMES - 2) as u64));
+                println!("refresh profile all-thread asks/frame: {:?}", all_asks.map(|n| n / (FRAMES - 2) as u64));
+                println!("refresh profile submit-thread ms/frame: guards_acquire_and_settle={:.4} protections={:.4} kernel_ask={:.4}",
+                    submit_asks[7] as f64 / (FRAMES - 2) as f64 / 1e6,
+                    submit_asks[8] as f64 / (FRAMES - 2) as f64 / 1e6,
+                    submit_asks[11] as f64 / (FRAMES - 2) as f64 / 1e6);
+                println!("refresh profile all-thread summed ms/frame: guards_acquire_and_settle={:.4} protections={:.4} kernel_ask={:.4}",
+                    all_asks[7] as f64 / (FRAMES - 2) as f64 / 1e6,
+                    all_asks[8] as f64 / (FRAMES - 2) as f64 / 1e6,
+                    all_asks[11] as f64 / (FRAMES - 2) as f64 / 1e6);
+            }
+        } else {
+            #[cfg(feature = "diagnostics")]
+            println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+        }
     }
 
     /// Bench (ignored): 1,300 copies that copy something in 48 flushes, with
