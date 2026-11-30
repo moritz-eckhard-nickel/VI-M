@@ -1833,22 +1833,17 @@ impl TextureQueue {
                     c[2] += 1;
                 }
             }
-            // Due pass: use min-heap to collect only entries with due <= frame.
-            // We need a temporary mutable borrow of the heap; shadow as a
-            // snapshot by peeking the min.
-            let heap = &self.due_heap;
+            // Due pass: iterate the heap's underlying slice (unordered) to find
+            // entries with due_frame <= frame, skipping tombstoned generations.
+            // This avoids cloning the heap (O(n)) and instead does one O(n) pass
+            // over the heap slice, which is the same cost as the flat path but
+            // with generation-based deduplication filtering stale records.
             let gen_slice = self.heap_gen.as_slice();
-            // Collect valid due entries by peeking from a clone of the heap to
-            // avoid mutating self (collect_due_and_census takes &self).
-            // Clone is O(k) where k is the heap size; for 40 k entries this is
-            // acceptable as a one-time per-frame cost.
-            let mut heap_peek = heap.clone();
-            while let Some(&std::cmp::Reverse((due_frame, index, slot_gen))) = heap_peek.peek() {
+            for &std::cmp::Reverse((due_frame, index, slot_gen)) in self.due_heap.iter() {
                 if due_frame > frame {
-                    break;
+                    continue; // not due yet — iterate all, skip non-due
                 }
-                heap_peek.pop();
-                // Check tombstone: skip if the slot's current generation differs.
+                // Check tombstone: skip stale heap records for evicted slots.
                 let cur_gen = gen_slice.get(index as usize).copied().unwrap_or(0);
                 if cur_gen != slot_gen {
                     continue;
