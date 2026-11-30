@@ -607,6 +607,10 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
 }
 
 fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_wave(body, false)
+}
+
+fn lower_valu_wave(body: &[u32], wave64: bool) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -634,10 +638,11 @@ fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         user_data: 4,
         slot: 1,
     };
-    lower_with(
+    lower_wave(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        wave64,
     )
 }
 
@@ -897,6 +902,34 @@ fn waterfall_loops_over_descriptors_joined_per_lane_sample_with_each_lanes_own()
         // One image handle, from the join's per-lane heap index.
         assert_eq!(l.nonuniform_handles, 1);
         assert!(!l.wave_ops);
+    }
+}
+
+#[test]
+fn scalar_compare_reads_vccz_at_the_console_wave_width() {
+    let body = [
+        0xBEEA_0300, // s_mov_b32 vcc_lo, s0
+        0xBEEB_0301, // s_mov_b32 vcc_hi, s1
+        0xBF06_81FB, // s_cmp_eq_u32 src_vccz, 1
+        0x7E00_02FD, // v_mov_b32 v0, src_scc (stored by the harness)
+    ];
+    for wave64 in [false, true] {
+        // The inspector takes a function pointer, so each wave size selects its own check.
+        fn inspect<const WIDE: bool>(m: &super::super::bitcode::Module) {
+            let stores: Vec<_> = m.call_args("dx.op.rawBufferStore.i32").collect();
+            assert_eq!(stores.len(), 1);
+            for (lo, hi) in [(0, 0), (1, 0), (0, 1 << 31), (1 << 31, 1)] {
+                let expected = u32::from(lo == 0 && (!WIDE || hi == 0));
+                assert_eq!(m.address_value(stores[0][4], &[lo, hi]), Some(expected));
+            }
+        }
+        INSPECT_OFFSETS.set(Some(if wave64 { inspect::<true> } else { inspect::<false> }));
+        let was = super::TEST_HOST_WAVE.replace(Some(if wave64 { 64 } else { 32 }));
+        let result = lower_valu_wave(&body, wave64);
+        super::TEST_HOST_WAVE.set(was);
+        let inspected = INSPECT_OFFSETS.take().is_none();
+        result.unwrap_or_else(|err| panic!("wave64={wave64}: {err:?}"));
+        assert!(inspected);
     }
 }
 
