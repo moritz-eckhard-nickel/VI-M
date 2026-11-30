@@ -2654,6 +2654,61 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     })
 }
 
+/// What [`held_levels`] finds of one host copy (not [`Held`]: a texture
+/// held alive).
+#[derive(Debug, PartialEq, Eq)]
+struct HeldLevels {
+    /// The texels of the held levels whose title memory is not mapped.
+    missing: u64,
+    /// The texels of every held level (at least 1).
+    all: u64,
+    /// Whether any held level is mapped.
+    any: bool,
+    /// Whether the largest held level (`base`) is not mapped.
+    largest_missing: bool,
+}
+
+/// Of a host copy that holds the title's levels from `base` on (a whole
+/// copy: 0; [`held_only`]), with `texels[level]` of each level of the
+/// description and the mip tail from `tail` on: the levels it holds and how
+/// many of their texels are not mapped. `mapped(level)` asks of a level
+/// before the tail (`None`: no bytes of its own), `tail_mapped` of the tail.
+/// Levels the copy does not hold are not weighed: before this the bytes of
+/// a copy of the levels viewed were shared out over every level of the
+/// description, and the larger levels it never held, not mapped, counted as
+/// most of them ("3,100–4,600 MB of 7,000" where weighing the held levels
+/// alone says 2,900; RTX 4080, Series X profile, Chapter 1 flyover).
+fn held_levels(
+    texels: &[u64],
+    base: usize,
+    tail: usize,
+    mapped: impl Fn(usize) -> Option<bool>,
+    tail_mapped: impl FnOnce() -> bool,
+) -> HeldLevels {
+    let base = base.min(texels.len().saturating_sub(1));
+    let tail = tail.min(texels.len());
+    let all = texels.get(base..).map_or(0, |held| held.iter().sum::<u64>()).max(1);
+    let (mut missing, mut any, mut largest_missing) = (0u64, false, false);
+    for level in base..tail {
+        match mapped(level) {
+            None => {}
+            Some(true) => any = true,
+            Some(false) => {
+                missing += texels[level];
+                largest_missing |= level == base;
+            }
+        }
+    }
+    if tail < texels.len() {
+        if tail_mapped() {
+            any = true;
+        } else {
+            missing += texels[tail.max(base)..].iter().sum::<u64>();
+        }
+    }
+    HeldLevels { missing, all, any, largest_missing }
+}
+
 /// One line of where the card's memory is and what the queue of textures
 /// picked by index would need (`VICTORY_CARD_ACCOUNTING=1`; `draw.rs`
 /// `card_accounting` says when, and hands over the queue's side: `room`
@@ -2661,10 +2716,13 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
 /// of the due textures without a host copy). The line holds
 /// - the host copies of textures the title fills that are alive: how
 ///   many, their bytes, and the bytes of the levels whose title memory is
-///   not mapped (a host copy is made with every level of the description;
-///   a texture streaming in has its small levels only). A copy's bytes
-///   are shared out to its levels by their texels, so that part is an
-///   estimate;
+///   not mapped (a whole host copy is made with every level of the
+///   description, one of the levels viewed with those from its base on,
+///   [`held_only`]; a texture streaming in has its small levels only). A
+///   copy's bytes are shared out to the levels it holds by their texels,
+///   so that part is an estimate; "the largest level" is the largest it
+///   holds. Last, the copies with no level they hold mapped (dead) and
+///   those with every one mapped, and their bytes;
 /// - the due slots: how many, and their textures by what they have on
 ///   the card (a host copy alive: no card memory needed; never one; one
 ///   that was let go), with the bytes the last two would need and how
@@ -2690,8 +2748,9 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         return;
     }
     let began = std::time::Instant::now();
-    // (The last: made level by level, its bytes are those of its tiles.)
-    let mut copies: Vec<(usize, ResourceDesc, u64, bool)> = Vec::new();
+    // (The fourth: made level by level, its bytes are those of its tiles;
+    // the last: the title's level its level 0 is, [`HostTexture::base`].)
+    let mut copies: Vec<(usize, ResourceDesc, u64, bool, u32)> = Vec::new();
     // Textures the title fills without a host copy: never one, one let go.
     let mut without = [0u64; 2];
     {
@@ -2705,8 +2764,8 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
             let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             match made.as_ref() {
                 Some((host, _)) => copies.push(match &host.tiled {
-                    Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
-                    None => (r.data() as usize, r.desc, host.bytes, false),
+                    Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true, host.base),
+                    None => (r.data() as usize, r.desc, host.bytes, false, host.base),
                 }),
                 None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
             }
@@ -2730,7 +2789,11 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         let mut c = [0u64; 7];
         // Of the copies: made level by level, and the bytes of their tiles.
         let mut on_demand = [0u64; 2];
-        for &(memory, desc, bytes, by_level) in &copies {
+        // Of the copies with a console layout, not made level by level: with
+        // no level they hold mapped (dead) and their bytes; with every level
+        // they hold mapped and their bytes.
+        let mut held = [0u64; 4];
+        for &(memory, desc, bytes, by_level, base) in &copies {
             c[0] += 1;
             c[1] += bytes;
             if by_level {
@@ -2743,43 +2806,47 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 continue;
             };
             if layout.size == 0 || crate::texture::committed(memory as *const u8, layout.size as usize) {
+                held[2] += 1;
+                held[3] += bytes;
                 continue;
             }
-            c[3] += 1;
             // Every slice holds the whole chain: the levels of the tail in
             // its first block, the others after it from the smallest up
             // (`victory_formats::texture::Layout`).
             let mips = &layout.mips;
             let tail = (layout.first_tail_mip as usize).min(mips.len());
+            // A copy of the levels viewed holds the title's levels from
+            // `base` on ([`held_only`]): its bytes are shared out to those
+            // alone (a whole copy: base 0, every level).
+            let base = (base as usize).min(mips.len().saturating_sub(1));
             let there = |from: u64, to: u64| {
                 (0..u64::from(layout.slices)).all(|slice| {
                     let at = memory as u64 + slice * layout.slice_size + from;
                     crate::texture::committed(at as *const u8, (to - from) as usize)
                 })
             };
-            let all: u64 = mips.iter().map(texels).sum::<u64>().max(1);
-            let (mut missing, mut any) = (0u64, false);
-            for (level, m) in mips.iter().enumerate().take(tail) {
+            let level_texels: Vec<u64> = mips.iter().map(texels).collect();
+            let level_mapped = |level: usize| {
+                let m = &mips[level];
                 let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
-                if end <= m.offset {
-                    continue;
-                }
-                if there(m.offset, end) {
-                    any = true;
-                } else {
-                    missing += texels(m);
-                    c[4] += u64::from(level == 0);
-                }
+                (end > m.offset).then(|| there(m.offset, end))
+            };
+            let tail_mapped = || there(0, layout.alignment.min(layout.slice_size).max(1));
+            let HeldLevels { missing, all, any, largest_missing } =
+                held_levels(&level_texels, base, tail, level_mapped, tail_mapped);
+            c[4] += u64::from(largest_missing);
+            if missing == 0 {
+                held[2] += 1;
+                held[3] += bytes;
+                continue;
             }
-            if tail < mips.len() {
-                if there(0, layout.alignment.min(layout.slice_size).max(1)) {
-                    any = true;
-                } else {
-                    missing += mips[tail..].iter().map(texels).sum::<u64>();
-                }
-            }
+            c[3] += 1;
             c[2] += (u128::from(bytes) * u128::from(missing) / u128::from(all)) as u64;
             c[5] += u64::from(!any);
+            if !any {
+                held[0] += 1;
+                held[1] += bytes;
+            }
         }
         // Of the due textures without a host copy: how many; the bytes of
         // their memory; with all of it mapped, and those bytes; with part
@@ -2815,6 +2882,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         let [let_go, let_go_mb, again, again_mb, made] = [since[0], since[1] >> 20, since[2], since[3] >> 20, since[4]];
         let walk_ms = began.elapsed().as_millis() as u64;
         let [by_level_n, by_level_mb] = [on_demand[0], on_demand[1] >> 20];
+        let [dead_n, dead_mb, mapped_n, mapped_mb] = [held[0], held[1] >> 20, held[2], held[3] >> 20];
         tracing::info!(
             "card accounting: room {room}, the card {used_mb} MB in use of a budget of {budget_mb} MB; host copies of textures the title \
              fills: {copies_n} alive {copies_mb} MB, of which {unmapped_mb} MB are levels whose title memory is not mapped ({partly} copies \
@@ -2826,7 +2894,9 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
              copy was let go ({gone_mb} MB: {gone_whole} all mapped {gone_whole_mb} MB, {gone_part} in part {gone_part_mb} MB mapped, \
              {gone_none} not mapped); since the line before: {let_go} host copies let go {let_go_mb} MB, {again} made again {again_mb} MB, \
              {made} made in all; noting took {noted_us} us on the frame's thread, the walk {walk_ms} ms on its own; of the host \
-             copies {by_level_n} are made level by level and hold {by_level_mb} MB of tiles (in the MB alive, not in the levels not mapped)"
+             copies {by_level_n} are made level by level and hold {by_level_mb} MB of tiles (in the MB alive, not in the levels not mapped); \
+             weighed by the levels each copy holds: {dead_n} copies {dead_mb} MB with no held level mapped, {mapped_n} copies \
+             {mapped_mb} MB with every held level mapped"
         );
         WALKING.store(false, Relaxed);
     };
@@ -5128,6 +5198,27 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn card_accounting_weighs_only_the_levels_a_host_copy_holds() {
+        // A 4-level chain (64, 16, 4, 1 texels), no tail.
+        let texels = [64, 16, 4, 1];
+        // A copy of the levels viewed from level 2 on, both mapped: the
+        // larger levels it never held, not mapped, are not missing.
+        let mapped = |level: usize| Some(level >= 2);
+        let held = held_levels(&texels, 2, 4, mapped, || true);
+        assert_eq!(held, HeldLevels { missing: 0, all: 5, any: true, largest_missing: false });
+        // A whole copy with the same memory: the two large levels are missing.
+        let held = held_levels(&texels, 0, 4, mapped, || true);
+        assert_eq!(held, HeldLevels { missing: 80, all: 85, any: true, largest_missing: true });
+        // From level 1 on, nothing mapped, the last level in the tail.
+        let held = held_levels(&texels, 1, 3, |_| Some(false), || false);
+        assert_eq!(held, HeldLevels { missing: 21, all: 21, any: false, largest_missing: true });
+        // A level of no bytes of its own is neither; a base past the chain
+        // is held to its last level.
+        let held = held_levels(&texels, 9, 4, |_| None, || true);
+        assert_eq!(held, HeldLevels { missing: 0, all: 1, any: false, largest_missing: false });
+    }
 
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {
