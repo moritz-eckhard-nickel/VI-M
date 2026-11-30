@@ -429,6 +429,10 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             Ok(())
         }
     })?;
+    // (The thread that makes lists' memory ahead counts its own.)
+    if reserve::own_wait(true, started) {
+        return Ok(());
+    }
     if !flushed {
         MAPPED[3].fetch_add(1, Ordering::Relaxed);
         return Ok(());
@@ -646,6 +650,10 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
+    // (The thread that makes lists' memory ahead counts its own.)
+    if reserve::own_wait(false, started) {
+        return made;
+    }
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -3984,6 +3992,27 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
             return Some((chunk, size));
         }
     }
+    // None kept: one made ahead, resident already ([`reserve`]), else one made
+    // now, waited for on this thread.
+    let lane = reserve::chunk_lane(host, size, wb, shared);
+    if let Some(chunk) = lane.and_then(reserve::take_chunk) {
+        ALIVE[1].fetch_add(1, Ordering::Relaxed);
+        ALIVE[2].fetch_add(size, Ordering::Relaxed);
+        return Some((chunk, size));
+    }
+    let started = Instant::now();
+    let chunk = new_chunk(host, size, wb, shared)?;
+    if lane.is_some() {
+        reserve::made_by_list(started);
+    }
+    ALIVE[1].fetch_add(1, Ordering::Relaxed);
+    ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    Some((chunk, size))
+}
+
+/// A new scratch chunk of `size` bytes: in shared memory with `shared`, else
+/// upload memory, write-back if `wb` asks and the host gives it.
+fn new_chunk(host: &Host, size: u64, wb: bool, shared: bool) -> Option<Chunk> {
     let (buffer, data, actual_wb) = if shared {
         let (b, d) = crate::cardmem::within(crate::cardmem::Owner::ListUploads, || host.shared_buffer(size))?;
         (b, d, false)
@@ -3993,15 +4022,12 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
     name(&buffer, || if shared { "list shared scratch" } else { "list scratch" }.into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    ALIVE[1].fetch_add(1, Ordering::Relaxed);
-    ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    let chunk = Chunk {
+    Some(Chunk {
         buffer,
         data: data as usize,
         gpu,
         wb: actual_wb,
-    };
-    Some((chunk, size))
+    })
 }
 
 /// A kept chunk matching `fits` for a list that asks for `size` bytes, and
@@ -4258,6 +4284,8 @@ fn sweep_spare_chunks() {
 /// Returns the bytes freed; zero if the pools were already empty.
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
+    // The chunks made ahead go too: what calls this wants the memory back.
+    let ahead = reserve::let_go_chunks();
     let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     let mut freed: Vec<(Chunk, u64)> = Vec::new();
     for pool in [&SPARE, &SPARE_SHARED] {
@@ -4278,7 +4306,7 @@ pub fn trim_spare_chunks() -> u64 {
         }
     }
     if freed.is_empty() {
-        return 0;
+        return ahead;
     }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -4287,7 +4315,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
-    bytes
+    bytes + ahead
 }
 
 /// Every spare no list holds, at once: the scratch chunks and the pooled copy sources
@@ -4308,6 +4336,8 @@ fn free_all_spares() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    // (And the chunks made ahead, in the same budget.)
+    bytes += reserve::let_go_chunks();
     let mut uploads = Vec::new();
     for spare in &UPLOAD_SPARE {
         let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
@@ -5289,6 +5319,12 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// Every such buffer of this recording, with its bucket size, in
+    /// `GENERIC_READ` until [`HostList::placed_common`] at the close.
+    placed_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Those moved back to `COMMON` at the close: back to the card's scratch
+    /// pool at the reset ([`place::placed_back`]).
+    placed_done: Vec<(ID3D12Resource, u64)>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -5352,6 +5388,11 @@ impl Deferred {
         self.placed_written.clear();
         self.placed_cbv = None;
         self.held.clear();
+        // Its placed constants' buffers: back to the card's scratch pool
+        // unless a slot still shows them; any the close did not move back to
+        // common go as before.
+        self.placed_uavs.clear();
+        place::placed_back(std::mem::take(&mut self.placed_done));
     }
 }
 
@@ -5362,6 +5403,9 @@ impl Drop for Deferred {
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
         uav_pool::retire_uavs(uavs);
+        self.placed_cbv = None;
+        self.placed_uavs.clear();
+        place::placed_back(std::mem::take(&mut self.placed_done));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -8180,6 +8224,7 @@ mod panel;
 pub(crate) mod place;
 mod pacing;
 mod recycle;
+mod reserve;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
 /// again from [`recycle`] (`VICTORY_BUFFER_POOL=1`) or made by `make`. Its
@@ -12061,6 +12106,7 @@ impl HostList {
         }
         self.batches_common();
         self.between_common();
+        self.placed_common();
         self.card_budget_out();
         if !coming_at_submit() {
             self.take_coming();
