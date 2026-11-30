@@ -4190,9 +4190,8 @@ fn reclaim_dead_render_targets_with(
 
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let forced = flush != 0;
-    static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
@@ -4246,11 +4245,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
-    if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
+    if !forced && now_ms < NEXT_SLOT_MS.load(Acquire) {
         return (0, 0);
     }
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
-    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, flush };
+    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, flush, over_budget };
     // A flush (F7, F8) says at once what it let go, so it looks here.
     if !forced && slot_evict_aside() {
         slot_look_aside(job);
@@ -4266,7 +4265,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let (n, bytes) = slot_apply(victims, &job, false);
     // (#2549: a pass that let nothing go backs off longer.)
     if !forced {
-        NEXT_SLOT_MS.store(now_ms.saturating_add(slot_evict_backoff_ms(n, over_budget)), Relaxed);
+        schedule_slot_backoff(now_ms, n, over_budget);
     }
     (n, bytes)
 }
@@ -4285,6 +4284,7 @@ struct SlotJob {
     cutoff: u64,
     protect_ms: u64,
     flush: u8,
+    over_budget: bool,
 }
 
 /// What [`slot_look`] found: the idle copies (address, last use, bytes) and
@@ -4389,6 +4389,21 @@ static SLOT_ASIDE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomi
 #[cfg(windows)]
 const SLOT_LOOK_PART: usize = 4096;
 
+/// Earliest time (`crate::host::now_ms`) the next non-forced [`slot_evict`]
+/// pass may begin. Shared by both the inline path and [`slot_look_aside`] /
+/// [`slot_evict_ready`] so background looks honour the same backoff (#2549)
+/// instead of spinning back-to-back on every sweep.
+#[cfg(windows)]
+static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn schedule_slot_backoff(now_ms: u64, evicted: u64, over_budget: bool) {
+    NEXT_SLOT_MS.store(
+        now_ms.saturating_add(slot_evict_backoff_ms(evicted, over_budget)),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
 /// A look aside is running (one at a time).
 #[cfg(windows)]
 static SLOT_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4412,11 +4427,12 @@ fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize)
     (part, next)
 }
 
-/// Begins [`slot_evict`]'s look on a thread of its own, unless one runs.
+/// Begins [`slot_evict`]'s look on a thread of its own, unless one runs or
+/// an earlier choice is still waiting to be applied.
 #[cfg(windows)]
 fn slot_look_aside(job: SlotJob) {
-    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
-    if SLOT_LOOKING.swap(true, AcqRel) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    if SLOT_HAS_READY.load(Acquire) || SLOT_LOOKING.swap(true, AcqRel) {
         return;
     }
     let look = move || {
@@ -4451,7 +4467,11 @@ fn slot_look_aside(job: SlotJob) {
         SLOT_ASIDE[0].fetch_add(1, Relaxed);
         SLOT_ASIDE[1].fetch_add(us, Relaxed);
         SLOT_ASIDE[2].fetch_max(us, Relaxed);
-        if !victims.is_empty() {
+        if victims.is_empty() {
+            // An empty look never hands off to `slot_evict_ready`: record its
+            // backoff before clearing `SLOT_LOOKING` so sweeps do not spin.
+            schedule_slot_backoff(crate::host::now_ms(), 0, job.over_budget);
+        } else {
             *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, victims));
             SLOT_HAS_READY.store(true, Release);
         }
@@ -4487,7 +4507,8 @@ pub(crate) fn slot_evict_ready() {
         return;
     };
     let began = std::time::Instant::now();
-    slot_apply(victims, &job, true);
+    let (n, _) = slot_apply(victims, &job, true);
+    schedule_slot_backoff(crate::host::now_ms(), n, job.over_budget);
     SLOT_ASIDE[5].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -6403,6 +6424,7 @@ mod tests {
             cutoff: 50,
             protect_ms: super::PROTECT_MS,
             flush: 0,
+            over_budget: false,
         };
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
         let gone = super::SLOT_ASIDE[3].load(Relaxed);
@@ -6440,6 +6462,7 @@ mod tests {
             cutoff: 0,
             protect_ms: 0,
             flush: 0,
+            over_budget: false,
         };
         let result = crate::descriptor::with_texture_eviction_heap(|heap, host| {
             let _busy = host.lock_made_for_test(0);
@@ -6495,7 +6518,7 @@ mod tests {
                 assert!(host.mirror(0, handle, true).is_some());
                 assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
                 super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
-                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, flush: 0 };
+                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, flush: 0, over_budget: false };
                 let result = super::slot_apply(vec![victim], &job, false);
                 let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
                 let preserved = host.texture_slot_made_from(0, handle)
@@ -9108,6 +9131,42 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(slot_evict_backoff_ms(0, true), 15_000);
         assert_eq!(slot_evict_backoff_ms(10, true), 2_000);
         assert_eq!(slot_evict_backoff_ms(10, false), 5_000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slot_evict_aside_updates_backoff_for_empty_and_applied_passes() {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let saved = NEXT_SLOT_MS.load(Acquire);
+        schedule_slot_backoff(1_000, 0, false);
+        assert_eq!(NEXT_SLOT_MS.load(Acquire), 16_000);
+        schedule_slot_backoff(1_000, 5, true);
+        assert_eq!(NEXT_SLOT_MS.load(Acquire), 3_000);
+        schedule_slot_backoff(1_000, 5, false);
+        assert_eq!(NEXT_SLOT_MS.load(Acquire), 6_000);
+        // An unapplied ready batch keeps `slot_look_aside` from starting a
+        // second overlapping look, and `slot_evict_ready` applies backoff when
+        // it drains the batch.
+        let before = NEXT_SLOT_MS.swap(0, Release);
+        assert_eq!(before, 6_000);
+        let job = SlotJob {
+            need: 1,
+            evict_idle_ms: 4_000,
+            frames: 4,
+            frame: 100,
+            cutoff: 50,
+            protect_ms: PROTECT_MS,
+            flush: 0,
+            over_budget: false,
+        };
+        *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, Vec::new()));
+        SLOT_HAS_READY.store(true, Release);
+        slot_look_aside(job);
+        assert!(!SLOT_LOOKING.load(Acquire), "must not start a second look while ready batch waits");
+        slot_evict_ready();
+        assert!(!SLOT_HAS_READY.load(Acquire));
+        assert!(NEXT_SLOT_MS.load(Acquire) >= crate::host::now_ms());
+        NEXT_SLOT_MS.store(saved, Release);
     }
 
     #[test]
