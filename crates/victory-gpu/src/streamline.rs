@@ -2143,6 +2143,24 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    {
+        // The jitter sequence and the rest of what upscaling is told, now and then: a smear
+        // that comes and goes is matched to these by time.
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n % 240 < 8 {
+            tracing::info!(
+                n,
+                render = ?camera.render,
+                jitter = ?constants.jitter_offset,
+                mvec_scale = ?constants.mvec_scale,
+                reset = constants.reset,
+                near = constants.camera_near,
+                far = constants.camera_far,
+                "DLSS: upscaling constants (8 in a row every 240)"
+            );
+        }
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
