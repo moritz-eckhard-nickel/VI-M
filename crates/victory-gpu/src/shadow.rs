@@ -725,6 +725,36 @@ fn card_copy_size_allowed(size: u64, least: u64) -> bool {
     size >= least && size < 1 << 30
 }
 
+/// Starts the store of card buffers made ahead ([`crate::ahead`]) while the
+/// title still shows its logos and menus, if title buffers of
+/// [`crate::ahead::SIZE`] will get a side in the card's memory. Returns
+/// whether that is settled (started, or not wanted), so the caller asks
+/// once more later while the host is not ready yet.
+///
+/// Until now the store's card side began with the first title buffer that
+/// got a card copy. With `VICTORY_CARD_BUFFERS_MIN_KB=64` that was the first
+/// frame with a scene: the menus' buffers are placed in other ways and never
+/// ask. By then the textures held more than the store's seven tenths of the
+/// budget, so it made none, and that one frame made 3,498 card buffers of
+/// 64 KiB itself (run of 2026-11-30 05:49, RTX 2080 SUPER 8 GB: 3,682 card
+/// copies, 514 MB, a 4.4 s frame). Made during the logos, the card is near
+/// empty and they wait there; the frame takes them as it takes the CPU
+/// sides, which the store already made then. `VICTORY_BUFFERS_AHEAD_EARLY=0`:
+/// as before.
+pub(crate) fn card_copies_ahead_early() -> bool {
+    if !crate::toggled!("VICTORY_BUFFERS_AHEAD_EARLY") || !cards() {
+        return true;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    if !host.card_ready() {
+        return false;
+    }
+    if card_copy_size_allowed(crate::ahead::SIZE, card_limits().0) {
+        crate::ahead::want_card();
+    }
+    true
+}
+
 fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
     if bytes.fetch_add(size, Ordering::Relaxed) + size > most {
         bytes.fetch_sub(size, Ordering::Relaxed);

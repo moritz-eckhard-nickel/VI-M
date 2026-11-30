@@ -238,6 +238,18 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        // The card side of the buffers made ahead, from the title's first
+        // frames on (logos, menus), not from the first scene's frame, which
+        // made them all itself (`crate::shadow::card_copies_ahead_early`).
+        // Only the title's frame waits get here, so `victory warm` and the
+        // other tools never start the store.
+        #[cfg(windows)]
+        {
+            static SETTLED: AtomicBool = AtomicBool::new(false);
+            if frame.is_multiple_of(16) && !SETTLED.load(Ordering::Relaxed) && crate::shadow::card_copies_ahead_early() {
+                SETTLED.store(true, Ordering::Relaxed);
+            }
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
