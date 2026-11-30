@@ -31,13 +31,15 @@ $HEAT_HAZE_HASH = '731a39171b568298'
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {
     # -LiteralPath: folder names with [ ] (common in downloads) are not wildcard patterns.
+    # Asked about the folder first: Join-Path stops the script on a drive that is not there.
+    if (-not $d -or -not (Test-Path -LiteralPath $d -PathType Container)) { return $false }
     if (-not $d -or -not (Test-Path -LiteralPath (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
     return (Test-Path -LiteralPath (Join-Path $d 'shaders.rpf')) -or (Test-Path -LiteralPath (Join-Path $d 'MicrosoftGame.config'))
 }
 function Find-GameDir {
     $txt = Join-Path $repo 'game_dir.txt'
     if (Test-Path -LiteralPath $txt) {
-        $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
+        $d = "$(Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1)".Trim().Trim('"')
         if (Test-GameDir $d) { return $d }
     }
     foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free })) {
