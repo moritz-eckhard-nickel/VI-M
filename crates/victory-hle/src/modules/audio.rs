@@ -499,6 +499,14 @@ struct Voice {
     trace: Trace,
 }
 
+impl Voice {
+    fn append_pcm(&mut self, pcm: &[i16], channels: usize) {
+        let skipped = (self.skip * channels).min(pcm.len());
+        self.skip -= skipped / channels;
+        self.pcm.extend(&pcm[skipped..]);
+    }
+}
+
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
     since: Instant,
@@ -756,7 +764,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.append_pcm(&tail, channels);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -776,11 +784,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let mut at = context.field(2, 0, 26) as usize;
-    if at < 32 {
-        at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
-    }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let at = context.field(2, 0, 26) as usize;
+    let start = if at < 32 { xma::first_frame_from_packet(data, 0) } else { Some(at) };
+    let Some(frame) = start.and_then(|start| xma::read_frame(data, start)) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -792,7 +798,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
-                at,
+                at = frame.start,
                 bits = frame.bits,
                 head = ?&frame.data[..frame.data.len().min(8)],
                 %e,
@@ -815,11 +821,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             context.set_field(0, 12, 8, loops - 1);
         }
     }
-    // What is still to skip is this frame's (the stream's first, or a
-    // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
-    voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.append_pcm(&pcm, channels);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -1332,6 +1334,65 @@ mod tests {
             }
         }
         data
+    }
+
+    fn decode_test_input(data: &[u8], skip_subframes: usize) -> (u32, usize) {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, data.len() as u32, 0x800, 1), S_OK);
+        // SAFETY: the input allocation holds the entire packet stream.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), input.cast(), data.len()) };
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, (data.len() / xma::PACKET_BYTES) as u32 | 1 << 20);
+        context.set(1, 3 << 27);
+        context.set(5, input_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: skip_subframes * xma::SUBFRAME_SAMPLES,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        for _ in 0..8 {
+            if !decode(context, &mut voice) {
+                break;
+            }
+        }
+        ApuFree(input);
+        assert!(voice.ended);
+        assert_eq!(voice.trace.bad_frames, 0);
+        assert_eq!(context.field(0, 20, 2), 0);
+        (voice.trace.frames, voice.pcm.len())
+    }
+
+    #[test]
+    fn xma_start_skip_applies_to_the_decoders_final_overlap() {
+        let mut packet = silent_stream();
+        packet.truncate(xma::PACKET_BYTES);
+        packet[0] = 1 << 2;
+        for (skip, samples) in [(4, 256), (5, 128), (6, 0), (7, 0)] {
+            assert_eq!(decode_test_input(&packet, skip), (1, samples), "skip {skip} subframes");
+        }
+    }
+
+    #[test]
+    fn xma_fresh_input_follows_packet_skips_past_a_continuation() {
+        let mut data = vec![0xff; 3 * xma::PACKET_BYTES];
+        data[..4].copy_from_slice(&1u32.to_be_bytes());
+        data[xma::PACKET_BYTES..].copy_from_slice(&silent_stream());
+        data[2 * xma::PACKET_BYTES] = 1 << 2;
+        assert_eq!(decode_test_input(&data, 0), (1, 768));
     }
 
     /// A read block past the end of the ring (6 on a ring of four) is block
