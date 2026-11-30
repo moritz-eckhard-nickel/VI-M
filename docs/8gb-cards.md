@@ -11,9 +11,10 @@ tested; the numbers below are from that card only.
 | CPU, RAM | Ryzen 9 5900X (Zen 3, 12 cores), 64 GB |
 | Profiles run | Series X 1080p to 1440p and 1440p, Series S 626 and 720, DLSS quality and balanced, frame generation on and off |
 
-Nothing here depends on the CPU, and nothing is specific to NVIDIA: the
-change works from the memory figures DXGI reports. On a card with memory to
-spare it does not act.
+Nothing here depends on the CPU, and nothing is specific to NVIDIA: both
+changes work from the memory figures DXGI reports and a standard Direct3D 12
+call (`ID3D12Device1::SetResidencyPriority`), which the code skips without an
+error where the device lacks it. On a card with memory to spare neither acts.
 
 ## Why the budget matters on these cards
 
@@ -33,7 +34,7 @@ how far past the budget the card is, more than any setting or switch:
 generation off, grouped by the texture queue's room line taken just before each
 fps line.)
 
-## No first uploads that keep the card over its budget
+## Change 1, on: no first uploads that keep the card over its budget
 
 **The problem.** The black-face fix (`resource::room_for_first_upload`) lets
 textures that have never had a host copy in just over the texture room line,
@@ -53,7 +54,7 @@ end:
   card rose from 7.7 to 9.9 GB against 6.8. Streamline warned of the budget at
   every frame (5,153 times).
 
-**The guard** (`resource::first_upload_decision`). While DXGI says the card is
+**The change** (`resource::first_upload_decision`). While DXGI says the card is
 at or past its budget, a first upload is refused when its size is unknown, or
 when the card is over by more than the free ranges hold. Under the budget, and
 just past it with free ranges to spare, nothing changes; a card with memory to
@@ -77,13 +78,50 @@ behind, which it does after about four seconds of not being sampled.
 those texture objects in the admission, the better fix for the first case;
 with it, that half of this rule rarely acts.
 
+## Change 2, on: render targets stay resident first
+
+**The problem.** Even with change 1 the card stays some hundreds of MB past
+its budget, and Windows pages something out. With every resource at normal
+residency priority it paged out render targets too, which every frame reads
+and writes again: the GPU took 181 ms a frame at 3.4 fps.
+
+**The change** (`host::prioritise`). Committed render targets, depth and
+unordered-access memory on the card get `D3D12_RESIDENCY_PRIORITY_HIGH`
+(`ID3D12Device1::SetResidencyPriority`) when they are made, so what goes
+first is textures the title fills, which the next frames may not need. A hint
+only: nothing reads or writes differently, and a card under its budget pages
+nothing. `VICTORY_RESIDENCY_PRIORITY=0` gives them normal priority, as
+before.
+
+**On by default from 24 GiB of RAM.** What the card can no longer hold goes
+to the PC's memory, and with this the textures it pages are the larger part
+of it. On a laptop with an RTX 4060 8 GB and 16 GB of RAM the priority took
+away every out-of-memory error, and then the device was removed after a 9 s
+frame (reported in #1944). Until that is understood, a PC with less than
+24 GiB (a 32 GB PC is in) keeps normal priority, and the log says so once at
+the start; `VICTORY_RESIDENCY_PRIORITY=1` turns it on anyway.
+
+**Measured** (same card and build, Series X 1080p to 1440p, DLSS balanced,
+frame generation off, the same places one after the other, 7 to 9 minutes
+each; medians after the first two minutes):
+
+| Run | fps | GPU per frame | CPU preparing | Past the budget (median / most) | Picture |
+|---|---|---|---|---|---|
+| Neither (`VICTORY_RESIDENCY_PRIORITY=0`) | 3.4 | 181 ms | 67 ms | 682 / 808 MB | clean |
+| **Residency priority** | **14.9** | **2.3 ms** | 47 ms | 216 / 534 MB | clean |
+| `VICTORY_CARD_WINDOWS_MB=430` alone | 4.8 | 108 ms | 54 ms | 664 / 758 MB | white shards on plants |
+| Both | 7.9 | 34 ms | 56 ms | 725 / 894 MB | shadows jumping, untextured shallow water |
+
+With the residency priority the GPU is no longer what holds the frame back:
+F2's explainer names the CPU.
+
 ## Tried and left out: title memory windows on the card
 
 `VICTORY_CARD_WINDOWS_MB` (existing) puts windows of title memory on the
 card; the default gives them 9% of the budget from 8 GiB up, so an 8 GB card,
 whose budget is under 8 GiB, has none. At 430 MB (6% of the budget) it took
-that much more card memory, stayed past the budget and drew plants as white
-shards. It stays at its default here.
+that much more card memory, stayed past the budget, ran slower and drew plants
+as white shards (the table above). It stays at its default here.
 
 Switches go on the command line as `--set NAME=VALUE`: play mode drops
 `VICTORY_*` variables set in the shell.
@@ -105,14 +143,11 @@ Switches go on the command line as `--set NAME=VALUE`: play mode drops
 ## What is still open
 
 - **Getting under the budget, not just near it.** With first uploads refused
-  the card still stood 150 to 780 MB over: 3.4 GB in texture copies, 0.7 GB
+  the card still stood 150 to 780 MB over (200 to 530 MB with the residency
+  priority): 3.4 GB in texture copies, 0.7 GB
   kept for render targets, 1.1 GB of card copies of title buffers, and 360 to
   900 MB free but scattered in 64 MiB texture blocks that cannot be given back
   while a piece of each is in use.
-- **Paging still costs frames.** Past the budget Windows pages something
-  out, and with every resource at normal residency priority that can be
-  render targets, which every frame reads and writes again. Nothing here
-  chooses what goes first.
 - **The CPU limits the frame rate** once the GPU is no longer paging: the
   thread that prepares submissions takes 35 to 55 ms a frame (list steps,
   copies in the card's memory, the submission lock), about 15 to 20 fps.
@@ -126,6 +161,8 @@ Switches go on the command line as `--set NAME=VALUE`: play mode drops
 - `the texture queue's room: X MB in use ... budget of Y MB`: how far X is
   past Y.
 - `first-upload room decisions: N allowed ... K at the whole-card budget`: K
-  counts the uploads the guard holds back.
+  counts the uploads change 1 holds back.
+- `high residency priority` once at the start: change 2 is on;
+  `keep a normal residency priority: N MB of RAM`: off for want of RAM.
 - `Exceeded VRAM budget` from Streamline: should be rare or absent.
 - The fps line: `preparing` (CPU) and `on the GPU`.
