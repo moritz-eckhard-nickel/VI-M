@@ -464,6 +464,10 @@ impl Module {
         let V::Inst(i) = v else { return None };
         let eval = |v| self.address_value(v, user);
         match &self.insts[i as usize].op {
+            Op::Cmp(pred::EQ, a, b) => Some(u32::from(eval(*a)? == eval(*b)?)),
+            Op::Cast(Cast::ZExt, bit) if self.types[self.type_of(*bit).0 as usize] == TypeDef::Int(1) => {
+                Some(eval(*bit)? & 1)
+            }
             Op::Bin(op, a, b) => {
                 let (a, b) = (eval(*a)?, eval(*b)?);
                 Some(match op {
@@ -472,6 +476,7 @@ impl Module {
                     Bin::LShr => a.wrapping_shr(b),
                     Bin::AShr => (a as i32).wrapping_shr(b) as u32,
                     Bin::And => a & b,
+                    Bin::Or => a | b,
                     _ => return None,
                 })
             }
