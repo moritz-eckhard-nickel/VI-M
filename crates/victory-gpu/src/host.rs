@@ -15436,7 +15436,10 @@ mod packed_present_tests {
 
 #[cfg(test)]
 mod title_window_tests {
-    use super::{Candidate, pick_title_window};
+    use super::{Candidate, fallback_window_close, pick_title_window};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, SC_MINIMIZE, WM_CLOSE, WM_NCDESTROY, WM_SYSCOMMAND};
 
     fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
         Candidate { hwnd, hooked, sized }
@@ -15465,6 +15468,21 @@ mod title_window_tests {
     fn a_pseudo_console_alone_is_no_window_to_present_to() {
         assert_eq!(pick_title_window(&[window(1, false, false)]), None);
         assert_eq!(pick_title_window(&[]), None);
+    }
+
+    #[test]
+    fn the_fallback_window_only_handles_close_requests_with_a_title() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let close: fn() = || {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(fallback_window_close(WM_CLOSE, WPARAM(0), Some(close)));
+        assert!(fallback_window_close(WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize | 2), Some(close)));
+        assert!(!fallback_window_close(WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), Some(close)));
+        assert!(!fallback_window_close(WM_NCDESTROY, WPARAM(0), Some(close)));
+        assert!(!fallback_window_close(WM_CLOSE, WPARAM(0), None));
+        assert!(!fallback_window_close(WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), None));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     }
 }
 
@@ -16260,12 +16278,34 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+static FALLBACK_WINDOW_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the title's shutdown path for a window made by the presenter.
+pub fn on_fallback_window_close(close: fn()) {
+    let _ = FALLBACK_WINDOW_CLOSE.set(close);
+}
+
+fn fallback_window_close(message: u32, wparam: WPARAM, close: Option<fn()>) -> bool {
+    if let Some(close) = close
+        && (message == WM_CLOSE || (message == WM_SYSCOMMAND && wparam.0 & 0xfff0 == SC_CLOSE as usize))
+    {
+        close();
+        return true;
+    }
+    false
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Only explicit close requests for the presenter's top-level fallback
+    // window initiate shutdown. Destruction and recreation use default handling.
+    if fallback_window_close(message, wparam, FALLBACK_WINDOW_CLOSE.get().copied()) {
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
