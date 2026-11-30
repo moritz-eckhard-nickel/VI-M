@@ -211,9 +211,31 @@ fn chosen() -> Option<(usize, Display, &'static str)> {
 }
 
 /// The display's own resolution for `VICTORY_ASPECT_RATIO=native` (and the shape rows' output).
+///
+/// A display bigger than the console's own 3840x2160 is taken at that size, keeping its shape:
+/// the title's own UI arrays are sized for the console (its capacity check breaks at
+/// `0x2473E88` with a 5120x2160 output), so a 5120x2160 one draws 3840x1620 instead. A display
+/// whose shape at that size would be shorter than 1440 lines is taken as it is.
 fn display_size() -> Option<(u32, u32)> {
     let (_, display, _) = chosen()?;
-    (display.width() > 0 && display.height() > 0).then_some((display.width(), display.height()))
+    let (width, height) = (display.width(), display.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    const CONSOLE_WIDTH: u32 = 3840;
+    const CONSOLE_HEIGHT: u32 = 2160;
+    if width <= CONSOLE_WIDTH && height <= CONSOLE_HEIGHT {
+        return Some((width, height));
+    }
+    // Which side runs out first, in whole numbers: the shape is kept, the size is not.
+    let width_limited = u64::from(width) * u64::from(CONSOLE_HEIGHT) >= u64::from(height) * u64::from(CONSOLE_WIDTH);
+    let fitted = if width_limited {
+        (CONSOLE_WIDTH, width_at(CONSOLE_WIDTH, height, width))
+    } else {
+        (width_at(CONSOLE_HEIGHT, width, height), CONSOLE_HEIGHT)
+    };
+    // Below 1440 lines the title has no picture to lay its UI out on: keep the display's own.
+    Some(if fitted.1 < DEFAULT.1 { (width, height) } else { fitted })
 }
 
 /// Where `victory run` puts the title's window so that the picture lands on the display its size
@@ -222,10 +244,12 @@ pub(super) fn window_on() -> Option<[i32; 4]> {
     chosen().map(|(_, display, _)| display.rect)
 }
 
-/// `(index, width, height, why)` of that display, for the start's line.
-pub(super) fn display_note() -> Option<(usize, u32, u32, &'static str)> {
+/// `(index, used, display, why)` of that display, for the start's line: `used` is the size the
+/// output takes, which is the display's own unless the console draws smaller (see [`display_size`]).
+pub(super) fn display_note() -> Option<(usize, (u32, u32), (u32, u32), &'static str)> {
     let (index, display, why) = chosen()?;
-    Some((index, display.width(), display.height(), why))
+    let used = display_size()?;
+    Some((index, used, (display.width(), display.height()), why))
 }
 
 #[cfg(windows)]

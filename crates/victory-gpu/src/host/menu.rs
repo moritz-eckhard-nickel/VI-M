@@ -350,7 +350,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "VICTORY_ASPECT_RATIO" => [
             "THE SHAPE THE GAME DRAWS IN: 16:9 IS AS THE GAME DRAWS IT,",
             "21:9 AND 32:9 DRAW IT (NOT STRETCHED), NATIVE USES THE",
-            "DISPLAY SIZE. THESE NEED SERIES X AND THE 1440P PICTURE.",
+            "DISPLAY SHAPE. EACH SETS SERIES X AND THE PICTURE ITSELF.",
         ],
         DISPLAY => [
             "WHICH DISPLAY NATIVE DRAWS AT: AUTO TAKES THE BIGGEST,",
@@ -1006,6 +1006,7 @@ fn fullscreen_state() -> String {
         let series_s = self.value(CONSOLE) == "series-s";
         ITEMS.get(row).is_some_and(|i| {
             (if series_s { i.var == X_RES } else { i.var == S_RES })
+                || (self.shaping() && (i.var == CONSOLE || i.var == X_RES))
                 || (i.var == DISPLAY && self.value(ASPECT) != "native")
         })
     }
@@ -1209,7 +1210,9 @@ fn fullscreen_state() -> String {
 
     /// Whether the aspect row names a shape only the Series X 1440p output can draw
     /// (`native_display::prepare`, which writes the output size into the title's settings): the
-    /// console is then Series X and the picture is that output, and neither can be changed.
+    /// console is then Series X and the picture is that output. Both rows go away while the
+    /// aspect says the size itself, and a run after that starts as Series X whatever they said,
+    /// so leaving either in the menu would offer a change nothing would act on.
     fn shaping(&self) -> bool {
         matches!(self.value(ASPECT), "21:9" | "32:9" | "native")
     }
@@ -2231,10 +2234,17 @@ mod tests {
         menu.change(x_res, 1);
         assert_eq!(menu.values[x_res], "1440", "4K is skipped for the 1440p one");
         assert_eq!(menu.values[console], "series-x");
+        // And both rows are gone while the aspect says the size itself.
+        let rows = menu.rows();
+        assert!(!rows.contains(&console), "the console row is gone");
+        assert!(!rows.contains(&x_res), "and so is the picture row");
         // 16:9 lets the console be picked again.
         menu.values[aspect] = "16:9".to_owned();
         menu.change(console, 1);
         assert_eq!(menu.values[console], "series-s");
+        let rows = menu.rows();
+        assert!(rows.contains(&console), "16:9 shows the console again");
+        assert!(rows.contains(&at(S_RES)), "with the picture row of the console it names");
     }
 
     #[test]

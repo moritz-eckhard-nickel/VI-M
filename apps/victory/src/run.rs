@@ -500,8 +500,14 @@ pub fn run(
         if let Some(pool) = native_display::ui_pool() {
             println!("display        UI pool {} MiB", pool / (1 << 20));
         }
-        if let Some((index, width, height, why)) = native_display::display_note() {
-            println!("display        {width}x{height} on display {index} ({why})");
+        if let Some((index, (width, height), (own_width, own_height), why)) = native_display::display_note() {
+            if (width, height) == (own_width, own_height) {
+                println!("display        {width}x{height} on display {index} ({why})");
+            } else {
+                println!(
+                    "display        {width}x{height} on display {index} ({why}; {own_width}x{own_height} is more than the console draws)"
+                );
+            }
         }
         // The window goes there, so a full screen lands on the display the size came from:
         // otherwise Alt+Enter fills the window's own screen.
