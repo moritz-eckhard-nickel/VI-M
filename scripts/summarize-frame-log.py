@@ -17,17 +17,19 @@ ROOM = re.compile(
     r" = \d+ MB against a line of \d+ MB.*?: (.+)"
 )
 UPLOADS = re.compile(r"texture uploads: (\d+) recorded, (\d+) left out")
+HOLDBACKS = re.compile(r"\b(\d+) held back for room\b")
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
 MAX_OFFSET_SECONDS = 0.5
 
 
 def read_samples(lines):
-    frames, budgets, uploads = [], [], []
+    frames, budgets, uploads, holdbacks = [], [], [], []
     for line in lines:
         match = FRAME.search(line)
         budget = ROOM.search(line)
         upload = UPLOADS.search(line) if "frame account per frame:" in line else None
-        if not (match or budget or upload):
+        held = HOLDBACKS.search(line) if "the pass over textures picked by index, its rest" in line else None
+        if not (match or budget or upload or held):
             continue
         stamp = TIMESTAMP.match(line)
         if not stamp:
@@ -44,7 +46,9 @@ def read_samples(lines):
             budgets.append((time, (int(budget[1]), budget[2].startswith("no room"))))
         if upload:
             uploads.append((time, tuple(map(int, upload.groups()))))
-    return frames, budgets, uploads
+        if held:
+            holdbacks.append((time, int(held[1])))
+    return frames, budgets, uploads, holdbacks
 
 
 def correlate(frames, records):
@@ -63,7 +67,7 @@ def correlate(frames, records):
 
 
 def summarize(lines, min_draws=1000, slow_ms=200, start=0, end=None):
-    frames, budgets, uploads = read_samples(lines)
+    frames, budgets, uploads, holdbacks = read_samples(lines)
     if not frames:
         return {"samples": 0}
     origin = frames[0][0]
@@ -74,6 +78,8 @@ def summarize(lines, min_draws=1000, slow_ms=200, start=0, end=None):
         return {"samples": 0}
     slow = [frame for frame in world if frame[2] >= slow_ms]
     room = correlate(world, budgets)
+    # The pass counts repeated attempts over the window. The budget line samples one instant.
+    held = correlate(world, holdbacks)
     slow_room = correlate(slow, budgets)
     slow_uploads = correlate(slow, uploads)
 
@@ -86,6 +92,9 @@ def summarize(lines, min_draws=1000, slow_ms=200, start=0, end=None):
         "slow_samples": len(slow),
         "slow_samples_with_zero_pipelines_building": sum(frame[5] == 0 for frame in slow),
         "budget_samples": len(room),
+        "samples_with_holdback_counts": len(held),
+        "samples_with_texture_holdbacks": sum(count > 0 for count in held),
+        "median_texture_holdbacks_per_window": median(held) if held else None,
         "median_target_reserve_mb": median(reserved for reserved, _ in room) if room else None,
         "slow_samples_with_budget": len(slow_room),
         "slow_samples_with_texture_queue_blocked": sum(blocked for _, blocked in slow_room),
