@@ -133,6 +133,7 @@ $settings = @{
     # Left off: VICTORY_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
     # and the prologue's cell, release, every pipeline warmed) with more frames over 50 ms, and the switch
     # fxceless/victory-fork #89 found characters' skin missing with on an RTX 5070 Laptop.
+    VICTORY_RELAY = '0'
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
