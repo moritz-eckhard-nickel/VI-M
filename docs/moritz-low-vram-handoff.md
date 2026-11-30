@@ -479,6 +479,49 @@ Frame; Runde 5 11,1 / 5,0 / 0,2 / 142,4 ms / 45,6 ms bei 3.689 Draws. Runde 6 ze
 Fünftel mehr (vermutlich #3551, #3043) und hat die besseren Tiefs; der Median liegt im Rauschen
 eines Laufs. Engpass bleibt der Submit-Thread.
 
+## Runde 7, 2026-11-30 früh: stündlicher Scan, 15 Upstream-PRs
+
+Basis Runde 6 (`4411a279`, mit Diagnose-Fix), im Worktree getestet, Merge `45d9e948`.
+
+- Gemergt: #3603 (Watch: Loch im Rennen mit dem Unmap wird beim nächsten Fragen als Platzhalter
+  erkannt), #3607 (DirectStorage nullt Quelle und zlib-Zwischenpuffer nicht mehr vorher),
+  #3596 (Rolle eines Shader-Containers in einem Durchgang), #3592 (Stückhashes der
+  Kartenkopien als Slices geteilter Buffer), #3612 (`VICTORY_SPLIT_SUBMIT`, aus), #3584
+  (RAM-Linien verstellbar), #3657 (Fehler beim Aufzählen der Spielstände gemeldet), #3618,
+  #3630 (Frame Generation überspringt abgelehnte Kamerakonstanten), #3634 (F3: VRAM-Zeile der
+  Textur-Queue), #3574 (`VICTORY_CARD_WINDOWS_LATE`, aus), #3649, #3588, #2689 (Vollbild mit
+  Rändern im richtigen Seitenverhältnis), #3458 (VPP1-Shaderteile: 644 von 869 Programmen ohne
+  DXIL-Teil werden übersetzt).
+- Wieder herausgenommen (Revert im Worktree):
+  - #3582 (`VICTORY_UNDER_FUSED`, standardmäßig an): sein eigener Test
+    `title_bytes_go_in_under_writes_the_same_in_one_pass_and_in_two` ist bei uns rot ("the
+    CPU's side, in one pass"), also falsche Bytes auf der CPU-Seite. Erst gegen unser
+    `merge_under_writes` portieren.
+  - #3599 (Fault-Retry nach Instruktions-Patches): damit fielen die Loader-Tests in 4 von 11
+    Läufen (`console_insn` clzero/sse4a, `crash` Breakpoint-Bytes), ohne in 0 von 8.
+- Schon drin: #3454 (gleich dem rubenalkapov-Pick aus Runde 6), #3408, #3369, #3402, #3389,
+  #3553, #3398, #3043. Konflikt, später: #3631, #3650, #3602, #3524, #3476, #3626, #2188, #3578.
+
+Tests: `victory-gpu --lib` 1.066 grün, 2 rot nur als bekannte Flakes (`cardmem`
+Zähler, `card_steps places_written_after_sending_are_learned`; allein grün); die
+`texback`-GPU-Tests fallen nur, wenn das Spiel gleichzeitig läuft; `victory-hle` 461 grün,
+`victory-loader` 77 grün (8 von 8 Läufen), `victory-shader` 558 grün (1.080 s).
+
+iclytiktok-CPU-Paket: der Bitmap-Allocator ist schon drin (upstream c900ee53, Standard wieder
+der einfache Scan, b214e008). Übrig sind drei Worker-Grenzen für kleine CPUs
+(`VICTORY_THIN_THREADS=6`, `VICTORY_PIPELINE_WORKERS=4`, `VICTORY_DSTORAGE_WORKERS=4`); erst als
+A/B-Autotest mit `-Set` messen, dann eventuell übernehmen.
+
+Screenshots: `-Bilder` braucht die Schalter per `--set`, weil `play` geerbte `VICTORY_*`
+abräumt; der zweite Lauf (Runde 6, Diagnose-Build) speicherte 80 Bilder. Stichprobe von 7
+(Ladebild, Zwischensequenz mit Gesicht und Händen, Fenster im Gegenlicht, Flur, Aufenthaltsraum
+im Dunst, Draufsicht): keine Bildfehler.
+
+Autotest 05:04 (gleiche Aufnahme `rec-20261130-022550`, ein Lauf): Log-Median 10,7 FPS,
+10-%-Wert 6,6, min 1,9, p95 126,7 ms, p99 142,8 ms, längster Frame 4.251 ms, preparing
+45,2 ms, 3.754 Draws; 2-s-Median 11 (Runde 6: 10,3 / 7,5 / 0,9 / 122,2 / 140,6 ms, längster
+4.942 ms, 4.464 Draws, 2-s-Median 10). Im Rauschen eines Laufs, eher etwas besser.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
