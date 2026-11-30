@@ -1104,6 +1104,26 @@ pub extern "system" fn SetThreadGroupAffinity(
     unsafe { host_set(thread, &asked, previous) }
 }
 
+/// The title turns the scheduler's priority boosts off for the whole process
+/// (`SetProcessPriorityBoost(.., TRUE)` at its start), the layer's own
+/// threads with it: a thread woken waits its turn like any other.
+/// `VICTORY_TITLE_BOOST_KEEP=1` leaves them on (off by default: done as
+/// asked). Camera turning on an RTX 5070 Ti and a Ryzen 7 7800X3D, release,
+/// frame generation on, together with `VICTORY_TITLE_AFFINITY=free`: 23.0 /
+/// 23.1 rendered fps against 22.0 / 22.6, p99 82-84 ms against 91-102; the
+/// boosts alone 22.3 against 22.0.
+#[cfg(windows)]
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_TITLE_BOOST_KEEP").is_some_and(|v| v == "1"));
+    tracing::info!(disable, left_undone = keep, "the title sets the process's priority boost");
+    if keep {
+        return 1;
+    }
+    // SAFETY: the title's arguments, passed on.
+    unsafe { windows_sys::Win32::System::Threading::SetProcessPriorityBoost(process, disable) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -1148,6 +1168,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadPriority),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
+            #[cfg(windows)]
+            hle_export!(SetProcessPriorityBoost),
         ],
     }
 }
