@@ -821,11 +821,16 @@ fn runs_most() -> usize {
 }
 
 /// How many presents may be in the line when a present call returns
-/// (`VICTORY_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
-/// 0: both are).
+/// (`VICTORY_SUBMIT_FRAMES`; 1: the preceding present job is done, this one
+/// may still be queued; 0: both jobs are done). The default is 1, or 0 with
+/// `VICTORY_PRESENT_DRAIN=1` so its synchronous present finishes first.
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
+    *MOST.get_or_init(|| present_backlog(crate::host::present_drain(), number("VICTORY_SUBMIT_FRAMES")))
+}
+
+fn present_backlog(drain: bool, asked: Option<usize>) -> usize {
+    asked.unwrap_or(if drain { 0 } else { 1 })
 }
 
 fn number(name: &str) -> Option<usize> {
@@ -1059,6 +1064,17 @@ pub(super) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn present_drain_backlog_defaults_and_explicit_overrides() {
+        assert_eq!(present_backlog(false, None), 1);
+        assert_eq!(present_backlog(true, None), 0);
+        for drain in [false, true] {
+            for asked in [0, 1, 2] {
+                assert_eq!(present_backlog(drain, Some(asked)), asked);
+            }
+        }
+    }
 
     type Log = Arc<Mutex<Vec<String>>>;
 
