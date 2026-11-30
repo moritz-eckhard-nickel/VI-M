@@ -637,6 +637,16 @@ Frame besser: für "stabile Framerate zuerst" behalten.
 - Autotest performance: Log-Median 11,8 / 12,0 FPS (R10: 10,3 / 10,0), p95 103 ms (R10: 130). Laengster Frame 4,7 / 4,0 s (R10: 3,1 / 2,5): Startfreeze wieder laenger, offen.
 - Runde 12: Belobug-Kandidaten in moritz-build/RUNDE12-KANDIDATEN.md (Regel 1 geprueft: Offset-Patches ausgeschlossen).
 
+## Runde 12
+
+- Eigener Port nach Belobug 9576c45f1/b4ba4bbb3: der Licht-Stand-in mittelt nach Zeit (VICTORY_AMBIENT_SETTLE, Standard 250 ms; 0 = 0,04 pro Frame). Bei 10-12 fps brauchte die Raumhelligkeit vorher 2-3 s.
+- Upstream: #3799 #3785 #3798. Wieder heraus: #1944 und #3804 (alte Staende, nehmen die Residency-Prioritaet weg bzw. machen sie opt-in), #3808 (toggled! waere ungesetzt aus: alle Standard-Optimierungen weg).
+- Belobug (jarvisasi/VIctory-Belobug-NVIDIA): 22 fps dort auf RX 7900 XTX (Karte allein ~36 ms). Port 5/2/7 bei uns gemessen: kein Gewinn ueber dem Rauschen (GPU-gebunden). Offset-Patches (VICTORY_OUTPUT, FRAME_INTERVAL) wegen Regel 1 nicht.
+- foxhound/victory-amd: Snapshots ohne Historie; CARD_BATCH schon upstream; foxhound-Schalter-Rest gemessen schlechter (10,7).
+- PORT_CBV aendert jeden Shader-Key: erster Lauf uebersetzt alles neu (beim Messen einen Cache-Lauf voranstellen).
+- Autotest: 11,4 / 11,6 FPS (R11 11,8 / 12,0, Rauschen).
+- Spur fuer Runde 13: 4,1 GB Fenster auf Titelspeicher und 572 MB Pufferkopien im geteilten PC-Speicher, die Karte liest ueber PCIe; Commit-Limit 41 GB bei 0,3 GB frei waehrend des Tests.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
