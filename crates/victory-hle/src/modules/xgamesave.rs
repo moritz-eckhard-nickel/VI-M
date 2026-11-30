@@ -187,7 +187,7 @@ fn version_number(file: &str) -> Option<u64> {
 }
 
 /// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
+/// its manifest is invalid or a required blob is missing.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     let bytes = match std::fs::read(dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
@@ -198,6 +198,14 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         return Ok(None);
     };
     let blobs = names.split_off(2);
+    for index in 0..blobs.len() {
+        match std::fs::metadata(dir.join(index.to_string())) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
     Ok(Some((name, display, blobs)))
 }
@@ -212,7 +220,9 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     for entry in std::fs::read_dir(dir)?.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".new") {
+        if file.strip_suffix(".new").and_then(version_number).is_some()
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
             // As far as it goes: an unfinished version is never read, and a
             // file another program holds (a virus scanner, a backup) must
             // not make the container unreadable.
@@ -257,7 +267,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     // Versions exist but none reads: keep them all, and refuse.
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        "no save version has a readable manifest",
+        "no complete save version was found",
     ))
 }
 
@@ -353,14 +363,14 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        let mut blobs = Vec::new();
+        for entry in std::fs::read_dir(old).ok()? {
+            let entry = entry.ok()?;
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else {
+                continue;
+            };
+            blobs.push((blob, std::fs::read(entry.path()).ok()?));
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -1843,13 +1853,69 @@ mod tests {
         }
     }
 
-    /// A newer version folder that does not read (an empty folder, a file,
-    /// a broken manifest) neither hides the committed save, nor removes it,
-    /// nor blocks the next update, which goes above it.
+    #[test]
+    fn migration_aborts_without_deleting_old_when_a_blob_cannot_be_read() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().join(format!("{:016X}", xuser::XUID)).join("scid");
+        let old = root.join("Player");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("Save%20Game%20Data"), b"data").unwrap();
+        let unreadable = old.join("Save%20Game%20Header");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        std::fs::write(old.join(".display"), b"Chapter 1").unwrap();
+
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(old.exists(), "old container must remain intact when a blob read fails");
+        let c = p.container("Player");
+        assert!(
+            current_named(&c.dir, "Player").unwrap().is_none(),
+            "partial migration must not be committed"
+        );
+
+        std::fs::remove_dir_all(&unreadable).unwrap();
+        std::fs::write(&unreadable, b"header").unwrap();
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(!old.exists());
+        let blobs = read(&p.container("Player"), None).unwrap();
+        assert_eq!(
+            blobs,
+            [
+                ("Save Game Data".into(), b"data".to_vec()),
+                ("Save Game Header".into(), b"header".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn only_staging_directories_are_removed_during_save_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        for name in ["v2.new", "v02.new", "backup.new"] {
+            std::fs::create_dir(slot.join(name)).unwrap();
+        }
+        std::fs::write(slot.join("note.new"), b"keep me").unwrap();
+
+        assert_eq!(state(root), old_state());
+        assert!(!slot.join("v2.new").exists());
+        assert!(slot.join("v02.new").is_dir());
+        assert!(slot.join("backup.new").is_dir());
+        assert_eq!(std::fs::read(slot.join("note.new")).unwrap(), b"keep me");
+    }
+
     #[test]
     fn an_unreadable_newer_version_does_not_cost_the_save() {
         type Make = fn(&Path);
-        let strays: [(&str, Make); 3] = [
+        let strays: [(&str, Make); 5] = [
+            ("missing blob", |p| {
+                std::fs::create_dir(p).unwrap();
+                std::fs::write(p.join(MANIFEST), manifest("Slot", "incomplete", &["a"])).unwrap();
+            }),
+            ("blob is a directory", |p| {
+                std::fs::create_dir_all(p.join("0")).unwrap();
+                std::fs::write(p.join(MANIFEST), manifest("Slot", "incomplete", &["a"])).unwrap();
+            }),
             ("empty folder", |p| std::fs::create_dir(p).unwrap()),
             ("file", |p| std::fs::write(p, b"not a version").unwrap()),
             ("broken manifest", |p| {
