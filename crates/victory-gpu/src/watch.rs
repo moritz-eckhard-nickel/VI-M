@@ -1374,6 +1374,11 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         let end = begin + pieces[begin..].partition_point(|&(a, _)| a < last);
         let mut covered_to = first;
         for &(a, b) in &pieces[begin..end] {
+            // A failed merged probe is identical to its only full-span
+            // constituent. Do not repeat it; writes retains the fallback.
+            if a == first && b == last {
+                continue;
+            }
             if covered_to < b && let Some(pages) = kernel_written(a, b) {
                 written.extend(pages);
                 added.push((a, b));
