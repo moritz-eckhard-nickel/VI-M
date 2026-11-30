@@ -88,6 +88,8 @@ pub(crate) struct Pending {
     /// How long draws have waited for it as a pass over the screen, over all
     /// frames (microseconds; [`wait`]).
     screen_waited_us: AtomicU64,
+    /// Screen time booked by callers still waiting (microseconds).
+    screen_reserved_us: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -375,6 +377,7 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             screen_waited_us: AtomicU64::new(0),
+            screen_reserved_us: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -1099,6 +1102,16 @@ fn screen_wait_every_frame() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_EVERY_FRAME").is_some_and(|v| v == "1"))
 }
 
+struct ScreenTimeReservation<'a>(&'a AtomicU64, u64);
+
+impl Drop for ScreenTimeReservation<'_> {
+    fn drop(&mut self) {
+        if self.1 != 0 {
+            self.0.fetch_sub(self.1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 ///
 /// A pass over the screen is waited for up to the screen's budget in all,
@@ -1121,12 +1134,14 @@ fn wait_within(p: &Pending, frame: u64, screen_budget: Duration, draw_budget: Du
         return;
     }
     // What is left of this pass's own allowance (none: it waits as others do).
-    let allowance = if screen_wait_every_frame() {
+    let every_frame = screen_wait_every_frame();
+    let allowance = if every_frame {
         Duration::MAX
     } else {
         screen_budget.saturating_sub(Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed)))
     };
     let screen = as_screen && !allowance.is_zero();
+    let capped_screen = screen && !every_frame;
     let budget = if screen { screen_budget } else { draw_budget };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
@@ -1144,11 +1159,33 @@ fn wait_within(p: &Pending, frame: u64, screen_budget: Duration, draw_budget: Du
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
-    let left = {
+    let (left, reservation) = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // A pass over the screen: no more than what is left of its allowance.
-        let room = if screen { Some(room.map_or(allowance, |r| r.min(allowance))) } else { room };
-        reserve_wait(&mut spent, frame, budget, room, shared)
+        // A pass over the screen: no more than what is left of its allowance,
+        // less what draws of it still waiting have booked. Both the charge and
+        // the unused part come back under this same lock, so a second draw
+        // cannot book the first draw's screen time.
+        let unspent = capped_screen.then(|| {
+            let limit = u64::try_from(screen_budget.as_micros()).unwrap_or(u64::MAX);
+            Duration::from_micros(
+                limit
+                    .saturating_sub(p.screen_waited_us.load(Ordering::Relaxed))
+                    .saturating_sub(p.screen_reserved_us.load(Ordering::Relaxed)),
+            )
+        });
+        let room = match unspent {
+            Some(unspent) => Some(room.map_or(unspent, |r| r.min(unspent))),
+            None => room,
+        };
+        let left = reserve_wait(&mut spent, frame, budget, room, shared);
+        let reserved = if capped_screen {
+            let granted = left.as_micros() as u64;
+            p.screen_reserved_us.fetch_add(granted, Ordering::Relaxed);
+            granted
+        } else {
+            0
+        };
+        (left, ScreenTimeReservation(&p.screen_reserved_us, reserved))
     };
     if left.is_zero() {
         return;
@@ -1164,10 +1201,22 @@ fn wait_within(p: &Pending, frame: u64, screen_budget: Duration, draw_budget: Du
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
-    if screen {
-        let us = waited.as_micros() as u64;
-        let before = Duration::from_micros(p.screen_waited_us.fetch_add(us, Ordering::Relaxed));
-        if p.made.get().is_none() && before < screen_budget && before + waited >= screen_budget && !screen_wait_every_frame() {
+    let screen_before = {
+        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        let screen_before = screen.then(|| p.screen_waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed));
+        drop(reservation);
+        // A frame that began meanwhile has its own budget.
+        if spent.0 == frame {
+            if shared {
+                spent.1 = spent.1.saturating_sub(left - waited);
+            } else {
+                spent.1 += waited;
+            }
+        }
+        screen_before.map(Duration::from_micros)
+    };
+    if let Some(before) = screen_before {
+        if p.made.get().is_none() && before < screen_budget && before + waited >= screen_budget && !every_frame {
             tracing::info!(
                 ms = (before + waited).as_millis() as u64,
                 frame,
@@ -1202,17 +1251,6 @@ fn wait_within(p: &Pending, frame: u64, screen_budget: Duration, draw_budget: Du
     }
     if screen && p.made.get().is_none() {
         let _ = p.screen_dropped.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
-    }
-    {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
-            }
-        }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
@@ -2093,6 +2131,43 @@ mod tests {
         assert!(p.made.get().is_none());
     }
 
+    #[test]
+    fn concurrent_screen_draws_do_not_book_the_same_allowance() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(p.waits_as_screen());
+        let (screen, draw) = (Duration::from_millis(500), Duration::from_millis(20));
+        p.screen_waited_us.store(400_000, Ordering::Relaxed);
+        let frame = u64::MAX - 0x3788;
+        let second_done = AtomicBool::new(false);
+        let await_thread = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready() {
+                assert!(Instant::now() < deadline, "a test thread did not reach its wait");
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|scope| {
+            // The first thread books the remaining 100 ms, then stands at DONE
+            // while the second decides how much screen time it can book.
+            let gate = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let first = scope.spawn(|| wait_within(&p, frame, screen, draw));
+            await_thread(&|| p.waiters.load(Ordering::SeqCst) == 1);
+            let second = scope.spawn(|| {
+                wait_within(&p, frame, screen, draw);
+                second_done.store(true, Ordering::SeqCst);
+            });
+            await_thread(&|| p.waiters.load(Ordering::SeqCst) == 2 || second_done.load(Ordering::SeqCst));
+            let double_booked = p.waiters.load(Ordering::SeqCst) == 2;
+            drop(gate);
+            first.join().unwrap();
+            second.join().unwrap();
+            assert!(!double_booked, "two waits booked the same remaining time");
+        });
+        assert_eq!(p.screen_waited_us.load(Ordering::Relaxed), 500_000);
+    }
+
     /// A draw waiting for a pipeline whose build the memory guard puts off
     /// meanwhile stops waiting then, not at the end of its budget, and keeps
     /// what is left of its allowance.
@@ -2120,6 +2195,7 @@ mod tests {
         assert!(waited < Duration::from_secs(2), "ended with the put-off: {waited:?}");
         let charged = Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed));
         assert!(charged < Duration::from_secs(2), "only what was waited is charged: {charged:?}");
+        assert_eq!(p.screen_reserved_us.load(Ordering::Relaxed), 0, "the unused reservation was released");
     }
 
     /// The same through [`Pending::make_with`]: the first build is put off for
