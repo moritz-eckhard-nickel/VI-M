@@ -3310,9 +3310,8 @@ impl HostHeap {
         let len = {
             let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
             pending.extend_from_slice(ops);
-            let len = pending.len();
-            self.pending_count.store(len, Ordering::Release);
-            len
+            self.pending_count.fetch_add(ops.len(), Ordering::Release);
+            pending.len()
         };
         // Lock order is strictly `textures` -> `pending_ops`; `pending_ops`
         // is already dropped before attempting any drain under `textures`.
@@ -3336,17 +3335,20 @@ impl HostHeap {
         }
         let mut buf = std::mem::take(&mut textures.drain_buf);
         buf.clear();
-        {
+        let drained = {
             let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::swap(&mut *pending, &mut buf);
-            self.pending_count.store(0, Ordering::Release);
-        }
+            buf.len()
+        };
         if !buf.is_empty() {
             apply_queue_ops(&buf, textures, &self.slot_state);
             buf.clear();
             if buf.capacity() > DRAIN_BUF_MAX_CAP {
                 buf.shrink_to(DRAIN_BUF_MAX_CAP);
             }
+        }
+        if drained > 0 {
+            self.pending_count.fetch_sub(drained, Ordering::Release);
         }
         textures.drain_buf = buf;
     }
