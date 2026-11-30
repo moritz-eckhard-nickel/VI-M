@@ -15239,6 +15239,12 @@ impl Batch {
                 crate::watch::ask_ahead(&ranges);
             }
         }
+        // The view memory only guarding answers, guarded once here and not by
+        // each span's thread under the guards' one lock (`VICTORY_GUARD_FIRST`).
+        if self.front_dirty.len() > 1 {
+            let mut ranges: Vec<(usize, usize)> = self.front_dirty.iter().map(|&(_, from, to)| (from, to)).collect();
+            crate::watch::guard_first(&mut ranges);
+        }
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
         if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
