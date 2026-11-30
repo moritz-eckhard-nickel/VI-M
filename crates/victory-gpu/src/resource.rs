@@ -1906,7 +1906,8 @@ pub(crate) static SMALL_COUNTS_WHOLE: std::sync::atomic::AtomicU64 = std::sync::
 /// Since the start, why a texture waiting for room was not made small: the
 /// switch off; not a texture the title fills; not placed; an alias; it has a
 /// host copy; refused; no smaller level the host can begin at; then, counted
-/// by the pass (`draw.rs`): the pass's count reached, the card past 97 % with
+/// by the pass (`draw.rs`): the pass's count reached, the card past 97 % (or
+/// [`small_room_percent`]) with
 /// the blocks' free part, the slot's view neither a shader view of a texture
 /// nor a view of a texture placed in the title's heap.
 #[cfg(windows)]
@@ -2085,12 +2086,38 @@ fn remade_due(r: &Resource) {
 /// memory into the PC's). Counted without the blocks' free part, the card
 /// in play stood at 99 % of its budget with 1.7 GB free in them, and not one
 /// small copy was made (run lt3).
+///
+/// The share is [`small_room_percent`] (97 unless a switch says another).
 #[cfg(windows)]
 pub(crate) fn small_room(memory: Option<[u64; 4]>) -> bool {
     match memory {
-        Some([budget, used, ..]) => used.saturating_sub(crate::pool::texture_room()) < budget / 100 * 97,
+        Some([budget, used, ..]) => used.saturating_sub(crate::pool::texture_room()) < budget / 100 * small_room_percent(),
         None => true,
     }
+}
+
+/// The hundredths of the card's budget under which small copies are still
+/// made ([`small_room`]): 97 unless `VICTORY_SMALL_ROOM_PERCENT` says another
+/// (50 to 200), read once. Above 100 it is measured against the same base,
+/// the budget the system or `VICTORY_VRAM_BUDGET_MB` gives: 115 lets the
+/// layer go 15 % past that budget for small copies. That is only for a budget
+/// set below what the card has free: where the budget is the system's own,
+/// past it Windows moves the card's memory into the PC's, which the gate is
+/// there to avoid. Under Proton on Linux (RTX 5070 Ti, 2026-11-30), with
+/// the budget set 5,000 MB under what was free, the layer stood at
+/// 8,600 to 8,976 MB of a budget of 8,131 the whole session, and 97 refused
+/// 1.7 to 2.2 million small copies while 7,400 textures waited: a slot with
+/// no host texture reads zero, and alpha-tested foliage then discards every
+/// pixel (trees gone until a sweep makes room).
+#[cfg(windows)]
+pub(crate) fn small_room_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(97, |percent| percent.clamp(50, 200))
+    })
 }
 
 /// Counts for the memory line: host copies of textures the title fills
