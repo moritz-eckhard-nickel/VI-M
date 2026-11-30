@@ -593,6 +593,12 @@ pub(crate) fn framegen_available() -> bool {
     FACTS.get().is_some_and(|f| f.dlss_fg_supported || f.fsr_loaded)
 }
 
+/// Whether DLSS Frame Generation has presented: its resources are made, and
+/// kept while it is off (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`).
+pub(crate) fn framegen_made() -> bool {
+    FG_ON_ALL.load(Relaxed) > 0
+}
+
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if !f.dlss_fg_asked && !f.fsr_asked {
         return Vec::new();

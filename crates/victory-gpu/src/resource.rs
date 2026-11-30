@@ -2570,6 +2570,12 @@ fn face_headroom_bytes() -> u64 {
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
 /// [`line_for`] it. An automatic frame-generation setting without an
 /// available backend caps this at 80 % to leave more room for other GPU work.
+/// The launcher's share for frame generation (`VICTORY_FRAMEGEN_ROOM_RESERVE`
+/// with its percent) holds until DLSS Frame Generation has presented: then
+/// the card's use holds its resources and the budget is the one with it on
+/// (RTX 5070 Ti, 1440p: use 10,689 to 11,029 MB, budget 15,227 to 14,033 MB
+/// at the first present), and the share would count it again. The line is
+/// then [`line_for`] the budget, as without frame generation.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2579,15 +2585,19 @@ pub(crate) fn room_line(budget: u64) -> u64 {
         None
     };
     let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    let framegen = (crate::streamline::framegen_available(), crate::streamline::framegen_made());
+    room_line_for(budget, percent, framegen_reserve, framegen)
 }
 
+/// [`room_line`]; `framegen`: whether a frame-generation backend is
+/// available, and whether DLSS Frame Generation has presented.
 #[cfg(any(windows, test))]
-fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen_available: bool) -> u64 {
-    if framegen_reserve && !framegen_available {
-        return budget / 100 * percent.unwrap_or(80).min(80);
+fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen: (bool, bool)) -> u64 {
+    match framegen {
+        (false, _) if framegen_reserve => budget / 100 * percent.unwrap_or(80).min(80),
+        (_, true) if framegen_reserve => line_for(budget),
+        _ => percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97)),
     }
-    percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97))
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -3369,19 +3379,29 @@ fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
 /// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
-/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
-/// goes on, at most `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep,
-/// until the card is under `VICTORY_SLOT_EVICT_LOW_PERCENT` (the high one
-/// less 10, 40 to the high one less 1). The high one, the low one and the
-/// cap in bytes.
+/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (50 to 97; unset, the
+/// texture queue's line, [`room_line`]) and goes on, at most
+/// `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep, until the card is
+/// under `VICTORY_SLOT_EVICT_LOW_PERCENT` (40 to the high one less 1;
+/// unset, the high one less 10 if that is set, else less 6). The high one
+/// and the low one (`None`: unset), and the cap in bytes.
+///
+/// A fixed 85 % under a queue line of 94 % lets go of textures in use while
+/// the queue still has room. RTX 5070 Ti, 1440p, frame generation, the
+/// intro's dialogue: shaders read 7,800 to 9,300 slots again after eviction
+/// put them to null with the frame-generation share (lines 78 and 72 %, 6
+/// runs); 1,800 to 2,000 with the queue's line after the first present (92
+/// and 86 %, 3 runs).
 #[cfg(windows)]
-fn slot_evict_settings() -> Option<(u64, u64, u64)> {
-    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+fn slot_evict_settings() -> Option<(Option<u64>, Option<u64>, u64)> {
+    static S: std::sync::OnceLock<Option<(Option<u64>, Option<u64>, u64)>> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
-            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
+            let high = num("VICTORY_SLOT_EVICT_PERCENT").map(|p| p.clamp(50, 97));
+            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT")
+                .or(high.map(|h| h.saturating_sub(10)))
+                .map(|p| p.clamp(40, high.unwrap_or(97) - 1));
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
         })
     })
@@ -3504,8 +3524,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         Some(((high, low, cap), [budget, used, ..])) => {
             let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
-            let high = high.min(line_pct);
-            let low = low.min(high.saturating_sub(6).max(40));
+            let high = high.map_or(line_pct, |h| h.min(line_pct));
+            let low = low.unwrap_or(high).min(high.saturating_sub(6).max(40));
             let used = used.saturating_sub(crate::pool::texture_room());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
@@ -6705,9 +6725,20 @@ float4 lit() : SV_Target { return 1.0; }
     fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
         const MIB: u64 = 1 << 20;
         let budget = 5_221 * MIB;
-        assert_eq!(room_line_for(budget, Some(86), true, false), budget / 100 * 80);
-        assert_eq!(room_line_for(budget, Some(86), true, true), budget / 100 * 86);
-        assert_eq!(room_line_for(budget, Some(86), false, false), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), true, (false, false)), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(86), true, (true, false)), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), false, (false, false)), budget / 100 * 86);
+    }
+
+    #[test]
+    fn the_frame_generation_share_goes_once_dlss_frame_generation_has_presented() {
+        const MIB: u64 = 1 << 20;
+        let budget = 14_033 * MIB;
+        assert_eq!(room_line_for(budget, Some(80), true, (true, false)), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(80), true, (true, true)), line_for(budget));
+        assert_eq!(room_line_for(budget, None, false, (true, true)), line_for(budget));
+        // A percent the player set (the launcher then sets no share) holds.
+        assert_eq!(room_line_for(budget, Some(80), false, (true, true)), budget / 100 * 80);
     }
 
     /// The room kept for render targets goes once the world's targets are
