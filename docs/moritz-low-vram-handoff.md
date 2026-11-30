@@ -437,6 +437,15 @@ Autotest (Build-Ordner): `moritz-autotest.ps1` spielt eine Aufnahme ab Spielstan
 ab (`moritz-input.ps1`, `moritz-save.ps1`), mit Sync-Punkten und FPS alle 2 s aus dem
 Fenstertitel. Aufnahmen und Ergebnisse bleiben lokal.
 
+## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
+
+Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
+nur berichtet, sondern weitergearbeitet, bis der nächste Schritt fertig ist: offene Runde
+weiterbauen (Merge, Tests, Release-Build, Docs, nach `E:\gta6\gta6` kopieren, Autotest,
+Fork pushen), danach die nächste Runde aus der Kandidatenliste (`RUNDE6-KANDIDATEN.md` im
+Build-Ordner) anfangen. Es gelten weiter: nichts kopieren und keinen Autotest starten,
+während das Spiel läuft; nie ins Upstream-Repo; kein Force-Push; Regel 1.
+
 ## Was noch fehlt
 
 1. Spieltest von Runde 3 (performance), vor allem: laden ferne Bäume und die Map, flackert Laub.
