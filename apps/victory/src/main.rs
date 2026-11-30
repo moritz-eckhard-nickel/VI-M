@@ -13,6 +13,8 @@ mod run;
 mod shader;
 mod translate;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod warm;
 
 use std::num::NonZeroUsize;
@@ -668,7 +670,10 @@ fn main() -> Result<()> {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
+        let update_check = std::env::var("VICTORY_UPDATE_CHECK").ok();
         let done = play::prepare(options).and_then(|ready| {
+            // After `prepare`, which sets the environment while no other thread runs.
+            update::spawn(update_check);
             // Not clearing is said and the start goes on: the game makes what it finds missing.
             if clear && let Err(e) = play::clear_shaders() {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
