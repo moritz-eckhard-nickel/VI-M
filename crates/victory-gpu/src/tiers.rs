@@ -83,6 +83,9 @@ pub(crate) fn window_made(start: u64, len: u64) {
     }
     let now = now();
     let back = books(|b| {
+        // Forgotten past the window here too: with nothing let go for a
+        // while the books empty, and windows made take no lock again.
+        b.ghosts.expire(now);
         let back = b.ghosts.made(key(start, len), now).is_some();
         b.holds.made(key(start, len), back);
         back
@@ -94,11 +97,19 @@ pub(crate) fn window_made(start: u64, len: u64) {
 }
 
 /// The steps the window over `[start, start + len)` is held longer.
-pub(crate) fn window_hold(start: u64, len: u64) -> u8 {
+#[cfg(test)]
+fn window_hold(start: u64, len: u64) -> u8 {
+    window_holds(|hold| hold(start, len))
+}
+
+/// `f` with a look-up of every window's steps under one hold of the lock,
+/// for the sweep over all windows.
+pub(crate) fn window_holds<T>(f: impl FnOnce(&dyn Fn(u64, u64) -> u8) -> T) -> T {
     if HELD.load(Relaxed) == 0 {
-        return 0;
+        return f(&|_, _| 0);
     }
-    books(|b| b.holds.get(key(start, len)))
+    let b = BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    f(&|start, len| b.as_ref().map_or(0, |b| b.holds.get(key(start, len))))
 }
 
 /// [`RULE`]'s idle time for a window: the PC's idle time `base`, the seconds
@@ -107,13 +118,23 @@ pub(crate) fn window_idle_ms(base: u64, used: u32, back: u8) -> (u64, Kept) {
     RULE.idle_ms(base, used, back)
 }
 
-/// A window of `bytes` idle for the PC's idle time was kept, `why`.
-pub(crate) fn window_kept(why: Kept, bytes: u64) {
+/// The lines said so far, plus one: a window's own record holds the line it
+/// was last counted as kept for.
+static LINE: AtomicU64 = AtomicU64::new(1);
+
+/// A window of `bytes` idle for the PC's idle time was kept, `why`; counted
+/// once a line (`counted`: the window's record of the line it was last
+/// counted for), though the sweep looks at it once a second.
+pub(crate) fn window_kept(why: Kept, bytes: u64, counted: &AtomicU64) {
     let i = match why {
         Kept::No => return,
         Kept::Hot => 4,
         Kept::Back => 5,
     };
+    let line = LINE.load(Relaxed);
+    if counted.swap(line, Relaxed) == line {
+        return;
+    }
     COUNTS[i].fetch_add(1, Relaxed);
     COUNTS[6].fetch_add(bytes, Relaxed);
 }
@@ -123,8 +144,8 @@ pub(crate) fn window_kept(why: Kept, bytes: u64) {
 fn text(c: [u64; 7]) -> String {
     format!(
         "windows outside buffers let go idle since the start: {} ({} MB), {} of them ({} MB) made again within 30 s; kept \
-         past the PC's idle time since the last line: {} in use (asked for in {} of the last 44 s), {} made again soon \
-         after their last let-go ({} MB)",
+         past the PC's idle time since the last line: {} in use (asked for in {} of the last 44 s) and {} made again \
+         soon after their last let-go ({} MB in all)",
         c[0],
         c[1] >> 20,
         c[2],
@@ -150,6 +171,7 @@ pub(crate) fn line() {
         }
     });
     tracing::info!("{}", text(c));
+    LINE.fetch_add(1, Relaxed);
 }
 
 #[cfg(test)]
@@ -187,12 +209,29 @@ mod tests {
     }
 
     #[test]
+    fn a_window_kept_at_every_sweep_counts_once_a_line() {
+        let counted = AtomicU64::new(0);
+        let before = COUNTS[4].load(Relaxed);
+        for _ in 0..5 {
+            window_kept(Kept::Hot, 6 << 20, &counted);
+        }
+        assert_eq!(COUNTS[4].load(Relaxed) - before, 1);
+        LINE.fetch_add(1, Relaxed);
+        window_kept(Kept::Hot, 6 << 20, &counted);
+        assert_eq!(
+            COUNTS[4].load(Relaxed) - before,
+            2,
+            "counted again in the next line"
+        );
+    }
+
+    #[test]
     fn the_line_says_what_was_let_go_made_again_and_kept() {
         let t = text([10, 60 << 20, 3, 18 << 20, 5, 2, 42 << 20]);
         assert!(
             t.contains("since the start: 10 (60 MB), 3 of them (18 MB) made again within 30 s"),
             "{t}"
         );
-        assert!(t.contains("5 in use (asked for in 8 of the last 44 s), 2 made again soon after their last let-go (42 MB)"), "{t}");
+        assert!(t.contains("5 in use (asked for in 8 of the last 44 s) and 2 made again soon after their last let-go (42 MB in all)"), "{t}");
     }
 }

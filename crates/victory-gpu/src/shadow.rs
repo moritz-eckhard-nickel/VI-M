@@ -88,6 +88,9 @@ pub(crate) struct Shadow {
     /// (`victory_tiers::Bits`): the idle time weighs a window in use
     /// ([`let_go_idle`], `crate::tiers::window_idle_ms`).
     seconds: victory_tiers::Bits,
+    /// Of a window: the line it was last counted as kept for
+    /// (`crate::tiers::window_kept`).
+    kept_line: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -4948,7 +4951,8 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
         let second = crate::tiers::second();
-        let idle: Vec<(u64, u64)> = map
+        // The windows' steps looked up under one hold of their lock.
+        let idle: Vec<(u64, u64)> = crate::tiers::window_holds(|hold| map
             .iter()
             .filter(|(_, s)| {
                 let on_card_ms = card_ms > 0 && s.card.is_some();
@@ -4961,9 +4965,9 @@ pub(crate) fn let_go_idle() {
                 // (`crate::tiers::window_idle_ms`); not one held to its own
                 // time on the card (`VICTORY_CARD_WINDOWS_IDLE_MS`).
                 if !on_card_ms {
-                    let (held, kept) = crate::tiers::window_idle_ms(ms, s.seconds.count(second), crate::tiers::window_hold(s.start, s.len));
+                    let (held, kept) = crate::tiers::window_idle_ms(ms, s.seconds.count(second), hold(s.start, s.len));
                     if kept != victory_tiers::Kept::No && !crate::host::long_ago(s.used.load(Ordering::Relaxed), held, IDLE_FRAMES) {
-                        crate::tiers::window_kept(kept, s.len);
+                        crate::tiers::window_kept(kept, s.len, &s.kept_line);
                         return false;
                     }
                 }
@@ -4973,7 +4977,7 @@ pub(crate) fn let_go_idle() {
                     && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
             })
             .map(|(key, _)| *key)
-            .collect();
+            .collect());
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     card_late_windows();
@@ -5330,6 +5334,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             frames: Default::default(),
             seconds: victory_tiers::Bits::new(),
+            kept_line: AtomicU64::new(0),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
