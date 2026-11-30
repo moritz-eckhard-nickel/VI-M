@@ -16251,10 +16251,34 @@ mod present_aside {
 
     static STATE: (Mutex<Option<State>>, Condvar) = (Mutex::new(None), Condvar::new());
 
-    /// `VICTORY_PRESENT_ASIDE=1`, or a queue of the swap chain's own ([`own_queue`]).
+    /// `VICTORY_PRESENT_ASIDE=1`, or a queue of the swap chain's own ([`own_queue`]) where the
+    /// swap chain has one ([`not_own`]).
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_ASIDE").is_some_and(|v| v == "1")) || own_queue()
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_ASIDE").is_some_and(|v| v == "1"))
+            || (own_queue() && !NOT_OWN.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Whether `VICTORY_PRESENT_QUEUE=1` was asked and the swap chain was made without a queue
+    /// of its own.
+    static NOT_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Told when a swap chain is made, with whether it has a queue of its own. Without one
+    /// though `VICTORY_PRESENT_QUEUE=1` asks for it (frame generation's swap chain takes the main
+    /// queue, or the queue could not be made), presents are called as without the switch. They
+    /// used to go the way of `VICTORY_PRESENT_ASIDE=1`, the call alone on the thread, which is no
+    /// gain and with FSR 3 frame generation made a frame some 10 ms longer (an RTX 3060,
+    /// measured in #1988).
+    pub(super) fn not_own(own: bool) {
+        let in_vain = own_queue() && !own;
+        if in_vain && !NOT_OWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "VICTORY_PRESENT_QUEUE=1 does nothing here: the swap chain is not on a queue of its own \
+                 (frame generation's swap chain takes the main queue); presents are called as without the switch"
+            );
+        } else if !in_vain {
+            NOT_OWN.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// `VICTORY_PRESENT_QUEUE=1`.
@@ -18524,6 +18548,7 @@ impl Host {
                     }
                 }
             } };
+            present_aside::not_own(own.is_some());
             no_alt_enter(&swap_chain, hwnd);
             let copy = self.new_list()?;
             copy.close();
