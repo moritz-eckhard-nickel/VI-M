@@ -183,6 +183,8 @@ pub mod upscale_fallback;
 mod sharpen;
 mod switch;
 mod hot;
+#[cfg(windows)]
+mod pacer;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod ab;
