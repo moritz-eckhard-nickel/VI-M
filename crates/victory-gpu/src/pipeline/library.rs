@@ -1388,6 +1388,7 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
     };
     library.added.store(0, Ordering::Relaxed);
     SAVED.store(size as u64, Ordering::Relaxed);
+    SAVES.fetch_add(1, Ordering::Relaxed);
     if in_place && library.mapped_scoped {
         REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
         REPLACED[0].fetch_add(1, Ordering::Relaxed);
