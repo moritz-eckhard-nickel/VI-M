@@ -281,7 +281,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
     Item { var: "VICTORY_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: &[("", "OFF"), ("place", "PLACED COPIES"), ("1", "ON")], live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
@@ -471,9 +471,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         "VICTORY_NARROW_BARRIERS" => [
-            "ON: THE WAITS BETWEEN GPU WORK COVER ONLY WHAT IS USED,",
-            "NOT EVERYTHING. CAN BE FASTER. A TEST: OFF IF THE",
-            "PICTURE BREAKS.",
+            "PLACED COPIES: NARROW ONLY THE PLACED BUFFER COPY WAITS.",
+            "ON ALSO NARROWS OTHER GPU BARRIERS. EXPERIMENTAL:",
+            "OFF IF THE PICTURE BREAKS. RESTART TO APPLY.",
         ],
         "VICTORY_INDIRECT_BATCH" => [
             "DRAWS THE GAME HAS THE CARD WORK OUT ARE SENT IN BATCHES.",
@@ -2202,6 +2202,16 @@ mod tests {
                 assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
             }
         }
+    }
+
+    #[test]
+    fn narrow_barriers_menu_exposes_the_placed_copy_mode() {
+        let item = ITEMS.iter().find(|i| i.var == "VICTORY_NARROW_BARRIERS").expect("in the menu");
+        assert_eq!(item.values[0], ("", "OFF"));
+        assert_eq!(shown_value(item, "place"), "PLACED COPIES");
+        assert_eq!(shown_value(item, "1"), "ON");
+        assert_eq!(item.values.len(), 3);
+        assert!(!item.live);
     }
 
     #[test]
