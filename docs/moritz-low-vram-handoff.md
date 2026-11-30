@@ -397,6 +397,46 @@ Titel "Just Like Paradise" (noch nicht geladene Texturen), feine diagonale Linie
 Runde 3.1 (Log): Karte etwa 65 ms pro Frame bei 960x540 (DLSS Performance), also nicht die
 Auflösung, sondern die übersetzten Compute-Shader.
 
+## Runde 5, 2026-11-30: Forks, 8-GB-PRs, Shader-Codegen
+
+Basis 4.1 (`54d3f957`), im Worktree gebaut und getestet, dann als ein Merge übernommen.
+
+- Forks (Cherry-Picks mit `-x`, Autoren behalten): JustOptimize 07ff09fb (nie hochgeladene
+  Textur-Slots vor den Rechecks: `Due` hat `again` und `recheck` getrennt), KingDariusStim
+  659cb2f6 (`VICTORY_RECHECK_ALIASED`, in `play.rs` auf 1), edge2labs 71bfdec5,
+  gabrielsouza250g ee39faf6 / dd91ffef / a7112dce (Fenster höchstens ¼ des Budgets,
+  8-GB-Split für große WC-Buffer, Sweep-Backoff), yassirboudir 658c88fd (Preload mit den
+  Switches des Starts).
+- Upstream gemergt: #3487 (State-Sanitizer), #3480, #3486, #3478, #2605, #2764, #3514
+  (Queue-Heap opt-in `VICTORY_QUEUE_HEAP=1`, Batch 256; unser `QueueBatch` ist ein festes
+  Array: `LIMIT` 256, Flush bei `queue_batch_max().min(LIMIT)`; der Heap-Pfad füllt `recheck`).
+- #3500 (8-GB-Karten, 6-Kern-CPUs) Commit für Commit: First Uploads unter 92 % des Budgets,
+  Sweep aside, `VICTORY_REFRESH_INLINE` (opt-in), untätige Host-Kopien freigegeben, Pools nach
+  physischen Kernen. Angepasst an `Buffers.map`, `SparePool.bytes`, `now_ms()` im Sweep; der
+  REFUSALS-Teil und die 8-Thread-Slot-Aufteilung fehlen (unser card_steps ist anders).
+- #3501 (Shader-Codegen) 6 von 7: Wave32, FxHash, bfe, rcp mit arcp, GVN/LICM, PORT_CBV
+  (opt-in). Unser `picked_load` blieb: der Diamant des PRs liest Stride 0 als CBV, genau
+  GPU-Fehler 939. Nicht 2d113517 (eigene Dedup der SLOT_SAMPLED-Marks schon da).
+- #3502 8 von 11; nicht 6ec7160e (lock-freie Watch-Pfade, kollidiert mit unserem cdfd133e)
+  und 92a46db2 (let_go_idle: unsere 4-ms-Fassung ist schon da). 16c73884: unser Reset bei
+  neuer Liste/Epoche (0x80070057) bleibt.
+- #3503 nur 0feb746c (`VICTORY_RT_SKIP_DEAD=no_vbuffer`); die ReBAR-Kette hilft Turing nicht,
+  der Leak-Fix 62636b8d steht als Einzelport aus.
+
+Tests: Workspace-Check sauber; `-p victory-gpu --lib` 1.049 grün, 2 rot (die bekannte
+`shader_cache`-Key-Liste und der Flake `places_written_after_sending_are_learned`, allein
+grün); `victory-shader --lib` 547 grün. Der Übersetzer ist neu: beim ersten Start wird
+neu übersetzt.
+
+Messung (Logs 4.1, Nutzer): die Karte ist pro Frame etwa zur Hälfte untätig; der
+Submit-Thread braucht 147 ms pro Frame (124 ms Listen-Schritte: 51 Refreshes, 47 Copies und
+Fills), Textur-Refreshes 125 ms auf allen Threads, Landing 95 ms Merge. 4.1 Performance:
+Median 7,7 FPS bei über 1.000 Draws, Framegen 11,0.
+
+Autotest (Build-Ordner): `moritz-autotest.ps1` spielt eine Aufnahme ab Spielstand-Schnappschuss
+ab (`moritz-input.ps1`, `moritz-save.ps1`), mit Sync-Punkten und FPS alle 2 s aus dem
+Fenstertitel. Aufnahmen und Ergebnisse bleiben lokal.
+
 ## Was noch fehlt
 
 1. Spieltest von Runde 3 (performance), vor allem: laden ferne Bäume und die Map, flackert Laub.
