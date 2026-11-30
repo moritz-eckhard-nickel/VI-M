@@ -1006,8 +1006,22 @@ pub(crate) fn log_removal_context() {
     }
     tracing::error!("when the host device went: {}", removal_context());
     if dred_any() {
+        // SAFETY: a plain query.
+        if let Some(Err(e)) = host().map(|h| unsafe { h.device.GetDeviceRemovedReason() }) {
+            tracing::error!("device removed: {e}");
+        }
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
         tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+    }
+}
+
+/// For a call that failed with `error` and does not end the run: if the
+/// device is gone (`DXGI_ERROR_DEVICE_REMOVED`, `_HUNG`, `_RESET`), says what
+/// the device-removed data holds, once ([`log_removal_context`]). The first
+/// call to see the loss may be a resource that could not be made, not a wait.
+pub(crate) fn removed_seen(error: &windows::core::Error) {
+    if dred_any() && matches!(error.code().0 as u32, 0x887A_0005..=0x887A_0007) {
+        log_removal_context();
     }
 }
 
@@ -8604,7 +8618,10 @@ impl Host {
                             stood(waiting);
                             working(true);
                         }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                        Err(e) => {
+                            removed_seen(&e);
+                            tracing::warn!(error = %e, "submissions sent ahead not waited for");
+                        }
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -9260,7 +9277,10 @@ impl Host {
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => {
+                        removed_seen(&e);
+                        tracing::warn!(error = %e, "host submission not waited for");
+                    }
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -9732,7 +9752,8 @@ impl HostList {
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if let Err(e) = back.Map(0, Some(&range), Some(&mut data)) {
+                removed_seen(&e);
                 return Vec::new();
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
@@ -9767,7 +9788,8 @@ impl HostList {
         // SAFETY: a read-back buffer the finished list resolved into; the
         // card writes it again only after the next close.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if let Err(e) = back.Map(0, Some(&range), Some(&mut data)) {
+                removed_seen(&e);
                 return;
             }
             let mapped = std::slice::from_raw_parts_mut(data.cast::<u64>(), count + 1);
@@ -13367,6 +13389,7 @@ impl Host {
                 buffer
             }
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -15724,6 +15747,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
@@ -15808,6 +15832,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
             }
@@ -15886,6 +15911,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }
