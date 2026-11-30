@@ -266,6 +266,7 @@ const ITEMS: &[Item] = &[
     // Its values are the displays there are (`display_values`).
     Item { var: DISPLAY, label: "DISPLAY (NATIVE)", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
+    Item { var: "VICTORY_PROMPTS", label: "CONTROLLER PROMPTS", values: &[("", "AUTO"), ("xbox", "XBOX"), ("playstation", "PLAYSTATION")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
@@ -382,6 +383,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",
             "KEYBOARD IS ON. GAMEPAD, DUALSENSE: CONTROLLERS ONLY.",
             "KEYBOARD: THE GAME ALWAYS SEES THE KEYBOARD AND MOUSE.",
+        ],
+        "VICTORY_PROMPTS" => [
+            "AUTO: NATIVE SONY PADS USE PLAYSTATION, OTHERS USE XBOX.",
+            "XBOX OR PLAYSTATION: FORCE THAT SET AT THE NEXT START.",
+            "USE PLAYSTATION WHEN STEAM INPUT HIDES A SONY PAD.",
         ],
         "VICTORY_MOUSE_CAPTURE" => [
             "ON: THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER",
@@ -2470,6 +2476,7 @@ mod tests {
         // The menu scrolls: keep the console row in the window first (#rows above it).
         menu.at = console;
         "series-x".clone_into(&mut menu.values[console]);
+        menu.at = console;
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
         assert_eq!(menu.step(1), x);
