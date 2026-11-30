@@ -636,6 +636,11 @@ fn gpu_check(warp: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // `victory reap <pid> <ms>`: the bound on another run's ending (`victory_gpu::ending`).
+    #[cfg(windows)]
+    if victory_hle::reap_from_args() {
+        return Ok(());
+    }
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]

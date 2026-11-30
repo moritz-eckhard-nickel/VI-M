@@ -49,6 +49,8 @@ mod draw;
 pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
+pub mod ending;
+#[cfg(windows)]
 mod external;
 pub mod fence;
 pub mod frame;
