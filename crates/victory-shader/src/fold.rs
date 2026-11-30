@@ -252,6 +252,22 @@ pub(crate) fn vgpr_bases(code: &[u8]) -> Vec<(usize, (u16, u16))> {
         .collect()
 }
 
+/// Where a folded program's VGPR-bases trailer ([`BASES_MAGIC`]) starts, in bytes:
+/// the code's length when it has none. Code tables stop here, so a table read by a
+/// lane index never takes in the trailer (tens of KB, put in local memory by the driver).
+pub(crate) fn bases_trailer_start(code: &[u8]) -> usize {
+    let word = |i: usize| code.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let n = code.len() / 4;
+    if n < 2 || word(n - 1) != Some(BASES_MAGIC) {
+        return code.len();
+    }
+    let count = word(n - 2).unwrap_or(0) as usize;
+    if 2 * count + 2 > n {
+        return code.len();
+    }
+    4 * (n - 2 - 2 * count)
+}
+
 /// What one copy of a vector instruction reads and writes of the console's
 /// scalar registers (by console register code), for ordering the copies.
 #[derive(Debug, Default, Clone)]
