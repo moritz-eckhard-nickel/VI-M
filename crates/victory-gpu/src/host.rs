@@ -20604,12 +20604,14 @@ mod refresh_tests {
         times
     }
 
-    /// Time write-watched CPU refreshes on the host's submission path. The
-    /// wide case has 512 candidates per flush, of which one in eight changes.
-    /// The small case exercises the serial filter as a control.
+    /// Time CPU refreshes on the host's submission path. Run this test on
+    /// its own, with VICTORY_ASK_ONCE=0 to exercise flush-local write-watch
+    /// queries. VICTORY_FLUSH_SIFT selects the separate filter in that case.
     #[test]
     #[ignore = "benchmark; run in its own process"]
     fn write_watched_submission_throughput() {
+        use std::sync::atomic::Ordering::Relaxed;
+
         const SPANS: usize = 4096;
         const WARM: usize = 8;
         const SAMPLES: usize = 64;
@@ -20625,33 +20627,61 @@ mod refresh_tests {
             })
             .collect();
 
-        for (label, flushes) in [("wide", 8), ("small", 64)] {
-            let mut samples = Vec::with_capacity(SAMPLES);
-            for round in 0..WARM + SAMPLES {
-                for (_, at, _) in ranges.iter().skip(round % 8).step_by(8) {
-                    // SAFETY: the test owns these bytes and all refresh workers
-                    // from the preceding submission have finished.
-                    unsafe { (*at as *mut u8).write_volatile((round + 1) as u8) };
+        // The mixed fixture also gives the sift spans whose writes are
+        // already known before asking the kernel about the rest.
+        for (fixture, owned_spans) in [("watched", 0), ("mixed", SPANS * 7 / 8)] {
+            if owned_spans != 0 {
+                assert!(crate::watch::own(source, owned_spans * PAGE));
+                crate::watch::owner_wrote(source, owned_spans * PAGE);
+            }
+            for (label, flushes) in [("wide", 8), ("small", 64)] {
+                let mut samples = Vec::with_capacity(SAMPLES);
+                for round in 0..WARM + SAMPLES {
+                    for (i, (_, at, _)) in ranges.iter().enumerate().skip(round % 8).step_by(8) {
+                        // SAFETY: the test owns these bytes and all refresh
+                        // workers from the preceding submission have finished.
+                        unsafe { (*at as *mut u8).write_volatile((round + 1) as u8) };
+                        if i < owned_spans {
+                            crate::watch::owner_wrote(*at, 1);
+                        }
+                    }
+                    if round == WARM {
+                        for counter in &super::AMONG {
+                            counter.store(0, Relaxed);
+                        }
+                    }
+                    let began = std::time::Instant::now();
+                    submission(&ranges, flushes);
+                    let took = began.elapsed().as_secs_f64() * 1000.0;
+                    if round >= WARM {
+                        samples.push(took);
+                    }
+                    for (i, &(_, at, _)) in ranges.iter().enumerate() {
+                        // SAFETY: both allocations are live and no worker is writing.
+                        unsafe { assert_eq!(copy.add(i * PAGE).read_volatile(), (at as *const u8).read_volatile()) };
+                    }
                 }
-                let began = std::time::Instant::now();
-                submission(&ranges, flushes);
-                let took = began.elapsed().as_secs_f64() * 1000.0;
-                if round >= WARM {
-                    samples.push(took);
-                }
-                for (i, &(_, at, _)) in ranges.iter().enumerate() {
-                    // SAFETY: both allocations are live and no worker is writing.
-                    unsafe { assert_eq!(copy.add(i * PAGE).read_volatile(), (at as *const u8).read_volatile()) };
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "{fixture} {label}: {SPANS} spans, {flushes} flushes, {SAMPLES} submissions, median {:.3} ms, p95 {:.3} ms",
+                    samples[SAMPLES / 2],
+                    samples[(SAMPLES * 95).div_ceil(100) - 1]
+                );
+                if label == "wide" {
+                    let [sift, ask, refresh, candidates] =
+                        super::AMONG.each_ref().map(|counter| counter.load(Relaxed) as f64 / SAMPLES as f64);
+                    println!(
+                        "{fixture} wide phases per submission: {:.3} ms sift, {:.3} ms ask, {:.3} ms refresh, {candidates:.0} ranges submitted for asking",
+                        sift / 1e6,
+                        ask / 1e6,
+                        refresh / 1e6
+                    );
                 }
             }
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "{label}: {SPANS} spans, {flushes} flushes, {SAMPLES} submissions, median {:.3} ms, p95 {:.3} ms",
-                samples[SAMPLES / 2],
-                samples[(SAMPLES * 95).div_ceil(100) - 1]
-            );
         }
+        crate::watch::disown(source);
     }
+
 
     /// Whatever is written where, by the title or by us, and whichever
     /// copies (of both kinds of memory, over one another, none on a page
