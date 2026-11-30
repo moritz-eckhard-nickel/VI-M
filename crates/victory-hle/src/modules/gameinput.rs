@@ -67,12 +67,12 @@ mod stadia;
 #[cfg(any(windows, test))]
 mod menu_pad;
 
-/// Stops the motors of the PlayStation pads read over HID, before the
-/// process ends (XInput pads stop by themselves when it does).
+/// Stops the motors of the PlayStation and generic pads read over HID,
+/// before the process ends (XInput pads stop by themselves when it does).
 pub(crate) fn stop_rumble() {
     #[cfg(windows)]
-    if playstation::stop_rumble() {
-        // Their readers send it with their next report.
+    if playstation::stop_rumble() | generic::stop_rumble() {
+        // Their readers and writers send it within a few milliseconds.
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
@@ -3991,10 +3991,13 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
+            // A slot a HID pad has is one XInput left empty. Of the generic
+            // pads, only those whose rumble is known run their motors.
             if let Some(id) = self.hid_slots[slot] {
                 if id & super::generic::ID == 0 {
                     super::playstation::rumble(id, low, high);
+                } else {
+                    super::generic::rumble(id, low, high);
                 }
                 return;
             }
