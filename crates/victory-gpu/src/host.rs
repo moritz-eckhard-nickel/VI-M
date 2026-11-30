@@ -7555,16 +7555,20 @@ mod late_tests {
         let start = start as usize;
         a.writing(start, 256);
         b.writing(start, 256);
-        first.deferred().copies.extend([
+        for step in [
             Step::Refresh(clean.clone(), start, 256),
             Step::Refresh(b.clone(), start + 32, 16),
             Step::Refresh(a.clone(), start + 96, 32),
-        ]);
-        second.deferred().copies.extend([
+        ] {
+            first.deferred().copies.push(step);
+        }
+        for step in [
             Step::Refresh(a.clone(), start + 8, 16),
             Step::Refresh(clean, start, 4096),
             Step::Refresh(b.clone(), start + 64, 8),
-        ]);
+        ] {
+            second.deferred().copies.push(step);
+        }
         let spans = pending_refresh_spans(&[&first, &second]);
         assert_eq!(spans.len(), 2);
         assert!(Arc::ptr_eq(&spans[0].0, &b));

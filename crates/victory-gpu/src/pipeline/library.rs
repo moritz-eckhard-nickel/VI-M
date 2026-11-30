@@ -1558,7 +1558,7 @@ pub(crate) fn slow_ms(key: &str) -> u64 {
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         if slow_ones().as_mut().and_then(|s| s.remove(key)).is_some() {
-            USED_CHANGED.store(true, Ordering::Relaxed);
+            SLOW_CHANGED.store(true, Ordering::Relaxed);
         }
         return;
     }
