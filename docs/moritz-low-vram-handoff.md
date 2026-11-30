@@ -360,6 +360,43 @@ dessen Bytes samt Disassembly im Quelltext: gegen Regel 1 (`docs/asset-policy.md
 übernommen. xcl ist eine andere Schicht; Ideen dort (#3098 oberste Mips unter Budget
 auslagern, #2385) nur als Vorbild. "portwatcher" (Nutzer) war im Netz nicht zu finden.
 
+## Runde 4 und 4.1, 2026-11-30 nachts: upstream v2026.11.29.05 und 120 PRs
+
+Basis Runde 3 (`892f5876`). Upstream `main` bis `41adb551` (Release v2026.11.29.05: parallele
+kleine Host-Kopien, Shadow-Refresh-Hotpath, Write-Watch geteilt, Fault-Backoff) als erster Merge.
+Danach alle 637 offenen Upstream-PRs probeweise gegen den Stand gemergt (`git merge-tree`):
+353 sauber, 242 Konflikt, 42 schon drin. Übernommen, je ein `--no-ff`-Merge mit Link:
+
+- Neueste: #3402 3399 3347 3126 3353 3127 3389 2018 3369 3309 3332 3381 3043 3380 3376;
+  #3398 und #3408 mit gelösten Konflikten (nur Tests; Exporte in `emit/mod.rs`,
+  `gbv::configure` in `host.rs`).
+- Aus den sauberen, in drei Blöcken mit `cargo check` dazwischen: Stabilität (HLE, Loader,
+  Leaks, GPU-Korrektheit), Shader- und Bildfehler-Fixes, CPU-Pfade. 104 PRs, Liste in
+  `MERGED-PRS.md` (Build-Ordner).
+- 4.1: #2580 portiert (ein Draw wartet höchstens 50 ms, wenn seine Pipeline zum Treiber-Compiler
+  geht; Konflikt in `pipeline/make.rs`: Starved-Floor und `take_out_of_memory` behalten, die
+  Wait-Schleife aus dem PR), #2462, #2487, #3097 (Konflikte nur in Testdateien: unsere Fassung).
+- Eigene Fixes: `compilemem::process_memory` `pub(crate)`, `refused.rs` liest das optionale
+  `private` (nach #2586); `shader_cache::KEYED` 48 Einträge.
+- Zurückgenommen: #2623 (DXIL-Opt, "coalesce single-pred blocks"): ließ eine Barriere zwischen
+  zwei Lesezugriffen weg, `split_lds_wave32_read_after_read_barrier_coalescing_and_parity` rot;
+  einzeln gegen upstream `main` gemergt bestätigt, #2703/#2357/#3106 sind es nicht.
+- Nicht: #3395 (überschneidet sich mit qlfus schon gemergten #2530/#2604), #3406 (gleiches Ziel
+  schon über #2349 und die Commit-Zulassung), #3081 (Backport von schon Gemergtem), 27 PRs mit
+  Konflikt aus den Blöcken (Liste in `r4-merge.log`).
+
+Tests 4.1: `-p victory-gpu --lib` 1.029 grün, 1 rot (`shader_cache` Key-Liste, bekannt);
+`victory-shader --lib` (Stand ohne #2623) 544 grün. Drei Tests waren im Parallellauf rot und
+allein grün (`cardmem`, `card_steps::places_written_after_sending_are_learned`,
+`menu::a_change_is_saved_at_once…`): Flakes.
+
+Spieltest 4.0 (Nutzer, Screenshots): Boot 10,5–11,7 FPS, Dorf-Kampf 5,6–7,6 FPS bei
+6.000–8.000 Draws (CPU pro Draw), Cutscene 11 FPS. Erster Lauf nach neuem Übersetzer: 275
+Pipelines neu, je 2,9 s. Bildfehler: weiße Palmenkronen und lila gesprenkelte Büsche beim
+Titel "Just Like Paradise" (noch nicht geladene Texturen), feine diagonale Linien auf dem Wasser.
+Runde 3.1 (Log): Karte etwa 65 ms pro Frame bei 960x540 (DLSS Performance), also nicht die
+Auflösung, sondern die übersetzten Compute-Shader.
+
 ## Was noch fehlt
 
 1. Spieltest von Runde 3 (performance), vor allem: laden ferne Bäume und die Map, flackert Laub.
