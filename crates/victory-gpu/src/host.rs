@@ -1101,6 +1101,44 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         .push_back((started, Retired::Resource(object)));
 }
 
+/// `VICTORY_SPLIT_SUBMIT=N` (off by default): a submission goes to the
+/// queue as one ExecuteCommandLists per N of its runs (each run with its
+/// prelude) instead of one call for all, still followed by one signal (and,
+/// in order, one wait). Sent ahead (late wait), the cuts add to those of
+/// `VICTORY_JOIN_PARTS`.
+///
+/// (From readmet3xt-lab/foxhound, its pull request 30 by Ingenioeren after
+/// Belobug: on a 12 GB RDNA2 card near its memory budget the timing run
+/// (`VICTORY_GPU_TIMING`), which sends each list on its own, took 209 ms of
+/// card time a frame against 800-1250 ms for the same frames in one call:
+/// every call's memory has to be resident together, and a call that names
+/// more than fits is paged. Not measured here; for a card of 8 GB to try.)
+fn split_submit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SPLIT_SUBMIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if n > 0 {
+            tracing::info!(runs_per_call = n, "submissions split into one ExecuteCommandLists per {n} runs (VICTORY_SPLIT_SUBMIT)");
+        }
+        n
+    })
+}
+
+/// Where a submission's `lists` lists are cut into calls: at `cuts` (those of
+/// `VICTORY_JOIN_PARTS`) and, with [`split_submit`] `n`, at the first list of
+/// every `n`th run (`firsts`: each run's first list), in order and each
+/// once, none at either end. `n` 0: `cuts` as they are.
+fn split_cuts(mut cuts: Vec<usize>, firsts: &[usize], n: usize, lists: usize) -> Vec<usize> {
+    if n == 0 {
+        return cuts;
+    }
+    cuts.extend(firsts.iter().copied().skip(n).step_by(n));
+    cuts.retain(|&c| c > 0 && c < lists);
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -1380,6 +1418,11 @@ fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
     WORKING[0].load(Ordering::Relaxed) + now
+}
+
+fn ask_inline(ranges: &[(usize, usize)]) {
+    let _phase = gaps::submit_phase(gaps::SubmitPhase::AskInline);
+    crate::watch::ask_once(ranges);
 }
 
 /// The thread that holds the submission lock stood waiting for the card
@@ -2070,6 +2113,38 @@ mod tests {
         assert_eq!(super::list_number("victory host list 7 x"), None);
         assert_eq!(super::list_number("another list 7"), None);
         assert_eq!(super::list_number(""), None);
+    }
+
+    /// A submission's lists are cut at the first list of every Nth run,
+    /// beside the cuts there were: in order, each once, none at an end; and
+    /// not at all with the switch off.
+    #[test]
+    fn a_submission_is_cut_at_every_nth_runs_first_list() {
+        use super::split_cuts;
+        // Five runs of 3, 1, 4, 2 and 2 lists.
+        let firsts = [0, 3, 4, 8, 10];
+        assert_eq!(split_cuts(Vec::new(), &firsts, 0, 12), Vec::<usize>::new());
+        assert_eq!(split_cuts(vec![4, 0, 12], &firsts, 0, 12), vec![4, 0, 12], "off: as they were");
+        assert_eq!(split_cuts(Vec::new(), &firsts, 1, 12), vec![3, 4, 8, 10]);
+        assert_eq!(split_cuts(Vec::new(), &firsts, 2, 12), vec![4, 10]);
+        assert_eq!(split_cuts(Vec::new(), &firsts, 3, 12), vec![8]);
+        assert_eq!(split_cuts(Vec::new(), &firsts, 5, 12), Vec::<usize>::new());
+        // Beside the cuts of joined parts: one that is also a run's, one
+        // that is not, and those at the ends go.
+        assert_eq!(split_cuts(vec![8, 4, 0, 12], &firsts, 2, 12), vec![4, 8, 10]);
+        // Every call holds whole runs, and all lists go once.
+        for n in 1..7 {
+            let cuts = split_cuts(Vec::new(), &firsts, n, 12);
+            let mut from = 0;
+            let mut sent = 0;
+            for to in cuts.iter().copied().chain([12]) {
+                assert!(from < to && firsts.contains(&from), "{n}: {from}..{to}");
+                assert!(firsts.iter().filter(|&&first| (from..to).contains(&first)).count() <= n, "{n}: {from}..{to}");
+                sent += to - from;
+                from = to;
+            }
+            assert_eq!(sent, 12, "{n}");
+        }
     }
 
     /// What is there of a range some of whose pages are not: those bytes,
@@ -8070,9 +8145,9 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
+            if shadow.card_make_before(|bytes| {
+                let before = self.uav_buffer(bytes)?;
+                name(&before, || "title buffers on the card, hashes of their pieces".into());
                 Some(before)
             }) {
                 whole.push(shadow.clone());
@@ -9806,7 +9881,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
-                crate::watch::ask_once(ranges);
+                ask_inline(ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
                     return;
@@ -9816,7 +9891,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
         self.settle(submitted, WHY_STALE);
-        crate::watch::ask_once(ranges);
+        ask_inline(ranges);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -10060,12 +10135,18 @@ impl Host {
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
-                        crate::watch::ask_once(&batch.ranges);
-                    } else if crate::watch::ask_more(&batch.ranges) {
-                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                        ask_inline(&batch.ranges);
+                    } else {
+                        let asked_more = {
+                            let _phase = gaps::submit_phase(gaps::SubmitPhase::AskInline);
+                            crate::watch::ask_more(&batch.ranges)
+                        };
+                        if asked_more {
+                            ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
-                None => crate::watch::ask_once(&batch.ranges),
+                None => ask_inline(&batch.ranges),
             }
             split.part(0);
             next("submit: title bytes under flights' writes");
@@ -10273,6 +10354,10 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // `VICTORY_SPLIT_SUBMIT`: the same cut at every Nth run's first
+            // list as in order, so one call does not name a whole
+            // submission's memory at once.
+            let cuts = split_cuts(cuts, &firsts, split_submit(), lists.len());
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -10340,13 +10425,20 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // `VICTORY_SPLIT_SUBMIT`: where the one call for all is cut (only
+        // when the lists go as one group, not in a timing run).
+        let cuts = if groups.len() == 1 { split_cuts(Vec::new(), &firsts, split_submit(), lists.len()) } else { Vec::new() };
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                let mut from = 0;
+                for to in cuts.iter().copied().chain([group.len()]) {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&group[from..to]);
+                    from = to;
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -13800,6 +13892,7 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        let _phase = gaps::submit_phase(gaps::SubmitPhase::Refresh);
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
         if self.spans.is_empty() {
@@ -13922,6 +14015,7 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        let _phase = gaps::submit_phase(gaps::SubmitPhase::Refresh);
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
@@ -14014,6 +14108,7 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        let _phase = gaps::submit_phase(gaps::SubmitPhase::Refresh);
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
