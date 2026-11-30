@@ -1752,6 +1752,12 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// Placed twins can share a block size without sharing a DXGI type group.
+#[cfg(windows)]
+fn twin_copy_same_family(to_format: u32, twin_format: u32) -> bool {
+    crate::resource::family(to_format) == crate::resource::family(twin_format)
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1969,6 +1975,7 @@ extern "system" fn copy_texture_region(
             // SAFETY: 56 bytes in the description's layout.
             (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
         });
+        let mut to_format = None;
         for (twin, twin_levels) in crate::resource::placed_twins(dst.resource) {
             // The same level and layer in the twin, which may have fewer levels.
             let sub = dst.footprint.offset as u32;
@@ -1993,6 +2000,15 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
+            // The primary copy may reinterpret raw blocks. Preserve that
+            // copy for twins in the primary destination's host format family.
+            // SAFETY: live primary destination and twin textures.
+            let to_format = *to_format.get_or_insert_with(|| unsafe { to.GetDesc() }.Format.0 as u32);
+            let twin_format = unsafe { other.GetDesc() }.Format.0 as u32;
+            if !twin_copy_same_family(to_format, twin_format) {
+                crate::resource::twin_copy_left_out(twin, twin_sub, "other format family");
+                continue;
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
@@ -4809,6 +4825,25 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_twins_require_a_matching_destination_format_family() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        // A raw-source bake into BC3 can also be recorded into either BC3 view.
+        for twin in [DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB] {
+            assert!(twin_copy_same_family(DXGI_FORMAT_BC3_TYPELESS.0 as u32, twin.0 as u32));
+        }
+        for (to, twin) in [
+            (DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC7_TYPELESS),
+            (DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC6H_TYPELESS),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R16G16_TYPELESS),
+        ] {
+            assert_eq!(crate::resource::element(to.0 as u32), crate::resource::element(twin.0 as u32));
+            assert!(!twin_copy_same_family(to.0 as u32, twin.0 as u32));
+        }
+    }
 
     /// One call's unordered access barriers fold into one on every
     /// resource after a write, and go when nothing wrote; others stay in

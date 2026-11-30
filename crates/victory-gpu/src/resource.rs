@@ -6614,8 +6614,8 @@ pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win3
 
 /// Copies into views placed over a texture the host copied into
 /// ([`placed_twins`]) left out because the view's host copy does not hold
-/// the level (it begins at a later one) or is laid out otherwise: since
-/// the start.
+/// the level (it begins at a later one), is laid out otherwise, or has an
+/// incompatible format: since the start.
 pub(crate) static TWIN_COPIES_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Notes one [`TWIN_COPIES_LEFT_OUT`], said for the first few.
@@ -6630,7 +6630,7 @@ pub(crate) fn twin_copy_left_out(twin: This, sub: u32, why: &str) {
             base = ?base,
             left_out = n,
             why,
-            "a copy into a view placed over a texture the host copied into is left out: its host copy does not hold that level as the title's"
+            "a copy into a view placed over a texture the host copied into is left out"
         );
     }
 }
