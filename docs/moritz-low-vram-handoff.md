@@ -437,6 +437,48 @@ Autotest (Build-Ordner): `moritz-autotest.ps1` spielt eine Aufnahme ab Spielstan
 ab (`moritz-input.ps1`, `moritz-save.ps1`), mit Sync-Punkten und FPS alle 2 s aus dem
 Fenstertitel. Aufnahmen und Ergebnisse bleiben lokal.
 
+## Runde 6, 2026-11-30 nachts: Upstream-Rest, Fork-Picks, zwei eigene Fixes
+
+Basis Runde 5 (`7341b85d`), im Worktree gebaut und getestet, als Merge `5f872e04` übernommen.
+
+- Upstream gemergt (alle sauber gegen Runde 5): #3551 (umgemappte Texturen nach der
+  Grace-Zeit wieder in die Queue, Pop-in), #3043 (formatübergreifende Kopien über einen
+  Buffer), #3389 (skalare cmov), #3553 (DirectStorage liest durch die View der Section),
+  #3126 (XMem write-watch nur auf Wunsch), #3533 (Leerlauf des Soft-Budgets einstellbar),
+  #3065 (Ambient-Tiefentabelle), #3073 (u. a. `VICTORY_RESIDENCY_LIMITED`), #2804
+  (`VICTORY_SHAPE_CACHE`, opt-in), #3523 (`VICTORY_GUARD_SPIN`, opt-in).
+- Forks (Cherry-Picks mit `-x`): HQasper 945ff6e9c (große Upload-Buffer in eigener Größe,
+  auf 64 KiB gerundet), rubenalkapov b0387a6fa (Slot-Eviction über dem Budget) und
+  8af618372 (Haut-Bake wartet auf laufende Flüge, schwarze Arme), seninhas a968a7b2e (zwei
+  Timing-Tests zuverlässig; das CHANGELOG des Forks nicht übernommen).
+- Eigene Fixes: `shader_cache`-Test nannte `VICTORY_SCALAR_SPLITS` und die vier
+  `VICTORY_ORACLE_*`, die der Übersetzer nicht mehr liest (der Test war seit Runde 2 rot,
+  auch upstream); der Diagnose-Build (`--features diagnostics`) kompilierte seit #3500 nicht
+  mehr (`Buffers.map` in `shadow.rs`).
+- Noch nicht: das CPU-Paket von iclytiktok (66fd67c5, 263141f4, 98c9f7dc, mit Cargo.lock),
+  #3524, #3561, #3476, #2587 (Konflikte), Ahmedx360 (Render-Target-Reserve ist bei uns schon 0).
+- `cargo xtask policy` meldet `victory-loader/src/heap_sites/frame_users.rs` (lange
+  Hex-Folge): die Datei kommt aus upstream `main` (28403581), stand schon in Runde 5 und hält
+  laut Kopf nur Offsets und BLAKE3-Hashes, keine Bytes des Spiels.
+
+Tests: Workspace-Check sauber; `victory-gpu --lib` 1.056 grün (0 rot), `victory-hle --lib`
+452 grün, `victory-shader --lib` 550 grün (768 s; einige `valu_tests` laufen über 60 s).
+
+Screenshots: `moritz-autotest.ps1 -Bilder` spielt mit `diag\victory.exe` (Diagnose-Build)
+und lässt das Spiel selbst alle 5 s ein Bild speichern (`VICTORY_CAPTURE`,
+`VICTORY_CAPTURE_ON_REQUEST=1`, Anfrage-Datei `next-frame.request`), lokal unter
+`E:\gta6\moritz-local\shots`. Das Bildschirm-Skript `moritz-shots.ps1` wird nicht mehr benutzt.
+
+Befund Runde 5 (Log 01:51): der 0,2-FPS-Wert ist ein einzelner 5-s-Frame beim Laden in die
+Szene (Submit-Thread steht, danach 1.996 Texturen erstmals bedient); 4.1 hat dort 6,2 s.
+Kein Rückschritt von Runde 5.
+
+Autotest (gleiche Aufnahme `rec-20261130-022550`, je ein Lauf, Profil performance): Runde 6
+Log-Median 10,3 FPS, 10-%-Wert 7,5, min 0,9, p99 140,6 ms, preparing 44,7 ms, 4.464 Draws pro
+Frame; Runde 5 11,1 / 5,0 / 0,2 / 142,4 ms / 45,6 ms bei 3.689 Draws. Runde 6 zeichnet gut ein
+Fünftel mehr (vermutlich #3551, #3043) und hat die besseren Tiefs; der Median liegt im Rauschen
+eines Laufs. Engpass bleibt der Submit-Thread.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
