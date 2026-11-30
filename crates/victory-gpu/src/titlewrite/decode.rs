@@ -266,7 +266,7 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
         _ => None,
     };
     let (op, size) = if long {
-        if !matches!((byte, narrow, repeat), (0x11 | 0x29, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0)) {
+        if !matches!((byte, narrow, repeat), (0x11 | 0x29 | 0x2b, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0)) {
             return None;
         }
         let mut bytes = vector_bytes();
@@ -274,7 +274,9 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
         (Op::Put(bytes), 32)
     } else if two {
         match (byte, narrow, repeat) {
-            (0x11, _, 0) | (0x29, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0) => (Op::Put(vector_bytes()), 16),
+            (0x11, _, 0) | (0x29 | 0x2b, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0) => {
+                (Op::Put(vector_bytes()), 16)
+            }
             (0x11, false, 0xf3) => (Op::Put(vector_bytes()), 4),
             (0x11, false, 0xf2) | (0x13, _, 0) | (0xd6, true, 0) => (Op::Put(vector_bytes()), 8),
             (0x17, _, 0) => {
@@ -555,6 +557,11 @@ mod tests {
         assert_eq!(decoded(&[0xc5, 0xf8, 0x29, 0x66, 0x10]), Some((0x60010, 16, 5)));
         assert_eq!(decoded(&[0xc4, 0xc1, 0x78, 0x29, 0x1c, 0x24]), Some((0xc0000, 16, 6)));
         assert_eq!(decoded(&[0x44, 0x0f, 0x11, 0x08]), Some((0, 16, 4)));
+        // vmovntps [rdx+rax], xmm4; vmovntps [rdx+rax+20h], xmm2: a store like
+        // vmovaps but for the cache hint (the most frequent not understood in
+        // play, 2026-11-30)
+        assert_eq!(decoded(&[0xc5, 0xf8, 0x2b, 0x24, 0x02]), Some((0x20000, 16, 5)));
+        assert_eq!(decoded(&[0xc5, 0xf8, 0x2b, 0x54, 0x02, 0x20]), Some((0x20020, 16, 6)));
         // vmovss [rax], xmm0; movlps, movhps, vmovq, movd
         assert_eq!(decoded(&[0xc5, 0xfa, 0x11, 0x00]), Some((0, 4, 4)));
         assert_eq!(decoded(&[0x0f, 0x13, 0x00]), Some((0, 8, 3)));
