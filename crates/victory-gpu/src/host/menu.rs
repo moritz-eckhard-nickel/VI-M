@@ -145,6 +145,7 @@ const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const ASPECT: &str = "VICTORY_ASPECT_RATIO";
+const DISPLAY: &str = "VICTORY_NATIVE_DISPLAY";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
@@ -249,6 +250,9 @@ const ITEMS: &[Item] = &[
     // The box full screen and a maximised window are fitted into: 16:9 keeps the picture's own
     // proportions; STRETCH fills the screen (what full screen used to do).
     Item { var: ASPECT, label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("native", "NATIVE"), ("stretch", "STRETCH (FILL)")], live: false },
+    // Shown only while ASPECT RATIO is NATIVE: which display's size the picture takes. The
+    // numbers are the ones the start's log lists (0 is the first Windows reports).
+    Item { var: DISPLAY, label: "DISPLAY (NATIVE)", values: &[("", "AUTO"), ("0", "0"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5")], live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
@@ -347,6 +351,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE SHAPE THE GAME DRAWS IN: 16:9 IS AS THE GAME DRAWS IT,",
             "21:9 AND 32:9 DRAW IT (NOT STRETCHED), NATIVE USES THE",
             "DISPLAY SIZE. THESE NEED SERIES X AND THE 1440P PICTURE.",
+        ],
+        DISPLAY => [
+            "WHICH DISPLAY NATIVE DRAWS AT: AUTO TAKES THE BIGGEST,",
+            "AND THE NUMBERS ARE THE START LOG ORDER (0 FIRST).",
+            "RESTART TO APPLY.",
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
@@ -740,6 +749,16 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// and a value the launcher did not set (a start without play.ps1) as
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
+    // The display row names each display it can pick: "0: 5120x2160", and AUTO for none.
+    if item.var == DISPLAY {
+        return match value.trim().parse::<usize>() {
+            Ok(n) => match crate::displays::displays().get(n) {
+                Some(display) => format!("{n}: {}", display.size().to_ascii_uppercase()),
+                None => format!("{n}: -"),
+            },
+            Err(_) => "AUTO".to_owned(),
+        };
+    }
     match index_of(item, value) {
         Some(i) => item.values()[i].1.to_owned(),
         None if value.is_empty() => "NOT SET".to_owned(),
@@ -985,7 +1004,10 @@ fn fullscreen_state() -> String {
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|i| {
+            (if series_s { i.var == X_RES } else { i.var == S_RES })
+                || (i.var == DISPLAY && self.value(ASPECT) != "native")
+        })
     }
 
     /// The rows shown, settings then actions.

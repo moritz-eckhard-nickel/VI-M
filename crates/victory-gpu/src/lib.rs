@@ -83,6 +83,8 @@ pub fn settings_pad_mode() -> SettingsPadMode {
 }
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
+pub mod displays;
+
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the window is in our borderless full screen now: set by the life cycle (`victory-hle`)
 /// when Alt+Enter or `VICTORY_FULLSCREEN` puts it there, and read by the menu so its FULLSCREEN

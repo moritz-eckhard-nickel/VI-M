@@ -838,6 +838,22 @@ fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i
     (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, OFFSCREEN, OFFSCREEN)
 }
 
+/// `VICTORY_WINDOW_ON=left,top,width,height`: the display the picture's size was taken from, so
+/// that the title's window opens there — the DISPLAY row's choice, or the one the app picked —
+/// instead of on the primary monitor every time.
+fn window_on() -> Option<RECT> {
+    let value = std::env::var("VICTORY_WINDOW_ON").ok()?;
+    let mut parts = value.split(',');
+    let mut next = || parts.next()?.trim().parse::<i32>().ok();
+    let (left, top, width, height) = (next()?, next()?, next()?, next()?);
+    (width > 0 && height > 0).then_some(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
 /// A console title sizes its window to its render target (
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
@@ -847,6 +863,18 @@ fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     if parent.is_null() && width >= 320 && height >= 200 {
         ensure_dpi_aware();
+    }
+    // The display the output's size came from: the window opens there, centred, fitted to it.
+    if parent.is_null()
+        && let Some(area) = window_on()
+    {
+        let (w, h) = fit_with_limit(&area, width, height, window_limit());
+        return (
+            area.left + (area.right - area.left - w) / 2,
+            area.top + (area.bottom - area.top - h) / 2,
+            w,
+            h,
+        );
     }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
@@ -1547,6 +1575,16 @@ mod tests {
             (site.left, site.top, site.right - site.left, site.bottom - site.top),
             (2880, -168, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn a_named_display_parses_and_centres_the_window() {
+        // SAFETY: the test owns these variables (no other test reads them here).
+        unsafe { std::env::set_var("VICTORY_WINDOW_ON", "2560,-707,5120,2160") };
+        let area = window_on().expect("the rectangle parses");
+        assert_eq!((area.left, area.top, area.right, area.bottom), (2560, -707, 7680, 1453));
+        unsafe { std::env::remove_var("VICTORY_WINDOW_ON") };
+        assert!(window_on().is_none());
     }
 
     #[test]

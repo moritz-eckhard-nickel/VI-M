@@ -26,6 +26,7 @@
 //! against the stock bytes first: another build is refused, not patched.
 
 use anyhow::{Context, Result, ensure};
+use victory_hle::displays::Display;
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 use victory_hle::streamline::Mode;
 use victory_loader::PreparedImage;
@@ -157,67 +158,8 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     if usable(size) { size } else { DEFAULT }
 }
 
-/// A display: its rectangle (left, top, width, height) and whether Windows calls it the
-/// primary one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Display {
-    pub rect: [i32; 4],
-    pub primary: bool,
-}
 
-impl Display {
-    fn pixels(&self) -> u64 {
-        u64::from(u32::try_from(self.rect[2]).unwrap_or(0)) * u64::from(u32::try_from(self.rect[3]).unwrap_or(0))
-    }
-}
-
-/// The displays, in Windows' enumeration order. `victory run` asks for per-monitor DPI awareness
-/// before the title starts, so these are physical pixels, not the ones Windows reports to an
-/// unaware process.
-#[cfg(windows)]
-fn displays() -> &'static [Display] {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
-    use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-
-    /// System barrier: appends one `Display` per monitor.
-    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: isize) -> i32 {
-        // SAFETY: the system passes a monitor of this desktop and a pointer to the list below.
-        let (mut info, list): (MONITORINFO, &mut Vec<Display>) = unsafe {
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = size_of::<MONITORINFO>() as u32;
-            (info, &mut *(data as *mut Vec<Display>))
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-            let r = info.rcMonitor;
-            list.push(Display {
-                rect: [r.left, r.top, r.right - r.left, r.bottom - r.top],
-                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
-            });
-        }
-        1
-    }
-    static ALL: std::sync::OnceLock<Vec<Display>> = std::sync::OnceLock::new();
-    ALL.get_or_init(|| {
-        let mut list: Vec<Display> = Vec::new();
-        // SAFETY: every monitor of this desktop, with `list` outliving the enumeration.
-        unsafe {
-            EnumDisplayMonitors(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                Some(collect),
-                &mut list as *mut Vec<Display> as isize,
-            );
-        }
-        list
-    })
-}
-
-#[cfg(not(windows))]
-fn displays() -> &'static [Display] {
-    &[]
-}
-
+/// The main monitor's size in pixels.
 /// The display the output's shape is closest to, within 3%: 21:9 and 32:9 ask for one, and a
 /// monitor of that shape is the one meant.
 fn closest(all: &[Display], width: u32, height: u32) -> Option<usize> {
@@ -231,8 +173,8 @@ fn closest(all: &[Display], width: u32, height: u32) -> Option<usize> {
             continue;
         }
         // |w/h - width/height| in hundredths of a percent: 300 is the 3% allowed.
-        let error = (w * i64::from(height) - h * i64::from(width)).abs() * 10_000
-            / (h * i64::from(width)).max(1);
+        let error =
+            (w * i64::from(height) - h * i64::from(width)).abs() * 10_000 / (h * i64::from(width)).max(1);
         if error > 300 {
             continue;
         }
@@ -255,7 +197,7 @@ fn largest(all: &[Display]) -> Option<usize> {
 /// The display the output and the window go on: `VICTORY_NATIVE_DISPLAY=<n>` names one, else the
 /// shape's closest display, else the largest.
 fn chosen() -> Option<(usize, Display, &'static str)> {
-    let all = displays();
+    let all = victory_hle::displays::displays();
     if let Some(n) = std::env::var("VICTORY_NATIVE_DISPLAY").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
         return all.get(n).map(|display| (n, *display, "named by VICTORY_NATIVE_DISPLAY"));
     }
@@ -271,10 +213,7 @@ fn chosen() -> Option<(usize, Display, &'static str)> {
 /// The display's own resolution for `VICTORY_ASPECT_RATIO=native` (and the shape rows' output).
 fn display_size() -> Option<(u32, u32)> {
     let (_, display, _) = chosen()?;
-    Some((
-        u32::try_from(display.rect[2]).ok()?,
-        u32::try_from(display.rect[3]).ok()?,
-    ))
+    (display.width() > 0 && display.height() > 0).then_some((display.width(), display.height()))
 }
 
 /// Where `victory run` puts the title's window so that the picture lands on the display its size
@@ -286,25 +225,9 @@ pub(super) fn window_on() -> Option<[i32; 4]> {
 /// `(index, width, height, why)` of that display, for the start's line.
 pub(super) fn display_note() -> Option<(usize, u32, u32, &'static str)> {
     let (index, display, why) = chosen()?;
-    Some((
-        index,
-        u32::try_from(display.rect[2]).ok()?,
-        u32::try_from(display.rect[3]).ok()?,
-        why,
-    ))
+    Some((index, display.width(), display.height(), why))
 }
 
-#[cfg(not(windows))]
-fn display_size() -> Option<(u32, u32)> {
-    None
-}
-
-#[cfg(not(windows))]
-fn display_size() -> Option<(u32, u32)> {
-    None
-}
-
-/// The main monitor's size in pixels.
 #[cfg(windows)]
 fn monitor_size() -> Option<(u32, u32)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
