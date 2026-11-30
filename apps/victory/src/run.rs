@@ -496,6 +496,23 @@ pub fn run(
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
+        // The line every start says, whichever upscaler path the title takes below.
+        if let Some(pool) = native_display::ui_pool() {
+            println!("display        UI pool {} MiB", pool / (1 << 20));
+        }
+        if let Some((index, width, height, why)) = native_display::display_note() {
+            println!("display        {width}x{height} on display {index} ({why})");
+        }
+        // The window goes there, so a full screen lands on the display the size came from:
+        // otherwise Alt+Enter fills the window's own screen.
+        if let Some([left, top, width, height]) = native_display::window_on()
+            && std::env::var_os("VICTORY_WINDOW_ON").is_none()
+        {
+            // SAFETY: set before the title's first thread starts.
+            unsafe {
+                std::env::set_var("VICTORY_WINDOW_ON", format!("{left},{top},{width},{height}"));
+            }
+        }
         match upscaler.map(|mode| (mode, native_display::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 let [rw, rh] = mode.render_size([native_display::width(), native_display::height()]);
@@ -512,22 +529,6 @@ pub fn run(
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {}x{} SDR, scene {w}x{h}", native_display::width(), native_display::height());
-                if let Some((index, width, height, why)) = native_display::display_note() {
-                    println!("display        {width}x{height} on display {index} ({why})");
-                }
-                // The window goes there, so a full screen lands on the display the size came
-                // from: otherwise Alt+Enter fills the window's own screen.
-                if let Some([left, top, width, height]) = native_display::window_on()
-                    && std::env::var_os("VICTORY_WINDOW_ON").is_none()
-                {
-                    // SAFETY: set before the title's first thread starts.
-                    unsafe {
-                        std::env::set_var(
-                            "VICTORY_WINDOW_ON",
-                            format!("{left},{top},{width},{height}"),
-                        );
-                    }
-                }
                 cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_display::width(), native_display::height()))?
             }
         }

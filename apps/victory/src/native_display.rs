@@ -256,6 +256,11 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
 /// `cmovne` on the title's Series S check).
 const UI_POOL: u32 = 0x0247_ad4a;
+/// The pool size `prepare` wrote, for the start's line.
+static POOL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// `jbe` past the `int3` that refuses a pool with more than 0x1FFFFF of it left over: ours is
+/// sized for the output's shape, so the title's own figure does not apply.
+const UI_POOL_ASSERT: u32 = 0x0247_af2b;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -303,6 +308,37 @@ fn settings_copy_bytes() -> Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
+/// The UI pool's size in bytes: two legacy surfaces and two of the output's, or
+/// `VICTORY_UI_POOL_MB`'s megabytes when it is set.
+fn pool_size() -> Result<u32> {
+    if let Ok(mb) = std::env::var("VICTORY_UI_POOL_MB")
+        && let Ok(mb) = mb.trim().parse::<u64>()
+        && mb > 0
+    {
+        let bytes = mb * (1 << 20);
+        let _ = POOL.set(bytes);
+        return Ok(u32::try_from(bytes)?);
+    }
+    let bytes = pool_bytes(width(), height())?;
+    let _ = POOL.set(bytes);
+    Ok(u32::try_from(bytes)?)
+}
+
+/// Two legacy surfaces and two of the output's, with 32 MiB to spare (the title's own check for
+/// a pool that is too tightly matched is skipped), rounded up to 2 MiB.
+fn pool_bytes(width: u32, height: u32) -> Result<u64> {
+    let targets = (width.max(DEFAULT.0), height.max(DEFAULT.1));
+    Ok((ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2
+        + ui_surface_bytes(targets.0, targets.1)? * 2
+        + 32 * (1 << 20))
+    .next_multiple_of(2 << 20))
+}
+
+/// The size `prepare` asked for, in bytes, for the start's line.
+pub(super) fn ui_pool() -> Option<u64> {
+    POOL.get().copied()
+}
+
 /// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
 fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     let texture = Texture::new(&TextureDesc {
@@ -332,21 +368,22 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // Series S. Only checked here.
     ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
 
-    // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
-    // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
-    // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
-    // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    // With the legacy UI flag set, the UI setup makes two legacy UI surfaces and two UI targets
+    // in one pool, and asserts that no more than 0x1FFFFF of it is left over (`0x247AF25`, the
+    // `int3` at `0x247AF2D`). The stock Series X 64 MiB had no room for the legacy surfaces (the
+    // title's allocator asserted, `int3` at `0x56A2AFD`). The targets are as wide as the output,
+    // so a 21:9 or NATIVE output needs that much more: 2 x 3840x2160 legacy surfaces plus 2 x
+    // the output's, rounded up to 2 MiB. The title's own tightness check is skipped (the 76 01
+    // before that int3 becomes EB 01), because the pool is now sized for a display the title
+    // itself did not compute it for. `VICTORY_UI_POOL_MB=<n>` asks for another size while
+    // working out one that does not start.
+    let pool_size = pool_size()?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
+    let leftover = field::<2>(image, UI_POOL_ASSERT)?;
+    ensure!(*leftover == [0x76, 0x01], "unexpected UI pool assert");
+    *leftover = [0xeb, 0x01];
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
     // legacy UI size 3840x2160), with a 2560x1440 output, written into the
@@ -510,6 +547,16 @@ mod tests {
         // The primary wins a tie.
         let same = [screen([0, 0, 2560, 1440], false), screen([2560, 0, 2560, 1440], true)];
         assert_eq!(largest(&same), Some(1));
+    }
+
+    #[test]
+    fn the_ui_pool_grows_with_the_output() {
+        let small = pool_bytes(2560, 1440).expect("a 16:9 pool");
+        let wide = pool_bytes(5120, 2160).expect("a 5K pool");
+        assert!(wide > small, "a 5K output needs more UI room: {small} then {wide}");
+        for bytes in [small, wide] {
+            assert_eq!(bytes % (2 << 20), 0, "{bytes} is rounded to 2 MiB");
+        }
     }
 
     #[test]
