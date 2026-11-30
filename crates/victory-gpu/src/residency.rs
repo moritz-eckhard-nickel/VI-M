@@ -349,10 +349,13 @@ pub(crate) fn pressured() -> bool {
 pub(crate) static TRIMS: AtomicU64 = AtomicU64::new(0);
 
 /// The free physical memory under which the process's working set is
-/// emptied (`VICTORY_RAM_TRIM_MB`, 2560; `0`: never).
+/// emptied (`VICTORY_RAM_TRIM_MB`, e.g. 2560; unset or `0`: never, the
+/// default). Opt-in: on a PC whose free memory stays under the line (a
+/// 16 GB one) every trim writes dirty pages out and the pages still in use
+/// fault back in, again and again.
 fn trim_line() -> u64 {
     static LINE: OnceLock<u64> = OnceLock::new();
-    *LINE.get_or_init(|| number_switch(std::env::var("VICTORY_RAM_TRIM_MB").ok().as_deref(), 2560) * MIB)
+    *LINE.get_or_init(|| number_switch(std::env::var("VICTORY_RAM_TRIM_MB").ok().as_deref(), 0) * MIB)
 }
 
 /// The least time between two trims (`VICTORY_RAM_TRIM_EVERY_S`, 8), in ms.
@@ -368,6 +371,22 @@ fn number_switch(value: Option<&str>, default: u64) -> u64 {
 /// Whether to trim now: free under `line`, and `every` ms since the last.
 fn trim_due(free: u64, line: u64, now: u64, last: Option<u64>, every: u64) -> bool {
     line > 0 && free < line && last.is_none_or(|last| now >= last + every)
+}
+
+/// A trim that gave back less free memory than this gained little: the
+/// working set was mostly pages in use, which fault straight back.
+const TRIM_GAIN_MIN: u64 = 256 * MIB;
+
+/// The longest wait between two trims that gain little, in ms.
+const TRIM_WAIT_MOST_MS: u64 = 120_000;
+
+/// The wait before the next trim, after one that waited `wait` ms and gave
+/// back `gained` bytes of free memory: [`trim_every_ms`] (`every`) again
+/// when it gained at least [`TRIM_GAIN_MIN`], else twice `wait`, up to
+/// [`TRIM_WAIT_MOST_MS`]. So free memory that stays under the line does not
+/// bring a trim every `every` ms for the rest of the run.
+fn next_trim_wait(wait: u64, every: u64, gained: u64) -> u64 {
+    if gained >= TRIM_GAIN_MIN { every } else { wait.saturating_mul(2).clamp(every, TRIM_WAIT_MOST_MS.max(every)) }
 }
 
 /// How long the trimmer sleeps: a quarter second while free memory is under
@@ -388,8 +407,12 @@ fn trim_sleep_ms(free: u64, line: u64) -> u64 {
 /// the working set was given back only on a hard flush (F7). With this, 3–13
 /// trims a run kept 2.3–3.4 GB free at the lowest and every run of the 375 s
 /// route finished. The call runs off the submitting thread, but touching
-/// trimmed pages again may fault on that thread. D3D12 heaps are not touched.
-/// A hard minimum working set (such as `VICTORY_KEEP_RAM_GB`) takes priority.
+/// trimmed pages again may fault on that thread. `K32EmptyWorkingSet` takes
+/// every pageable page of the process, the CPU-visible pages of D3D12
+/// upload and readback heaps among them. Trims that gain little back off
+/// ([`next_trim_wait`]). A hard minimum working set (such as
+/// `VICTORY_KEEP_RAM_GB`) takes priority. Off unless `VICTORY_RAM_TRIM_MB`
+/// is set.
 pub(crate) fn start_trimmer() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if cfg!(test) || trim_line() == 0 {
@@ -420,11 +443,12 @@ fn trimmer() {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let (line, every) = (trim_line(), trim_every_ms());
     let mut last: Option<u64> = None;
+    let mut wait = every;
     let mut reported_minimum = None;
     loop {
         let free = memory_status().map_or(u64::MAX, |s| s.ullAvailPhys);
         let now = crate::host::now_ms();
-        let due = trim_due(free, line, now, last, every);
+        let due = trim_due(free, line, now, last, wait);
         // The hard minimum can be released while the process is running.
         let minimum = due.then(hard_working_set_minimum).flatten();
         if let Some(minimum) = minimum {
@@ -445,6 +469,7 @@ fn trimmer() {
             let after = working_set();
             let n = TRIMS.fetch_add(1, Ordering::Relaxed) + 1;
             let free_after = memory_status().map_or(0, |s| s.ullAvailPhys);
+            wait = next_trim_wait(wait, every, free_after.saturating_sub(free));
             tracing::info!(
                 trims = n,
                 ok,
@@ -453,6 +478,7 @@ fn trimmer() {
                 working_set_before_mib = before >> 20,
                 working_set_after_mib = after >> 20,
                 line_mib = line >> 20,
+                next_in_s = wait / 1000,
                 "working set trimmed (VICTORY_RAM_TRIM_MB): free physical memory under the line"
             );
         }
@@ -573,6 +599,21 @@ mod tests {
         assert_eq!(number_switch(None, 2560), 2560);
         assert_eq!(number_switch(Some(" 0 "), 2560), 0);
         assert_eq!(number_switch(Some("x"), 8), 8);
+    }
+
+    /// A trim that gains little doubles the wait, up to two minutes; one
+    /// that gains enough brings the wait back to the switch's.
+    #[test]
+    fn trims_that_gain_little_back_off() {
+        let every = 8000;
+        assert_eq!(next_trim_wait(every, every, 3 * GIB), every);
+        assert_eq!(next_trim_wait(every, every, 10 * MIB), 16_000);
+        assert_eq!(next_trim_wait(16_000, every, 0), 32_000);
+        assert_eq!(next_trim_wait(64_000, every, 0), TRIM_WAIT_MOST_MS);
+        assert_eq!(next_trim_wait(TRIM_WAIT_MOST_MS, every, 0), TRIM_WAIT_MOST_MS);
+        assert_eq!(next_trim_wait(TRIM_WAIT_MOST_MS, every, TRIM_GAIN_MIN), every);
+        // A switch longer than the cap is kept.
+        assert_eq!(next_trim_wait(300_000, 300_000, 0), 300_000);
     }
 
     #[test]
