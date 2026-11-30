@@ -590,6 +590,15 @@ Autotest (2 Läufe, kein Absturz): Log-Median 10,6 und 11,2 FPS, 10-%-Wert 7,9 /
 p95 116,2 / 115,4 ms, p99 139,5 / 133,1 ms, preparing 40,1 / 43,9 ms (Runde 8: 10,9 / 6,8 / 4,0 /
 116,6 / 141,1 ms). Gleichauf, Frametimes etwas ruhiger.
 
+Eigener Fix danach (`5585a6c9`): die Kartenseite der vorab gemachten 64-KiB-Buffer (`crate::ahead`)
+begann erst, wenn ein Titel-Buffer eine Kartenkopie wollte; mit `VICTORY_CARD_BUFFERS_MIN_KB=64` ist das
+der erste Szenen-Frame, und da war die Karte über der 70-%-Linie des Vorrats: "4096 the CPU maps,
+0 on the card". Der Frame machte 3.682 Kartenkopien (514 MB, davon 3.498 zu 64 KiB) selbst, ~4,4 s.
+Jetzt starten die Frame-Waits des Titels den Vorrat (alle 16 Frames bis der Host bereit ist; Tools
+warten nie auf Frames). Log: "4096 on the card" schon während der Logos. Autotest 2 Läufe: längster
+Frame 3.163 / 3.211 ms statt 4.656 / 4.412 ms, Log-Median 11,9 / 10,2 FPS, p95 103,2 / 119,3 ms,
+p99 125,8 / 133,0 ms. `VICTORY_BUFFERS_AHEAD_EARLY=0`: wie vorher.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
