@@ -2102,6 +2102,7 @@ pub(crate) fn log(frames: f64) {
             .collect();
         tracing::info!("  list calls by method, all threads (VICTORY_CALL_STATS=1): {}", top.join(", "));
     }
+    crate::copywork::log();
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
