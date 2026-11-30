@@ -81,12 +81,20 @@ This fork is built and tested on NVIDIA cards only. On AMD and Intel GPUs it
 may crash where an NVIDIA card doesn't, often inside the GPU driver. Reports
 with logs are still welcome.
 
-### The game closes after about 20 seconds on the first start
+<a id="the-game-closes-after-about-20-seconds-on-the-first-start"></a>
 
-That is on purpose. The first start of each new version runs the game for
-about 20 seconds to warm up, says so at the top of the picture, and restarts
-it. If it closes and doesn't come back, start `victory.exe` again by hand: the
-second start goes straight in.
+### When shader preload runs
+
+- **Automatic preload.** On the first launch of a new `victory.exe` with
+  DLSS Frame Generation enabled or made ready, `victory.exe play` preloads
+  shaders before the game opens. Progress is printed in the console.
+- **Manual preload.** If shaders are still compiling during play, choose
+  **PRELOAD SHADERS (RESTARTS THE GAME)** in the F1 menu. You can also pass
+  `--preload` to `victory.exe play`. Either works with frame generation off.
+- **Timed warm-up restart.** To use the older in-game warm-up, pass
+  `--set VICTORY_WARMUP_RESTART=10` to `victory.exe play`. This requests a
+  restart ten seconds after the game starts rendering a scene. If the game
+  closes on its own without this option, check the logs described above.
 
 ### Microsoft Defender reports `victory.exe` as a trojan
 
