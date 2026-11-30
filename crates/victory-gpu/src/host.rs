@@ -8112,6 +8112,8 @@ mod font;
 mod lazy;
 #[cfg(test)]
 mod membench;
+#[cfg(test)]
+mod prepbench;
 pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
