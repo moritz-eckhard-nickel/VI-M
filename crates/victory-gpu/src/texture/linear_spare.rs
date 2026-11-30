@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
 
 pub(super) const LINEAR_POOL_MOST: u64 = 256 << 20;
 /// Minimum idle time for a returned buffer before eviction under pressure.
@@ -36,11 +37,13 @@ impl<T> LinearSpares<T> {
         }
     }
 
+    fn pressured(&self, budget: u64, used: u64) -> bool {
+        if budget == 0 { self.over_budget } else { used >= budget }
+    }
+
     /// Returns expired spares; the caller drops them after unlocking.
     pub(super) fn room(&mut self, budget: u64, used: u64, now: u64) -> Vec<T> {
-        if budget != 0 {
-            self.over_budget = used >= budget;
-        }
+        self.over_budget = self.pressured(budget, used);
         let mut retired = Vec::new();
         if self.over_budget {
             self.buffers.retain(|size, bucket| {
@@ -59,9 +62,47 @@ impl<T> LinearSpares<T> {
     }
 }
 
+/// The texture pool has already had its turn with the original sample.
+/// Recheck the card only if this pool has a buffer it would trim, with the
+/// mutex released while the driver answers.
+pub(super) fn sweep<T>(
+    spares: &Mutex<LinearSpares<T>>,
+    video: [u64; 4],
+    now: u64,
+    refresh: impl FnOnce() -> Option<[u64; 4]>,
+) -> Vec<T> {
+    let [budget, used, ..] = video;
+    let mut pool = spares.lock().unwrap_or_else(|e| e.into_inner());
+    let could_trim = pool.pressured(budget, used) && pool.buffers.values().any(|bucket| {
+        bucket.front().is_some_and(|(returned, _)| now.saturating_sub(*returned) >= LINEAR_IDLE_MS)
+    });
+    if !could_trim {
+        return pool.room(budget, used, now);
+    }
+    drop(pool);
+    let [budget, used, ..] = refresh().filter(|v| v[0] != 0).unwrap_or(video);
+    spares.lock().unwrap_or_else(|e| e.into_inner()).room(budget, used, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_spares_recheck_only_when_they_would_trim() {
+        let spares = Mutex::new(LinearSpares::new());
+        let over = [64, 64, 0, 0];
+        let under = [64, 63, 0, 0];
+        assert!(sweep(&spares, over, LINEAR_IDLE_MS, || panic!("empty pool")).is_empty());
+        spares.lock().unwrap().give(16, 0, || 1);
+        assert!(sweep(&spares, over, LINEAR_IDLE_MS - 1, || panic!("warm spare")).is_empty());
+        assert!(sweep(&spares, under, LINEAR_IDLE_MS, || panic!("under budget")).is_empty());
+        assert!(sweep(&spares, over, LINEAR_IDLE_MS, || {
+            assert!(spares.try_lock().is_ok(), "do not query DXGI with the pool locked");
+            Some(under)
+        }).is_empty());
+        assert_eq!(sweep(&spares, over, LINEAR_IDLE_MS, || Some([0; 4])), vec![1]);
+    }
 
     #[test]
     fn linear_spares_expire_only_cold_returned_buffers_at_the_local_budget() {
