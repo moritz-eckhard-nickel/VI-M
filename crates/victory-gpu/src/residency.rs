@@ -1028,7 +1028,7 @@ mod tests {
         // Plenty of commit: not limited, however little is free physically
         // (the overall pressure still turns on there, for its other uses).
         assert!(!next_commit_pressure(false, 30 * GIB));
-        assert!(next_pressure(false, GIB, 30 * GIB));
+        assert!(next_pressure(false, GIB, 30 * GIB, PHYSICAL_LINES));
         // Turns on at 4 GiB, stays on until 6 GiB.
         assert!(next_commit_pressure(false, 4 * GIB));
         assert!(!next_commit_pressure(false, 4 * GIB + 1));
