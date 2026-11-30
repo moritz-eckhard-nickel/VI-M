@@ -1475,7 +1475,7 @@ fn stock_key_prompts_for(mode: Controls, mnk: bool, native_mouse: bool, bindings
 
 /// MOUSE AND KEYBOARD in F1 (`VICTORY_MNK=1`).
 #[cfg(windows)]
-fn mnk_on() -> bool {
+pub(super) fn mnk_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1"));
     *ON
 }
@@ -4324,7 +4324,7 @@ mod host {
                 let route = XInputRoute::for_poll(
                     dualsense_only,
                     super::native_mouse_enabled(),
-                    super::mnk::enabled(),
+                    super::mnk::enabled() || super::mnk_on(),
                 );
                 let xinput = if route == XInputRoute::Gameplay {
                     std::array::from_fn(|slot| self.xinput(slot))
@@ -4389,7 +4389,10 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if matches!(controls(), Controls::Gamepad | Controls::DualSense)
+            // When MOUSE AND KEYBOARD is on, keys must still be read to feed the stand-in pad
+            // even if CONTROLS is Gamepad or DualSense.
+            let mnk = super::mnk::enabled() || super::mnk_on();
+            if (matches!(controls(), Controls::Gamepad | Controls::DualSense) && !mnk)
                 || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
             {
                 return Vec::new();
