@@ -1,13 +1,13 @@
-# foxhound
+# VIctory-NVIDIA
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
-natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
+natively on Windows from files **you** supply. VIctory-NVIDIA is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. foxhound is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
-> See [docs/asset-policy.md](asset-policy.md).
+> title. VIctory-NVIDIA is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
+> See [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Where it stands
 
@@ -53,8 +53,8 @@ What is known to be wrong:
 ## Build
 
 ```powershell
-git clone https://github.com/readmet3xt-lab/foxhound
-cd foxhound
+git clone https://github.com/trustno1-coder/VIctory-NVIDIA
+cd VIctory-NVIDIA
 cargo build --release --locked -p victory
 ```
 
@@ -73,7 +73,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
 2. **DLSS (optional, recommended on RTX).** Download the Streamline SDK release from
    <https://github.com/NVIDIA-RTX/Streamline/releases> (tested: `streamline-sdk-v2.14.16.zip`; it comes under
-   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point foxhound
+   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point VIctory-NVIDIA
    at its `bin\x64` folder:
 
    ```powershell
@@ -81,9 +81,9 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
    ```
 
    Check it without the title: `target\release\victory.exe upscaler-check --device` (and `--present` for Frame
-   Generation). Details: [docs/dlss.md](dlss.md). Without Streamline the launcher runs without DLSS.
+   Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
 
-3. **Translate the shaders ahead** (a few minutes, once per new build of foxhound):
+3. **Translate the shaders ahead** (a few minutes, once per new build of VIctory-NVIDIA):
 
    ```powershell
    $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
@@ -93,7 +93,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 ## Run
 
 ```powershell
-.\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+.\scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 | Option | What |
@@ -126,19 +126,13 @@ The NVIDIA driver keeps its compiled pipelines **per program path**: a build run
 ## Switches worth knowing
 
 Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-foxhound.ps1`; these are the ones foxhound added or changed:
+`scripts/play-nvidia.ps1`; these are the ones VIctory-NVIDIA added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|
 | `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
 | `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
 | `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
-| `VICTORY_ASPECT_RATIO` | `16:9` | F1's ASPECT RATIO: `21:9`, `32:9` and `native` make the title draw that shape (output size, SDR mode and UI pool patched), so the world is wider rather than stretched; `stretch`, `16:10` and `4:3` change the window only. Needs a restart |
-| `VICTORY_NATIVE_SIZE` | unset | `WxH` names the output size directly (multiples of 8), over the row above; `3408x1440` is a 5120x2160 display's shape at 1440 lines |
-| `VICTORY_NATIVE_DISPLAY` | `AUTO` | the display `native` takes the size of, as the start's log numbers them (0 is the first Windows reports); `AUTO` takes the largest, or the shape's closest one for 21:9 and 32:9 |
-| `VICTORY_UI_POOL_MB` | computed | the UI pool's size in MiB (2 x 3840x2160 + 2 x the output's + 32, rounded): for trying an output size whose pool has not been worked out yet, when a start stops in the title's allocator (`int3` at `0x56A2AFD`) |
-| `VICTORY_FULLSCREEN_BARS` | on | `0` leaves the bars beside a fitted picture unpainted |
-| `VICTORY_FULLSCREEN_TASKBAR` | on | `0` leaves the taskbar of the monitor the game is on alone |
 | `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
 | `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
 | `VICTORY_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
@@ -152,18 +146,14 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_FRAME_INTERVAL_DRAWS` | off | with `VICTORY_FRAME_INTERVAL_MS` or `_US`: that rate only for frames of at least this many draws (500: the world), the title's own 30 for the opening animation, videos and menus, which are made for 30 |
 | `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
 
-`VICTORY_WINDOW_RECT=left,top,width,height` is internal: `victory run` fills it from the display
-`native` took its size from, and the window opens there. F1's DISPLAY row and
-`VICTORY_NATIVE_DISPLAY` are how it is chosen.
-
 ## How it works, and the findings
 
-- [docs/architecture.md](architecture.md): the layer's parts.
-- [docs/findings.md](findings.md): measurements behind the choices.
-- [docs/dlss.md](dlss.md): DLSS and Frame Generation.
-- [docs/fork-ray-tracing.md](fork-ray-tracing.md): the title's ray tracing and the light estimate.
-- [docs/replay.md](replay.md): recording a frame and replaying it.
-- [docs/asset-policy.md](asset-policy.md): what may and may not be in this repository.
+- [docs/architecture.md](docs/architecture.md): the layer's parts.
+- [docs/findings.md](docs/findings.md): measurements behind the choices.
+- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
+- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing and the light estimate.
+- [docs/replay.md](docs/replay.md): recording a frame and replaying it.
+- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this repository.
 
 ## Contributing
 
@@ -196,5 +186,5 @@ commit and its author.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](../LICENSE); the one file that is not covered is named in
-[docs/asset-policy.md](asset-policy.md).
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in
+[docs/asset-policy.md](docs/asset-policy.md).

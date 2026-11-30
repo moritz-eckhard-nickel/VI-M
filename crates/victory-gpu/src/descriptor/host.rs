@@ -315,6 +315,13 @@ pub(crate) struct HostHeap {
     spanned: Slots,
     /// Last remap processed by this heap. The lock also serializes its passes.
     remap_cursor: Mutex<u64>,
+    /// Hardware ray tracing (`VICTORY_HW_RT=1`): the title's slots holding a
+    /// ray-tracing structure's view, by the console structure's address, so
+    /// [`HostHeap::refresh_tlas`] points them at the host structure when it
+    /// is built or made again elsewhere. (Ported from
+    /// Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
+    has_tlas_slots: std::sync::atomic::AtomicBool,
+    tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -1107,6 +1114,12 @@ struct RemapQueue {
     latest: u64,
     evicted: u64,
     published: u64,
+    /// Earliest `latest` sequence at which full-queue unpublished compaction may
+    /// run again after a non-shrinking or overflowing pass, bounding worst-case
+    /// disjoint-write storms to amortized O(log N) under the global mutex.
+    compact_after: u64,
+    #[cfg(test)]
+    compactions: usize,
 }
 
 impl RemapQueue {
@@ -1117,6 +1130,9 @@ impl RemapQueue {
             latest: 0,
             evicted: 0,
             published: 0,
+            compact_after: 0,
+            #[cfg(test)]
+            compactions: 0,
         }
     }
 
@@ -1203,6 +1219,7 @@ impl RemapQueue {
     /// `None` means the heap missed an evicted range and must rescan.
     fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
         self.published = self.latest;
+        self.compact_after = 0;
         if !self.indexed.is_empty() {
             self.publish_indexed();
         }
@@ -1503,6 +1520,16 @@ const _: () = assert!(std::mem::size_of::<Entry>() == 32);
 /// waited for it (33-44 s of other threads in a run of 150 s before, against
 /// 3.8-5.2 s of the pass: coolfox-20261126-232343, -233017).
 /// `VICTORY_QUEUE_MARKS=0`: the lock is taken every time, as before.
+/// Number of descriptor heaps that currently hold texture slots back for lack
+/// of card room, tracked lock-free so sampled-mark readback can accelerate while
+/// visible textures are waiting to wake.
+static HELD_HEAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any descriptor heap currently holds texture slots back for lack of card room.
+pub(crate) fn any_held_textures() -> bool {
+    HELD_HEAPS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
 #[derive(Default)]
 pub(crate) struct QueueMarks {
     slots: Box<[std::sync::atomic::AtomicU64]>,
@@ -1545,12 +1572,35 @@ impl QueueMarks {
 
     /// Under the queue's lock: records whether any slots are held back.
     fn set_held(&self, held: bool) {
-        self.has_held.store(held, std::sync::atomic::Ordering::Release);
+        toggle_held_counter(&self.has_held, &HELD_HEAPS, held);
     }
 
     /// Whether any slots are currently held back for lack of card room.
     fn has_held(&self) -> bool {
         self.has_held.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn toggle_held_counter(
+    flag: &std::sync::atomic::AtomicBool,
+    counter: &std::sync::atomic::AtomicUsize,
+    held: bool,
+) {
+    let prev = flag.swap(held, std::sync::atomic::Ordering::AcqRel);
+    if prev != held {
+        if held {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Release);
+        } else {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl Drop for QueueMarks {
+    fn drop(&mut self) {
+        if *self.has_held.get_mut() {
+            HELD_HEAPS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1848,30 +1898,50 @@ impl DueBuckets {
         true
     }
 
-    fn collect_due_and_census(&self, frame: u64, checked_map: &FastMap<u32, Checked>, due: &mut Due) -> [u64; 6] {
+    fn collect_due_and_census(
+        &self,
+        frame: u64,
+        checked_map: &FastMap<u32, Checked>,
+        held: &FastMap<u32, u64>,
+        due: &mut Due,
+        mut sampled_wake: impl FnMut(u32) -> bool,
+    ) -> [u64; 6] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
-        for (_, bucket) in self.by_due.range(..=frame) {
-            c[1] += bucket.len() as u64;
-            for e in bucket {
-                let mapped = e.flags & FLAG_MAPPED != 0;
-                let again = e.flags & FLAG_CHECKED != 0;
-                if !again {
-                    c[4] = c[4].max(frame.saturating_sub(e.written));
-                }
-                if again {
-                    let checked_pos = if let Some(&checked) = checked_map.get(&e.index) {
-                        let pos = due.checked.len() as u32;
-                        due.checked.push(checked);
-                        pos
-                    } else {
-                        NO_CHECKED
-                    };
-                    due.recheck.push((e.index, e.write, checked_pos));
-                } else if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
-                    due.again.push((e.index, e.write));
+        let mut push_entry = |e: &Entry| {
+            let mapped = e.flags & FLAG_MAPPED != 0;
+            let again = e.flags & FLAG_CHECKED != 0;
+            c[1] += 1;
+            if !again {
+                c[4] = c[4].max(frame.saturating_sub(e.written));
+            }
+            if again {
+                let checked_pos = if let Some(&checked) = checked_map.get(&e.index) {
+                    let pos = due.checked.len() as u32;
+                    due.checked.push(checked);
+                    pos
                 } else {
-                    due.fresh.push((e.index, e.write));
-                }
+                    NO_CHECKED
+                };
+                due.recheck.push((e.index, e.write, checked_pos));
+            } else if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
+                due.again.push((e.index, e.write));
+            } else {
+                due.fresh.push((e.index, e.write));
+            }
+        };
+        for (_, bucket) in self.by_due.range(..=frame) {
+            for e in bucket {
+                push_entry(e);
+            }
+        }
+        // Wake held slots with `e.due > frame` that a shader sampled recently.
+        for (&index, &write) in held {
+            if let Some(e) = self.entry(index)
+                && e.write == write
+                && e.due > frame
+                && sampled_wake(index)
+            {
+                push_entry(e);
             }
         }
         c
@@ -2034,10 +2104,10 @@ impl TextureQueue {
             }
             // Heap path: bump gen to tombstone any pending heap entries
             // for this slot so collect_due_and_census skips them.
-            if queue_heap() {
-                if let Some(g) = self.heap_gen.get_mut(index as usize) {
-                    *g = g.wrapping_add(1);
-                }
+            if queue_heap()
+                && let Some(g) = self.heap_gen.get_mut(index as usize)
+            {
+                *g = g.wrapping_add(1);
             }
             removed
         };
@@ -2098,8 +2168,19 @@ impl TextureQueue {
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due) -> [u64; 6] {
+        self.collect_due_and_census_with(frame, due, |index| {
+            crate::sampled::sampled_lately(index, 30) == Some(true)
+        })
+    }
+
+    fn collect_due_and_census_with(
+        &self,
+        frame: u64,
+        due: &mut Due,
+        mut sampled_wake: impl FnMut(u32) -> bool,
+    ) -> [u64; 6] {
         if let Some(buckets) = &self.due_buckets {
-            return buckets.collect_due_and_census(frame, &self.checked, due);
+            return buckets.collect_due_and_census(frame, &self.checked, &self.held, due, sampled_wake);
         }
         // Heap path (VICTORY_QUEUE_HEAP=1): census from a full entry scan;
         // due entries extracted from the min-heap without scanning all entries.
@@ -2220,10 +2301,10 @@ impl TextureQueue {
             }
             // (The bit, not a look in `held` for each of some 40,000 slots
             // with the lock held: `held` fills when the card is full.)
-            let sampled_wake = e.due > frame
+            let wake = e.due > frame
                 && e.flags & FLAG_HELD != 0
-                && crate::sampled::sampled_lately(e.index, 24) == Some(true);
-            if e.due <= frame || sampled_wake {
+                && sampled_wake(e.index);
+            if e.due <= frame || wake {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
@@ -2363,40 +2444,62 @@ impl Due {
     /// 2. `fresh` (never uploaded yet, currently showing stand-in), newest & oldest interleaved.
     /// 3. `recheck` (already uploaded whole, speculative fingerprint re-scans), newest first.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_with(max, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
+    }
+
+    fn ordered_with(
+        self,
+        max: usize,
+        mut hot_slot: impl FnMut(u32) -> bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, mut recheck, checked } = self;
-        // 1. Partially mapped or retried slots (newest write first).
-        if again.len() > max {
-            again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-            again.truncate(max);
-        }
-        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         let cap = (again.len() + fresh.len() + recheck.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        order.extend(again);
+        // Missing or un-uploaded textures that shaders sampled recently go
+        // first, so that neither retries nor speculative fingerprint
+        // rechecks starve visible scene textures out of a time-bounded pass.
+        let mut hot = Vec::new();
+        fresh.retain(|&(index, write)| {
+            if hot_slot(index) {
+                hot.push((index, write));
+                false
+            } else {
+                true
+            }
+        });
+        again.retain(|&(index, write)| {
+            if hot_slot(index) {
+                hot.push((index, write));
+                false
+            } else {
+                true
+            }
+        });
+        if !hot.is_empty() {
+            if hot.len() > max {
+                hot.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
+                hot.truncate(max);
+            }
+            hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            order.extend(hot);
+        }
+        // 1. Partially mapped or retried slots (newest write first).
+        let need = max - order.len();
+        if need > 0 && !again.is_empty() {
+            if again.len() > need {
+                again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                again.truncate(need);
+            }
+            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            order.extend(again);
+        }
         // 2. Fresh never-uploaded slots (alternating newest and oldest).
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
-            let mut hot = Vec::new();
-            fresh.retain(|&(index, write)| {
-                if crate::sampled::sampled_lately(index, 60) == Some(true) {
-                    hot.push((index, write));
-                    false
-                } else {
-                    true
-                }
-            });
-            if !hot.is_empty() {
-                hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                for item in hot.into_iter().take(max - order.len()) {
-                    order.push(item);
-                }
-            }
-            let need = max - order.len();
-            if need > 0 && !fresh.is_empty() {
             if fresh.len() > need {
                 // Only select the `top_n` newest and `bot_n` oldest entries
                 // instead of sorting the entire fresh backlog.
@@ -2428,7 +2531,6 @@ impl Due {
                         order.push(fresh[old]);
                     }
                 }
-            }
             }
         }
         known.resize(order.len(), None);
@@ -2641,9 +2743,8 @@ impl TextureQueue {
     /// memory came back: taken first by the next pass that has it due.
     fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
         self.changed(index, frame, due);
-        if let Some(&pos) = self.by_slot.get(&index) {
-            self.entries[pos as usize].flags |= FLAG_SOON;
-        }
+        let write = self.writes;
+        self.update_same(index, write, |e| e.flags |= FLAG_SOON);
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2779,7 +2880,7 @@ fn queue_batch_max() -> usize {
         std::env::var("VICTORY_QUEUE_BATCH_MAX")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1 && n <= 4096)
+            .filter(|n| (1..=4096).contains(n))
             .unwrap_or(256)
     })
 }
@@ -2875,8 +2976,27 @@ impl<'a> QueueFlusher<'a> {
         QueueFlusher { host, batch: QueueBatch::default() }
     }
 
+    pub(crate) fn same_host(&self, host: &HostHeap) -> bool {
+        std::ptr::eq(self.host, host)
+    }
+
     pub(crate) fn mirror(&mut self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.host.mirror_batched(index, handle, for_draw, &mut self.batch)
+    }
+
+    pub(crate) fn mirror_tabled(&mut self, index: u32, handle: u64) -> Option<(View, bool)> {
+        self.host.mirror_tabled_batched(index, handle, &mut self.batch)
+    }
+
+    /// [`QueueFlusher::mirror_tabled`] for a draw's descriptor table entry
+    /// whose caller brings a texture view up to date at once: the slot counts
+    /// as read now (not queued only to leave the queue lines later), also when
+    /// the tabled stamps are off.
+    pub(crate) fn mirror_tabled_for_table(&mut self, index: u32, handle: u64) -> Option<(View, bool)> {
+        let prev = FOR_TABLE_READ.replace(true);
+        let view = self.mirror_tabled(index, handle);
+        FOR_TABLE_READ.set(prev);
+        view
     }
 
     /// [`HostHeap::mirror_for_pass`], batched as [`QueueFlusher::mirror`].
@@ -3657,6 +3777,8 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
+            tlas_slots: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4875,14 +4997,16 @@ impl HostHeap {
         raws: &std::collections::HashSet<usize>,
         frame: u64,
         cutoff: u64,
-    ) -> Vec<(u32, usize, bool, bool, bool)> {
+    ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
         let mut out = Vec::new();
         let push = |i: u32, raw: usize| {
             let title = i < self.count && !self.sampler;
             let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
             // The fifth: a title slot shaders pick by index (no
             // table showed it lately).
-            out.push((i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok));
+            // The third: the slot's `Made` key (0 for a dynamic slot), which the
+            // commit checks again under its lock.
+            out.push((i, raw, self.made.get(i).unwrap_or(0), ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok));
         };
         if slot_evict_bitmap() {
             #[cfg(feature = "diagnostics")]
@@ -4902,6 +5026,22 @@ impl HostHeap {
         out
     }
 
+    /// [`HostHeap::slots_showing`] again for one slot found there, when the
+    /// look ran a while ago (`crate::resource` slot eviction aside,
+    /// `VICTORY_SLOT_EVICT_ASIDE`; memory stack by skornuta,
+    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): it still keeps the
+    /// host texture `raw`, no draw's table showed it after frame `cutoff`,
+    /// and it is still of the kind it was found to be: a title slot a draw
+    /// makes again by itself, or (`indexed`) one shaders pick by index.
+    pub(crate) fn slot_still_evictable(&self, slot: &super::EvictionSlot, raw: usize, frame: u64, cutoff: u64) -> bool {
+        let index = slot.index;
+        let title = index < self.count && !self.sampler;
+        let stamp = self.tabled_stamp(index);
+        let ok = title && tabled_out() && stamp != 0;
+        self.id == slot.heap_id && self.made.get(index) == Some(slot.key) && self.raw_in(index) == Some(raw)
+            && !seen_since(stamp, cutoff, frame) && if slot.indexed { title && !ok } else { ok }
+    }
+
     /// Title slot `index`, picked by index, was put back to null by slot
     /// eviction and a shader has read it since (`crate::sampled`): it is
     /// queued as a title write now is, so that the pass over textures
@@ -4917,12 +5057,17 @@ impl HostHeap {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_made_for_test(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.made.lock(index)
+    }
+
     /// Title slot `index` goes back to null at once, its host copy about to
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made; `None` if another
-    /// thread holds the slot's lock, and nothing was done.
+    /// there and goes now. True if the slot was reset. `None` if another
+    /// thread holds the slot's lock or the slot no longer matches the plan.
     ///
     /// Not waited for: the caller holds the table of textures
     /// (`crate::resource::textures`), and a thread making a slot takes that
@@ -4932,9 +5077,39 @@ impl HostHeap {
     /// twice (2026-11-28, `VICTORY_SAMPLED_EVICT=1`; the stacks of the second
     /// had `victory-submit` here and `victory-views-1` in `hand_out_resource`).
     /// A slot being made is in use, so it is not one to let go.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+    pub(crate) fn texture_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize) -> Option<bool> {
+        if self.id != slot.heap_id {
+            return None;
+        }
+        let index = slot.index;
+        let _made = self.made.try_lock(index)?;
+        let key = self.made.get(index).unwrap_or(0);
+        if key == 0 {
+            // make_again can invalidate the key while retaining the old view.
+            return (self.raw_in(index) != Some(raw)).then_some(false);
+        }
+        if key != slot.key || self.raw_in(index) != Some(raw) {
+            return None;
+        }
+        // (A wait of `texture_slot_gone` begun for this slot is over.)
+        self.texture_slot_here(index);
+        self.unmake(index);
+        Some(true)
+    }
+
+    /// [`HostHeap::texture_slot_evicted`] by index alone, for dead render
+    /// targets' slots (`evict_dead_rt_slots`).
+    /// When `expected_raw` is `Some(raw)`, the slot is only unmade if it still
+    /// holds that exact `ID3D12Resource` pointer, preventing eviction of a new
+    /// texture that concurrently reused the descriptor slot.
+    pub(crate) fn texture_slot_evicted_raw(&self, index: u32, expected_raw: Option<usize>) -> Option<bool> {
         let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
+            return Some(false);
+        }
+        if let Some(expected) = expected_raw
+            && self.kept.raw_at(index) != Some(expected)
+        {
             return Some(false);
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
@@ -5306,6 +5481,7 @@ impl HostHeap {
     /// slot back in the written set, which would have the next pass look at
     /// it again for nothing (a title write leaves a buffer slot for later,
     /// and the pass's own look makes it).
+    #[allow(dead_code)]
     pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
         if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
             return self.mirror(index, handle, true);
@@ -5313,17 +5489,6 @@ impl HostHeap {
         FOR_PASS.set(true);
         let view = self.mirror(index, handle, true);
         FOR_PASS.set(false);
-        view
-    }
-
-    /// [`HostHeap::mirror`] for a draw's descriptor table entry whose caller
-    /// immediately brings a texture view up to date and calls
-    /// [`HostHeap::texture_slot_tabled`]: skips inserting the slot into the
-    /// texture queue only to remove it a few lines later.
-    pub(crate) fn mirror_for_table(&self, index: u32, handle: u64) -> Option<View> {
-        let prev = FOR_TABLE_READ.replace(true);
-        let view = self.mirror(index, handle, true);
-        FOR_TABLE_READ.set(prev);
         view
     }
 
@@ -5352,6 +5517,17 @@ impl HostHeap {
         index: u32,
         view: Option<&View>,
         seen: bool,
+        batch: Option<&mut QueueBatch>,
+    ) -> Vec<(u32, u64)> {
+        self.note_buffer_at(index, view, seen, crate::frame::current(), batch)
+    }
+
+    fn note_buffer_at(
+        &self,
+        index: u32,
+        view: Option<&View>,
+        seen: bool,
+        frame: u64,
         mut batch: Option<&mut QueueBatch>,
     ) -> Vec<(u32, u64)> {
         if self.sampler {
@@ -5377,14 +5553,14 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture_inner(index, texture, seen, crate::frame::current(), batch.as_deref_mut());
+        self.queue_texture_inner(index, texture, seen, frame, batch.as_deref_mut());
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
         // slot shaders pick by index says what it says.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+                if resource[0] != 1 && !self.tabled_lately(index, frame) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -5735,8 +5911,13 @@ impl HostHeap {
             }
             let view = super::view_at(words[1], words[2])?;
             let at = 2 * views.made.len() as u32;
-            // (A constant buffer's bytes are copied for each draw.)
-            if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+            // (A constant buffer's bytes are copied for each draw; the host
+            // structure of a ray-tracing structure's view may change with a
+            // build in the same list.)
+            if at >= ListViews::SLOTS
+                || matches!(view, View::Constant(..))
+                || tlas_view_va(&view).is_some()
+            {
                 return None;
             }
             // List views can be reused across heaps. Only make a twin when
@@ -5970,6 +6151,13 @@ impl HostHeap {
         self.constant_at_with(host, index, buffer, buffer_gpu, gpu, size);
     }
 
+    /// [`HostHeap::constant_at_with`] where the caller has no `host` at hand
+    /// (`crate::descriptor::constant_slots_batch`).
+    pub(crate) fn constant_at_with_base(&self, index: u32, buffer: &ID3D12Resource, buffer_gpu: u64, gpu: u64, size: u32) {
+        let Some(host) = host() else { return };
+        self.constant_at_with(host, index, buffer, buffer_gpu, gpu, size);
+    }
+
     /// [`HostHeap::constant_at`] with pre-resolved `host` and `buffer_gpu` so
     /// batched slot writers (`card_steps::Slots::write`) avoid repeating
     /// `host()` and `GetGPUVirtualAddress()` thousands of times per frame.
@@ -6168,7 +6356,7 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, None)
+        self.mirror_inner(index, handle, for_draw, false, None).map(|(v, _)| v)
     }
 
     /// As [`HostHeap::mirror`], buffering [`TextureQueue`] `WRITE` updates into
@@ -6180,7 +6368,33 @@ impl HostHeap {
         for_draw: bool,
         batch: &mut QueueBatch,
     ) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, Some(batch))
+        self.mirror_inner(index, handle, for_draw, false, Some(batch)).map(|(v, _)| v)
+    }
+
+    /// As [`HostHeap::mirror_batched`] for a draw reading slot `index` through a
+    /// descriptor table: stamps `tabled` before queueing so a newly-mirrored
+    /// texture slot does not enter `TextureQueue` only to be removed lines later.
+    /// Returns `(view, already_tabled)`.
+    pub(crate) fn mirror_tabled_batched(
+        &self,
+        index: u32,
+        handle: u64,
+        batch: &mut QueueBatch,
+    ) -> Option<(View, bool)> {
+        self.mirror_inner(index, handle, true, true, Some(batch))
+    }
+
+    fn stamp_tabled_atomic(&self, index: u32, read: bool, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(stamp) = self.tabled.get(index as usize) else {
+            return;
+        };
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        if read {
+            stamp.store(now | TABLED_READ, Relaxed);
+        } else if stamp.load(Relaxed) & !TABLED_READ != now {
+            stamp.store(now, Relaxed);
+        }
     }
 
     fn mirror_inner(
@@ -6188,8 +6402,9 @@ impl HostHeap {
         index: u32,
         handle: u64,
         for_draw: bool,
+        tabled_read: bool,
         batch: Option<&mut QueueBatch>,
-    ) -> Option<View> {
+    ) -> Option<(View, bool)> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -6215,7 +6430,7 @@ impl HostHeap {
             })
             && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            return Some((view, false));
         }
         let held = self.made.lock(index);
         // A competing mirror may have published a newer record while we waited.
@@ -6234,6 +6449,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                self.note_tlas_slot(index, None);
                 let _ = self.note_buffer_inner(index, None, false, batch);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -6241,6 +6457,7 @@ impl HostHeap {
             }
             return None;
         };
+        let mut already_tabled = false;
         if shown != key {
             // The texture the slot showed and the one it is written with are
             // in use now: a title moving a view to another slot let go of it
@@ -6256,11 +6473,16 @@ impl HostHeap {
                 }
                 note_named(&view, true);
             }
+            let frame = crate::frame::current();
+            if tabled_read {
+                self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
+                already_tabled = true;
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer_inner(index, Some(&view), for_draw, batch);
+            let stale = self.note_buffer_at(index, Some(&view), for_draw, frame, batch);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -6286,7 +6508,7 @@ impl HostHeap {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return Some((view, already_tabled));
                 }
                 // And of another texture that can stand for it
                 // ([`keep_shown`]): black, then grey for a frame or two is
@@ -6297,7 +6519,7 @@ impl HostHeap {
                     if kept {
                         drop(held);
                         self.unmake_stale(index, stale);
-                        return Some(view);
+                        return Some((view, already_tabled));
                     }
                 }
             }
@@ -6317,7 +6539,7 @@ impl HostHeap {
                 if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
@@ -6337,7 +6559,7 @@ impl HostHeap {
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
-                return Some(view);
+                return Some((view, already_tabled));
             }
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
@@ -6360,11 +6582,61 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten().or(stand_in));
+            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
-        Some(view)
+        Some((view, already_tabled))
+    }
+
+    /// Notes (or forgets) a slot holding a ray-tracing structure's view, for
+    /// [`HostHeap::refresh_tlas`]. Only with hardware ray tracing.
+    fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert(index, va);
+            self.has_tlas_slots.store(true, Release);
+        } else if self.has_tlas_slots.load(Acquire) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove(&index);
+            if slots.is_empty() {
+                self.has_tlas_slots.store(false, Release);
+            }
+        }
+    }
+
+    /// Makes every slot whose view names the console structure at
+    /// `console_va` a view of the host structure at `host_va` (just built,
+    /// or made again in a larger buffer).
+    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let matching: Vec<u32> = {
+            let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.iter().filter_map(|(&idx, &va)| (va == console_va).then_some(idx)).collect()
+        };
+        if matching.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let desc = tlas_srv(host_va);
+        for index in matching {
+            let _held = self.made.lock(index);
+            let still = {
+                let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+                slots.get(&index) == Some(&console_va)
+            };
+            if !still {
+                continue;
+            }
+            // SAFETY: a slot of this heap and a live host structure.
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            self.put(index);
+            self.keep(index, Some(kept.clone()));
+        }
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -6393,7 +6665,11 @@ impl HostHeap {
     /// heap makes it again when it does not).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         use windows::core::Interface;
-        Some(self.kept.raw_at(index)? == buffer.as_raw() as usize)
+        Some(self.raw_in(index)? == buffer.as_raw() as usize)
+    }
+
+    fn raw_in(&self, index: u32) -> Option<usize> {
+        self.kept.raw_at(index)
     }
 
     /// What slot `index` views (diagnostics).
@@ -6606,6 +6882,32 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let buffer = unsafe { desc.Anonymous.Buffer };
     let address = base.checked_add(buffer.FirstElement.checked_mul(element)?)?;
     Some((address, u64::from(buffer.NumElements) * element))
+}
+
+/// The console structure's address in a ray-tracing structure's view (an
+/// SRV of no resource whose description holds it), or none for any other view.
+fn tlas_view_va(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32).filter(|&va| va != 0)
+        }
+        _ => None,
+    }
+}
+
+/// A view of the host structure at `host_va`.
+fn tlas_srv(host_va: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                Location: host_va,
+            },
+        },
+    }
 }
 
 /// The guest address where a constant buffer or buffer view starts,
@@ -7402,6 +7704,17 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Hardware ray tracing: the view of a console structure is a view
+            // of the host structure built for it (an empty one until then).
+            // Never a raw twin: a shader picks it from the heap as a structure.
+            if let Some(console_va) = tlas_view_va(view)
+                && crate::hwrt::active()
+            {
+                let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va)?;
+                // SAFETY: a slot of our heap and a live host structure.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
+                return Some(Some(kept));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
@@ -9667,6 +9980,55 @@ void main() {
     }
 
     #[test]
+    fn claim_texture_rechecks_batches_valid_busy_and_stale_slots() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        for slot in [1u32, 2, 3, 4] {
+            heap.queue_texture(slot, true, false, 1);
+        }
+        let handed = heap.texture_slots_due(u64::MAX, 8).0;
+        let write_of = |slot: u32| handed.iter().find(|d| d.0 == slot).unwrap().1;
+        let w1 = write_of(1);
+        let w2 = write_of(2);
+        let w3 = write_of(3);
+        let w4 = write_of(4);
+        let e1 = (0x1000, 64, 11, 0, 1);
+        let e2 = (0x2000, 64, 22, 0, 1);
+        let e3 = (0x3000, 64, 33, 0, 1);
+        let e4 = (0x4000, 64, 44, 0, 1);
+        heap.texture_slot_recheck(1, w1, 2, (e1.0, e1.1), e1.2, e1.3, e1.4);
+        heap.texture_slot_recheck(2, w2, 2, (e2.0, e2.1), e2.2, e2.3, e2.4);
+        heap.texture_slot_recheck(3, w3, 5, (e3.0, e3.1), e3.2, e3.3, e3.4); // not due at frame 2
+        heap.texture_slot_recheck(4, w4, 2, (e4.0, e4.1), e4.2, e4.3, e4.4);
+
+        let held2 = heap.claim_texture_recheck(2, w2, 2, e2).expect("slot 2 busy");
+        let claims = heap.claim_texture_rechecks(
+            &[
+                (1, w1, e1),              // valid
+                (2, w2, e2),              // already claimed
+                (3, w3, e3),              // due in future (rejected & released)
+                (4, w4 + 1, e4),          // wrong write (rejected & released)
+            ],
+            2,
+        );
+        assert!(claims[0].is_some());
+        assert!(claims[1].is_none());
+        assert!(claims[2].is_none());
+        assert!(claims[3].is_none());
+
+        // Rejected slots (3, 4) must not remain stuck in `checking`.
+        assert!(heap.claim_texture_recheck(3, w3, 5, e3).is_some());
+        assert!(heap.claim_texture_recheck(4, w4, 2, e4).is_some());
+        // Slot 1 is still claimed until `claims` drops.
+        assert!(heap.claim_texture_recheck(1, w1, 2, e1).is_none());
+        drop(claims);
+        drop(held2);
+        assert!(heap.claim_texture_recheck(1, w1, 2, e1).is_some());
+        assert!(heap.claim_texture_recheck(2, w2, 2, e2).is_some());
+    }
+
+    #[test]
     fn remap_history_compacts_unpublished_bursts_without_evicting() {
         // 1. Overlapping, identical, and descending-adjacent back-to-back writes
         //    coalesce in O(1) without growing the queue.
@@ -9770,52 +10132,178 @@ void main() {
     }
 
     #[test]
-    fn claim_texture_rechecks_batches_valid_busy_and_stale_slots() {
-        let Some(heap) = HostHeap::new(false, 8) else {
-            return; // no host GPU
-        };
-        for slot in [1u32, 2, 3, 4] {
-            heap.queue_texture(slot, true, false, 1);
+    fn remap_history_does_not_thrash_compaction_on_disjoint_overflow_storm() {
+        let mut history = RemapQueue::new();
+        // Fill the queue to REMAP_LIMIT with disjoint spans, then publish them.
+        for i in 0..REMAP_LIMIT as u64 {
+            let start = i * 0x2000;
+            assert!(!history.record(start, start + 0x1000, REMAP_LIMIT));
         }
-        let handed = heap.texture_slots_due(u64::MAX, 8).0;
-        let write_of = |slot: u32| handed.iter().find(|d| d.0 == slot).unwrap().1;
-        let w1 = write_of(1);
-        let w2 = write_of(2);
-        let w3 = write_of(3);
-        let w4 = write_of(4);
-        let e1 = (0x1000, 64, 11, 0, 1);
-        let e2 = (0x2000, 64, 22, 0, 1);
-        let e3 = (0x3000, 64, 33, 0, 1);
-        let e4 = (0x4000, 64, 44, 0, 1);
-        heap.texture_slot_recheck(1, w1, 2, (e1.0, e1.1), e1.2, e1.3, e1.4);
-        heap.texture_slot_recheck(2, w2, 2, (e2.0, e2.1), e2.2, e2.3, e2.4);
-        heap.texture_slot_recheck(3, w3, 5, (e3.0, e3.1), e3.2, e3.3, e3.4); // not due at frame 2
-        heap.texture_slot_recheck(4, w4, 2, (e4.0, e4.1), e4.2, e4.3, e4.4);
+        assert!(history.snapshot(0).is_some());
+        assert_eq!(history.compactions, 0);
 
-        let held2 = heap.claim_texture_recheck(2, w2, 2, e2).expect("slot 2 busy");
-        let claims = heap.claim_texture_rechecks(
-            &[
-                (1, w1, e1),              // valid
-                (2, w2, e2),              // already claimed
-                (3, w3, e3),              // due in future (rejected & released)
-                (4, w4 + 1, e4),          // wrong write (rejected & released)
-            ],
-            2,
+        // Now push 100,000 disjoint spans without another snapshot (simulating
+        // sustained write-watch/landing storms when the queue stays full).
+        let base = (REMAP_LIMIT as u64 + 1) * 0x2000;
+        let mut evicted_prev = history.evicted;
+        let started = std::time::Instant::now();
+        for i in 0..100_000u64 {
+            let start = base + i * 0x2000;
+            assert!(history.record(start, start + 0x1000, REMAP_LIMIT));
+            assert!(history.evicted >= evicted_prev, "evicted sequence must be monotonic");
+            evicted_prev = history.evicted;
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(history.ranges.len(), REMAP_LIMIT);
+        // Without cooldown backoff this ran ~100,000 O(N log N) compactions;
+        // geometric backoff bounds it to O(log N + M / (N/2)).
+        assert!(
+            history.compactions <= 32,
+            "expected bounded compactions under disjoint overflow storm, got {}",
+            history.compactions
         );
-        assert!(claims[0].is_some());
-        assert!(claims[1].is_none());
-        assert!(claims[2].is_none());
-        assert!(claims[3].is_none());
+        assert_eq!(history.snapshot(0), None, "lagging cursor must still observe overflow");
+        assert_eq!(history.compact_after, 0, "snapshot must clear compaction cooldown");
+        eprintln!(
+            "remap_history disjoint storm: 100_000 records at REMAP_LIMIT={REMAP_LIMIT}, compactions={}, elapsed_ms={:.2}",
+            history.compactions,
+            elapsed.as_secs_f64() * 1000.0
+        );
 
-        // Rejected slots (3, 4) must not remain stuck in `checking`.
-        assert!(heap.claim_texture_recheck(3, w3, 5, e3).is_some());
-        assert!(heap.claim_texture_recheck(4, w4, 2, e4).is_some());
-        // Slot 1 is still claimed until `claims` drops.
-        assert!(heap.claim_texture_recheck(1, w1, 2, e1).is_none());
-        drop(claims);
-        drop(held2);
-        assert!(heap.claim_texture_recheck(1, w1, 2, e1).is_some());
-        assert!(heap.claim_texture_recheck(2, w2, 2, e2).is_some());
+        // On the same queue after snapshot resets cooldown, a compressible burst
+        // over two spans does not thrash once published ranges are evicted to make room.
+        let mut small = RemapQueue::new();
+        assert!(!small.record(10, 20, 4));
+        assert!(small.snapshot(0).is_some());
+        for _ in 0..16 {
+            assert!(!small.record(100, 200, 4));
+            assert!(!small.record(300, 400, 4));
+            assert!(!small.record(150, 250, 4));
+        }
+        assert_eq!(small.evicted, 0);
+        assert_eq!(small.compact_after, 0);
+    }
+
+    #[test]
+    fn remap_history_repeated_overlapping_and_publish_cycles_never_evict() {
+        let mut history = RemapQueue::new();
+        let mut cursor_a = 0u64;
+        let mut cursor_b = 0u64;
+        // 8 publish cycles with `limit = 64`. Each cycle fills the remaining
+        // slots plus one more with interleaved overlapping writes over 2 merged
+        // spans, triggering compaction right before `snapshot()` so each cycle
+        // leaves only 2 published entries (16 total << 64 across all 8 cycles).
+        for cycle in 0..8u64 {
+            let base = cycle * 0x10_0000;
+            let count = (64usize - history.ranges.len()) + 1;
+            for step in 0..count {
+                let shift = ((step / 2) % 4) as u64 * 0x100;
+                // Strictly alternate two disjoint intervals so the back-entry fast path
+                // never coalesces consecutive writes and full-queue compaction runs every cycle.
+                let (s, e) = if step % 2 == 0 {
+                    (base + 0x1000 + shift, base + 0x2000 + shift)
+                } else {
+                    (base + 0x5000 + shift, base + 0x6000 + shift)
+                };
+                assert!(!history.record(s, e, 64), "cycle {cycle} step {step} must compact without evicting");
+            }
+            assert_eq!(history.evicted, 0, "compressible burst must never evict on cycle {cycle}");
+            let mut seen_a = history.snapshot(cursor_a).expect("cursor_a must not miss entries");
+            cursor_a = history.latest;
+            join(&mut seen_a);
+            assert_eq!(seen_a, vec![(base + 0x1000, base + 0x2300), (base + 0x5000, base + 0x6300)]);
+            if cycle % 2 == 1 {
+                let mut seen_b = history.snapshot(cursor_b).expect("cursor_b must stay valid across 2 cycles");
+                cursor_b = history.latest;
+                join(&mut seen_b);
+                assert_eq!(seen_b.len(), 4);
+            }
+        }
+        assert_eq!(history.evicted, 0);
+        assert!(history.compactions >= 8, "expected at least one compaction per cycle, got {}", history.compactions);
+    }
+
+    #[test]
+    fn remap_history_concurrent_overflow_storm_keeps_lock_contention_bounded() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let queue = Arc::new(Mutex::new(RemapQueue::new()));
+        {
+            let mut q = queue.lock().unwrap();
+            for i in 0..REMAP_LIMIT as u64 {
+                let start = i * 0x2000;
+                assert!(!q.record(start, start + 0x1000, REMAP_LIMIT));
+            }
+            assert!(q.snapshot(0).is_some());
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let max_hold_us = Arc::new(AtomicU64::new(0));
+        let total_started = std::time::Instant::now();
+
+        let reader_q = Arc::clone(&queue);
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut cursor = 0u64;
+            let mut snapshots = 0usize;
+            while !reader_done.load(Ordering::Relaxed) {
+                {
+                    let mut q = reader_q.lock().unwrap();
+                    let _ = q.snapshot(cursor);
+                    cursor = q.latest;
+                    snapshots += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            snapshots
+        });
+
+        let mut workers = Vec::new();
+        for tid in 0..4u64 {
+            let q_arc = Arc::clone(&queue);
+            let max_us = Arc::clone(&max_hold_us);
+            workers.push(std::thread::spawn(move || {
+                let thread_base = (tid + 1) * 0x1_0000_0000;
+                for i in 0..25_000u64 {
+                    let start = thread_base + i * 0x2000;
+                    let t0 = std::time::Instant::now();
+                    {
+                        let mut q = q_arc.lock().unwrap();
+                        let prev = q.evicted;
+                        let _ = q.record(start, start + 0x1000, REMAP_LIMIT);
+                        assert!(q.evicted >= prev, "evicted sequence must stay monotonic under concurrency");
+                    }
+                    let us = t0.elapsed().as_micros() as u64;
+                    max_us.fetch_max(us, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().expect("worker thread must not panic");
+        }
+        done.store(true, Ordering::Relaxed);
+        let snapshots = reader.join().expect("reader thread must not panic");
+        let total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
+        let q = queue.lock().unwrap();
+        assert_eq!(q.ranges.len(), REMAP_LIMIT);
+        assert!(q.evicted > 0);
+        // 4 threads * 25,000 disjoint records = 100,000 records with periodic snapshots.
+        // Each snapshot resets cooldown so a fresh burst can compact; geometric doubling
+        // bounds compactions to O(log2(REMAP_LIMIT)) per snapshot (at most ~16 per snapshot)
+        // instead of 100,000 O(N log N) sorts under the global mutex.
+        let max_expected = (snapshots + 2) * 16;
+        assert!(
+            q.compactions <= max_expected,
+            "concurrent overflow storm compacted too often: {} > {max_expected} (snapshots={snapshots})",
+            q.compactions
+        );
+        eprintln!(
+            "remap_history concurrent storm: 100_000 records (4 writers + reader), snapshots={snapshots}, compactions={}, total_ms={total_ms:.2}, max_lock_wait_ms={:.2}",
+            q.compactions,
+            max_hold_us.load(Ordering::Relaxed) as f64 / 1000.0
+        );
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
@@ -10067,6 +10555,55 @@ void main() {
         heap.tabled_in_as(5, true, frame, true);
         heap.tabled_in_as(5, true, frame, true);
         assert_eq!(slots(u64::MAX), []);
+    }
+
+    #[test]
+    fn mirror_tabled_batched_stamps_before_queueing_and_batches_removals() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        if !tabled_out() || !queue_marks() {
+            return;
+        }
+        let record = |view| {
+            let [i, generation] = crate::descriptor::words_for(view);
+            [VIEW_TAG, i, generation]
+        };
+        let mut tex_resource = [0u32; 14];
+        tex_resource[0] = 3; // Texture2D (non-buffer placed texture)
+        let mut tex_desc = [0u32; 16];
+        tex_desc[0] = 28; // R8G8B8A8_UNORM
+        tex_desc[1] = 4; // Texture2D SRV
+        tex_desc[10] = 0x1000;
+        let tex_rec1 = record(View::Placed(false, tex_resource, tex_desc));
+        tex_desc[10] = 0x2000;
+        let tex_rec2 = record(View::Placed(false, tex_resource, tex_desc));
+        let buf_rec = record(View::Constant(0x0000_0010_0000_0000, 256));
+
+        let frame = crate::frame::current();
+        heap.queue_texture(2, true, false, frame);
+        assert!(heap.texture_slot_queued(2));
+
+        {
+            let mut batch = QueueFlusher::new(&heap);
+            let (_, already1) = batch.mirror_tabled(1, tex_rec1.as_ptr() as u64).unwrap();
+            assert!(already1);
+            assert!(!heap.texture_slot_queued(1));
+            assert_ne!(heap.tabled_stamp(1) & TABLED_READ, 0);
+
+            let (_, already2) = batch.mirror_tabled(2, tex_rec2.as_ptr() as u64).unwrap();
+            assert!(already2);
+            assert_ne!(heap.tabled_stamp(2) & TABLED_READ, 0);
+
+            let (_, already3) = batch.mirror_tabled(3, buf_rec.as_ptr() as u64).unwrap();
+            assert!(already3);
+            assert_eq!(heap.tabled_stamp(3) & TABLED_READ, 0);
+            assert_ne!(heap.tabled_stamp(3), 0);
+        }
+
+        assert!(!heap.texture_slot_queued(1));
+        assert!(!heap.texture_slot_queued(2));
+        assert_eq!(heap.texture_slots_due(u64::MAX, 8).0, []);
     }
 
     /// The slots due come in their order with what the queue knew of each
@@ -10696,6 +11233,90 @@ void main() {
         let buckets = q.due_buckets.as_ref().unwrap();
         assert!(buckets.spare.is_none());
         assert!(buckets.by_due[&51].capacity() >= 16);
+    }
+
+    #[test]
+    fn due_buckets_matches_flat_on_sampled_wake_and_flag_soon() {
+        let mut flat = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(32)), false);
+        let mut idx = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(32)), true);
+        for q in [&mut flat, &mut idx] {
+            // Slot 1: held until frame 200, will be woken by sampled marks.
+            q.written(1, 10, 10, false);
+            let w1 = q.entry(1).unwrap().write;
+            q.hold(1, w1, 200);
+            // Slot 2: held until frame 200, NOT sampled.
+            q.written(2, 11, 11, false);
+            let w2 = q.entry(2).unwrap().write;
+            q.hold(2, w2, 200);
+            // Slot 3: held at write w3, then overwritten with a newer write due at 200 (stale hold).
+            q.written(3, 12, 12, false);
+            let w3 = q.entry(3).unwrap().write;
+            q.hold(3, w3, 200);
+            q.written(3, 15, 200, false);
+            // Slot 4: streamed back in via `changed_soon`, due now -> must enter `again`.
+            q.changed_soon(4, 15, 20);
+        }
+        let (mut df, mut di) = (Due::default(), Due::default());
+        let wake = |slot: u32| slot == 1 || slot == 3;
+        let cf = flat.collect_due_and_census_with(20, &mut df, wake);
+        let ci = idx.collect_due_and_census_with(20, &mut di, wake);
+        assert_eq!(cf, ci);
+        assert_eq!(cf[1], 2, "only woken slot 1 and due slot 4");
+        assert_eq!(df.fresh, vec![(1, 1)]);
+        assert_eq!(di.fresh, vec![(1, 1)]);
+        assert_eq!(df.again, vec![(4, 5)]);
+        assert_eq!(di.again, vec![(4, 5)]);
+    }
+
+    #[test]
+    fn hot_missing_textures_precede_checked_rechecks() {
+        let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(32)), false);
+        // Slot 10: already uploaded whole and waiting for speculative recheck.
+        q.written(10, 1, 1, false);
+        let w10 = q.entry(10).unwrap().write;
+        q.recheck(10, w10, 10, (0x1000, 4096), 0xdead_beef, 1, 1);
+        // Slot 11: previously unmapped retry (`NO_CHECKED`), sampled on screen.
+        q.written(11, 2, 2, false);
+        let w11 = q.entry(11).unwrap().write;
+        q.later(11, w11, 9, 10);
+        // Slot 12: brand-new fresh texture, sampled on screen.
+        q.written(12, 3, 10, false);
+        // Slot 13: brand-new cold texture, not sampled.
+        q.written(13, 4, 10, false);
+
+        let mut due = Due::default();
+        let _ = q.collect_due_and_census_with(10, &mut due, |_| false);
+        let (order, known) = due.ordered_with(3, |slot| slot == 11 || slot == 12);
+        let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
+        // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
+        assert_eq!(slots, vec![12, 11, 10]);
+        assert_eq!(known[0], None);
+        assert_eq!(known[1], None);
+        assert_eq!(known[2], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+    }
+
+    #[test]
+    fn held_heaps_counter_tracks_queue_marks_lifecycle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire};
+        let flag = AtomicBool::new(false);
+        let counter = AtomicUsize::new(0);
+        toggle_held_counter(&flag, &counter, true);
+        assert_eq!(counter.load(Acquire), 1);
+        // Repeated true is a no-op; repeated false is a no-op.
+        toggle_held_counter(&flag, &counter, true);
+        assert_eq!(counter.load(Acquire), 1);
+        toggle_held_counter(&flag, &counter, false);
+        assert_eq!(counter.load(Acquire), 0);
+        toggle_held_counter(&flag, &counter, false);
+        assert_eq!(counter.load(Acquire), 0);
+
+        let marks = std::sync::Arc::new(QueueMarks::new(8));
+        let mut q = TextureQueue::with_marks_and_index(marks, false);
+        q.written(1, 1, 1, false);
+        let w1 = q.entry(1).unwrap().write;
+        q.hold(1, w1, 50);
+        assert!(any_held_textures());
+        assert_eq!(q.room(10), 1);
     }
 
     #[test]
@@ -11717,6 +12338,34 @@ pub(crate) fn list_views() -> bool {
 mod zero_alloc_tests {
     use super::*;
 
+    /// A dynamic slot (past the title's `count`, with no `Made` key) that
+    /// shows a host texture is still reported by `slots_showing`, not a
+    /// title slot a draw makes again: slot eviction then counts the texture
+    /// as blocked and leaves it, as before the key was carried.
+    #[test]
+    fn a_dynamic_slot_showing_a_texture_still_blocks_its_eviction() {
+        use windows::core::Interface;
+
+        let Some(h) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let s0 = heap.dynamic(1).unwrap();
+        assert!(s0 >= heap.count, "a dynamic slot lies past the title's");
+        assert_eq!(heap.made.get(s0), None, "and has no Made key");
+        let (buf, _) = h.upload_buffer(256).expect("upload buffer");
+        let raw = buf.as_raw() as usize;
+        heap.keep_ref(s0, Some(&buf));
+        let found = heap.slots_showing(&std::collections::HashSet::from([raw]), 0, 0);
+        assert_eq!(found.len(), 1, "the dynamic slot is reported");
+        let (index, shown, key, ok, _, indexed) = found[0];
+        assert_eq!((index, shown, key), (s0, raw, 0));
+        assert!(!ok && !indexed, "neither made again by a draw nor picked by index: blocked");
+        heap.keep_ref(s0, None);
+    }
+
     #[test]
     fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
         use windows::core::Interface;
@@ -12162,6 +12811,6 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether this thread is in [`HostHeap::mirror_for_table`].
+    /// Whether this thread is in [`QueueFlusher::mirror_tabled_for_table`].
     static FOR_TABLE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

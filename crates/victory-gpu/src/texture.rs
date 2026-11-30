@@ -131,6 +131,16 @@ struct SpareLinear(ID3D12Resource);
 // SAFETY: a device-local buffer only lists name.
 unsafe impl Send for SpareLinear {}
 
+/// The spare detile targets, all gone: every sibling spare pool trims when
+/// the card's memory is under pressure, and this one did not — up to
+/// `LINEAR_POOL_MOST` of idle device-local bytes stayed committed while
+/// the texture queue refused uploads at the budget line. The buffers
+/// re-make on demand ([`linear_buffer`]).
+pub(crate) fn trim_spare_linear() {
+    let spare = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+    drop(spare); // The D3D12 objects go outside the lock.
+}
+
 /// A device-local buffer of `total` bytes shaders may write, in the common
 /// state, and its pool size (0: not pooled). Its contents are whatever the
 /// last texture left: the card writes every row's own bytes anew.
@@ -1057,7 +1067,15 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     };
     // SAFETY: live textures.
     let (of_to, of_from) = unsafe { (to.GetDesc(), from.GetDesc()) };
-    let Some((layers, levels_from, levels_to)) = seed_copy_shape(&of_to, &of_from) else {
+    // Either host copy may begin at a later level than the title's (held
+    // levels): the view's level k is title level k + its base, the
+    // source's level of that is title level - its base.
+    let base = |r: This| crate::resource::made_copy(r).map_or(0, |c| c.base);
+    let (base_to, base_from) = (base(view), base(source));
+    let Some(shift) = base_to.checked_sub(base_from) else { return false };
+    let Some((layers, levels_from, levels_to)) =
+        seed_copy_shape(&of_to, &of_from).filter(|&(_, from, to)| to + shift <= from)
+    else {
         return false;
     };
     let mut parts = Vec::new();
@@ -1066,7 +1084,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         for level in 0..levels_to {
             let (mut a, mut b) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
             let (mut rows, mut total) = (0u32, 0u64);
-            let (sf, st) = (level + layer * levels_from, level + layer * levels_to);
+            let (sf, st) = (level + shift + layer * levels_from, level + layer * levels_to);
             // SAFETY: plain queries of one subresource each.
             unsafe {
                 host.device.GetCopyableFootprints(&of_from, sf, 1, 0, Some(&mut a), Some(&mut rows), None, Some(&mut total));
@@ -4267,5 +4285,28 @@ mod alias_copy_tests {
             }
             assert_eq!(texels, (37 * 19 + 18 * 9 + 9 * 4) * LAYERS as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod spare_linear_tests {
+    use super::*;
+
+    /// The spare detile pool empties when the pressure sweep trims it:
+    /// a pooled buffer of its own making goes in, and nothing stays.
+    #[test]
+    fn the_spare_detile_pool_trims_whole() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Some((buffer, pooled)) = linear_buffer(host, 1 << 20) else {
+            return;
+        };
+        assert!(pooled != 0, "a 1 MiB detile target is pooled");
+        SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner()).give(pooled, 0, || SpareLinear(buffer));
+        trim_spare_linear();
+        let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(all.bytes(), 0, "bytes stayed after the trim");
+        assert!(all.take(pooled).is_none(), "buffers stayed after the trim");
     }
 }

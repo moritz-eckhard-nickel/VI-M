@@ -370,6 +370,19 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     S_OK
 }
 
+/// `VICTORY_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
+/// does not fit in staging lets the next lane by weight whose head fits
+/// start instead of holding every worker back, and a request gives its
+/// staging back once its source is read, not when it is done.
+fn staging_next() -> bool {
+    static NEXT: OnceLock<bool> = OnceLock::new();
+    *NEXT.get_or_init(|| {
+        let on = std::env::var("VICTORY_DSTORAGE_STAGING_NEXT").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "dstorage: other lanes past a full staging (VICTORY_DSTORAGE_STAGING_NEXT)");
+        on
+    })
+}
+
 fn text(name: *const c_char) -> String {
     if name.is_null() {
         return String::new();
@@ -434,6 +447,8 @@ fn source_path(request: &Request) -> &str {
     &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
 }
 
+mod native_dstorage;
+
 /// How files are read (`VICTORY_DSTORAGE_IO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Io {
@@ -446,6 +461,8 @@ enum Io {
     Overlapped,
     /// `direct`: a handle for each worker, past the host's file cache.
     Direct,
+    /// `windows`: experimental PC DirectStorage, with Win32 fallback.
+    Windows,
 }
 
 impl Io {
@@ -457,6 +474,7 @@ impl Io {
                 Ok("handles") => Io::Handles,
                 Ok("overlapped") => Io::Overlapped,
                 Ok("direct") => Io::Direct,
+                Ok("windows") => Io::Windows,
                 _ => Io::DEFAULT,
             };
             tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
@@ -473,6 +491,7 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    native: OnceLock<Option<native_dstorage::NativeFile>>,
 }
 
 impl Files {
@@ -481,9 +500,9 @@ impl Files {
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
-            Io::Handles | Io::Direct => workers,
+            Io::Handles | Io::Direct | Io::Windows => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, native: OnceLock::new() }
     }
 
     #[cfg(test)]
@@ -491,11 +510,93 @@ impl Files {
         Files::new(std::fs::File::open(path).unwrap(), io)
     }
 
-    /// Reads at `offset`; as [`FileExt::seek_read`].
+    /// Only Vec-owned host staging may be passed to the native bridge.
+    fn read_owned_at(&self, out: &mut [u8], done: usize, offset: u64) -> std::io::Result<usize> {
+        // Match the bridge's per-request staging cap. Route larger reads
+        // straight to Win32 instead of logging a native allocation failure.
+        const MAX_NATIVE_REQUEST: usize = 16 * 1024 * 1024;
+        let remaining = &mut out[done..];
+        if self.io == Io::Windows && remaining.len() > MAX_NATIVE_REQUEST {
+            static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+            if !ANNOUNCED.swap(true, Ordering::Relaxed) {
+                tracing::info!(size = remaining.len(), max = MAX_NATIVE_REQUEST,
+                    "dstorage: staging request exceeds native limit; using Win32");
+            }
+            return self.read_at(remaining, offset);
+        }
+        let native = if self.io == Io::Windows {
+            self.native.get_or_init(|| {
+                let native = native_dstorage::NativeFile::open(&self.first);
+                if native.is_none() {
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!("dstorage: native bridge unavailable; using Win32 reads");
+                    }
+                } else {
+                    static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+                    if !ANNOUNCED.swap(true, Ordering::Relaxed) {
+                        if let Some((slots, wait_ms, staging_bytes)) = native.as_ref().and_then(|file| file.limits()) {
+                            tracing::info!(slots, wait_ms, staging_bytes,
+                                "dstorage: native bridge initialized for owned compressed-source staging; raw guest reads remain Win32");
+                        } else {
+                            tracing::info!("dstorage: native bridge initialized; effective limits unavailable from this bridge");
+                        }
+                    }
+                }
+                native
+            }).as_ref()
+        } else { None };
+        if let Some(native) = native {
+            NATIVE_READ_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            match native.read(remaining, offset) {
+                Ok(count) => {
+                    if NATIVE_READ_SUCCESSES.fetch_add(1, Ordering::Relaxed) == 0 {
+                        tracing::info!("dstorage: first native staging read succeeded");
+                    }
+                    log_native_completion();
+                    return Ok(count);
+                }
+                Err(hr) => {
+                    NATIVE_READ_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    match hr as u32 {
+                        // HRESULT_FROM_WIN32(ERROR_BUSY): the native concurrency limit is full.
+                        0x8007_00aa => {
+                            if NATIVE_READ_BUSY.fetch_add(1, Ordering::Relaxed) == 0 {
+                                tracing::info!("dstorage: native staging busy; using Win32 fallback while slots are full");
+                            }
+                        }
+                        // HRESULT_FROM_WIN32(ERROR_TIMEOUT): bridge disabled itself and quarantined the request.
+                        0x8007_05b4 => {
+                            if NATIVE_READ_TIMEOUTS.fetch_add(1, Ordering::Relaxed) == 0 {
+                                tracing::warn!(hr, "dstorage: native staging timed out; disabling native reads and using Win32");
+                            }
+                        }
+                        // E_ABORT can mean either disabled after timeout or a runtime cancellation.
+                        0x8000_4004 => {
+                            if NATIVE_READ_ABORTS.fetch_add(1, Ordering::Relaxed) == 0 {
+                                tracing::warn!(hr, "dstorage: native staging aborted or disabled; using Win32 reads");
+                            }
+                        }
+                        _ => {
+                            if NATIVE_READ_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
+                                tracing::warn!(hr, "dstorage: native staging read failed; retrying with Win32 reads");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if native.is_some() {
+            log_native_completion();
+        }
+        self.read_at(remaining, offset)
+    }
+
+    /// Reads guest destinations through the original retryable Win32 path.
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
         let flags = match self.io {
-            Io::One | Io::Handles => 0,
+            Io::One | Io::Handles | Io::Windows => 0,
             Io::Overlapped => FILE_FLAG_OVERLAPPED,
             Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
         };
@@ -879,6 +980,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// [`staging_next`].
+    next: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -952,6 +1055,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             staged: 0,
             staging: STAGING,
             starved: false,
+            next: staging_next(),
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1323,7 +1427,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -1331,7 +1435,22 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        // With `staging_next`, the staging goes back once the source is
+        // read; the rest of the request still runs on this worker.
+        let (staging, mut released) = (job.staging, false);
+        let result = execute(&job.request, || {
+            if staging > 0 && staging_next() {
+                let mut lanes = scheduler.lock();
+                lanes.staged -= staging;
+                if std::mem::take(&mut lanes.starved) {
+                    scheduler.work.notify_all();
+                }
+                released = true;
+            }
+        });
+        if released {
+            job.staging = 0;
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1364,12 +1483,35 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let native_attempts = NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed);
+            if native_attempts != 0 {
+                static REPORT_TICKS: AtomicU64 = AtomicU64::new(0);
+                if REPORT_TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(12) {
+                    tracing::info!(native_staging_attempts_total = native_attempts,
+                        native_staging_successes_total = NATIVE_READ_SUCCESSES.load(Ordering::Relaxed),
+                        native_staging_fallbacks_total = NATIVE_READ_FALLBACKS.load(Ordering::Relaxed),
+                        native_staging_busy_total = NATIVE_READ_BUSY.load(Ordering::Relaxed),
+                        native_staging_timeouts_total = NATIVE_READ_TIMEOUTS.load(Ordering::Relaxed),
+                        native_staging_aborts_total = NATIVE_READ_ABORTS.load(Ordering::Relaxed),
+                        native_staging_errors_total = NATIVE_READ_ERRORS.load(Ordering::Relaxed),
+                        guest_win32_reads_total = GUEST_WIN32_READS.load(Ordering::Relaxed),
+                        "dstorage: native bridge counters");
+                }
+            }
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                native_staging_attempts_total = NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed),
+                native_staging_successes_total = NATIVE_READ_SUCCESSES.load(Ordering::Relaxed),
+                native_staging_fallbacks_total = NATIVE_READ_FALLBACKS.load(Ordering::Relaxed),
+                        native_staging_busy_total = NATIVE_READ_BUSY.load(Ordering::Relaxed),
+                        native_staging_timeouts_total = NATIVE_READ_TIMEOUTS.load(Ordering::Relaxed),
+                        native_staging_aborts_total = NATIVE_READ_ABORTS.load(Ordering::Relaxed),
+                        native_staging_errors_total = NATIVE_READ_ERRORS.load(Ordering::Relaxed),
+                guest_win32_reads_total = GUEST_WIN32_READS.load(Ordering::Relaxed),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -1388,11 +1530,20 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
+        let (_, _, mut id) = busy()
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
+        if self.next
+            && !self.fits(id)
+            && let Some(other) = self.fitting()
+        {
+            // The head left behind is tried again at the next finish.
+            self.starved = true;
+            id = other;
+        }
         let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let (_, read) = lane.reads.front()?;
         let staging = staging_bytes(&read.request);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -1419,6 +1570,24 @@ impl Lanes {
             file,
             staging,
         })
+    }
+
+    /// Whether a lane's head read has room in staging.
+    fn fits(&self, id: u64) -> bool {
+        let Some((_, read)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
+            return false;
+        };
+        self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
+    }
+
+    /// The lane `start` would pick among those whose head fits.
+    fn fitting(&self) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
+            .filter(|&(_, id)| self.fits(id))
+            .min()
+            .map(|(_, id)| id)
     }
 
     fn finish(&mut self, job: Job, result: Result<(), HRESULT>) {
@@ -2227,7 +2396,8 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// `landed` is called once the source of a decoded read is read.
+fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -2274,6 +2444,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::for_overwrite(request.intermediate_size as usize);
@@ -2405,8 +2576,8 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = Scratch::for_overwrite(size);
-    read_into(request, &mut bytes)?;
+    let mut bytes = Scratch::zeroed(size);
+    read_into_owned(request, &mut bytes.bytes)?;
     Ok(Held::Scratch(bytes))
 }
 
@@ -2610,56 +2781,86 @@ impl Drop for Scratch {
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_SUCCESSES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_BUSY: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_ABORTS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
+static GUEST_WIN32_READS: AtomicU64 = AtomicU64::new(0);
+
+// Native attempts, rather than storage-job completions, trigger snapshots.
+// Counter reads are approximate under concurrency and may include in-flight work.
+fn log_native_completion() {
+    let completed = NATIVE_READ_COMPLETED.fetch_add(1, Ordering::Relaxed) + 1;
+    if matches!(completed, 1 | 16 | 64 | 256 | 1024 | 4096) || (completed >= 8192 && completed.is_multiple_of(8192)) {
+        tracing::info!(native_completed_total = completed,
+            native_attempts_total = NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed),
+            native_successes_total = NATIVE_READ_SUCCESSES.load(Ordering::Relaxed),
+            native_fallbacks_total = NATIVE_READ_FALLBACKS.load(Ordering::Relaxed),
+            native_busy_total = NATIVE_READ_BUSY.load(Ordering::Relaxed),
+            native_timeouts_total = NATIVE_READ_TIMEOUTS.load(Ordering::Relaxed),
+            native_aborts_total = NATIVE_READ_ABORTS.load(Ordering::Relaxed),
+            native_errors_total = NATIVE_READ_ERRORS.load(Ordering::Relaxed),
+            guest_win32_reads_total = GUEST_WIN32_READS.load(Ordering::Relaxed),
+            "dstorage: native completed-attempt snapshot");
+    }
+}
 
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
 
-/// Fills `out` (the source size) from the request's file or memory.
+/// Only the owned Vec branch is eligible for the native bridge. Guest
+/// destinations retain the existing Win32 guarded-memory retry behavior.
+enum ReadBuffer<'a> { Guest(&'a mut [u8]), Owned(&'a mut Vec<u8>) }
+impl ReadBuffer<'_> {
+    fn slice(&mut self) -> &mut [u8] {
+        match self { Self::Guest(out) => out, Self::Owned(out) => out.as_mut_slice() }
+    }
+}
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    read_into_buffer(request, ReadBuffer::Guest(out))
+}
+fn read_into_owned(request: &Request, out: &mut Vec<u8>) -> Result<(), HRESULT> {
+    read_into_buffer(request, ReadBuffer::Owned(out))
+}
+fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HRESULT> {
     if request.source.is_null() {
         return Err(E_INVALIDARG);
     }
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        let bytes = out.slice();
+        // SAFETY: the title's source holds `bytes.len()` bytes until completion.
+        bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), bytes.len()) });
         return Ok(());
     }
     // SAFETY: the queued request holds a reference to this file object.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
+    let len = out.slice().len();
     let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => {
-                done += n;
-                continue;
+        if done == len { break Ok(()); }
+        let read = match &mut out {
+            ReadBuffer::Guest(bytes) => {
+                GUEST_WIN32_READS.fetch_add(1, Ordering::Relaxed);
+                files.read_at(&mut bytes[done..], request.offset + done as u64)
             }
+            ReadBuffer::Owned(bytes) => files.read_owned_at(bytes, done, request.offset + done as u64),
+        };
+        let error = match read {
+            Ok(0) => break Err(END_OF_FILE),
+            Ok(n) => { done += n; continue; }
             Err(error) => error,
         };
-        // Title memory the GPU side guards again in the moment between our
-        // opening it and the kernel's write fails the read (and a busy host
-        // can refuse one): opened again and tried again, since the title
-        // never learns of a failed read.
-        tracing::warn!(
-            %error,
-            offset = request.offset,
-            size = out.len(),
-            done,
-            tries,
-            "dstorage: a read of the file failed"
-        );
-        if tries == READ_RETRIES {
-            break Err(from_win32(&error));
-        }
+        tracing::warn!(%error, offset = request.offset, size = len, done, tries,
+            "dstorage: a read of the file failed");
+        if tries == READ_RETRIES { break Err(from_win32(&error)); }
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
-        victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
+        victory_gpu::kernel_will_write(out.slice().as_ptr() as usize + done, len - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
@@ -2709,7 +2910,7 @@ fn into_destination(
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
+            victory_gpu::stream_memory_written(request.destination as usize, len, false);
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
@@ -3055,7 +3256,9 @@ mod tests {
         let mut out = vec![0u8; 64];
         let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, 30);
         assert_eq!(source_path(&r), dir.path().join("data.bin").to_string_lossy());
-        assert_eq!(execute(&r), Err(INVALID_DATA));
+        let mut landed = false;
+        assert_eq!(execute(&r, || landed = true), Err(INVALID_DATA));
+        assert!(landed, "the source was read before zlib failed");
         let source = [0u8; 4];
         let memory = request(ZLIB | MEMORY_SOURCE, out.as_mut_ptr().cast(), out.len(), source.as_ptr().cast(), 0, 4);
         assert_eq!(source_path(&memory), "");
@@ -3459,7 +3662,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, || ()), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -3486,7 +3689,7 @@ mod tests {
             seed
         };
         for round in 0..2 {
-            for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+            for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct, Io::Windows] {
                 let file = Files::open_for_test(&path, mode);
                 let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
                 for pass in ["cold", "again"] {
@@ -3598,7 +3801,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
         std::fs::write(&path, &plain).unwrap();
-        for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+        for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct, Io::Windows] {
             let file = Files::open_for_test(path.to_str().unwrap(), mode);
             for (at, len) in [(0, 4096), (1, 100), (4095, 2), (8192, 200_000), (12_345, 250_000), (299_990, 11), (300_000, 1)] {
                 let mut out = vec![0u8; len];
@@ -3617,6 +3820,253 @@ mod tests {
         }
     }
 
+    /// Exercises the real dispatch with the optional native runtime available.
+    #[test]
+    #[ignore = "requires experimental bridge and Microsoft runtime beside test executable"]
+    fn native_dispatch_reads_and_falls_back_on_end_of_file() {
+        let data = pattern(300_001);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-data.bin");
+        std::fs::write(&path, &data).unwrap();
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        assert!(file.native.get().is_none(), "native must open lazily");
+        let mut valid = vec![0u8; 100];
+        assert_eq!(file.read_owned_at(&mut valid, 0, 239).unwrap(), valid.len());
+        assert!(file.native.get().is_some_and(Option::is_some), "native bridge did not load");
+        assert_eq!(&valid[..], &data[239..339]);
+        let mut eof = vec![0u8; 16];
+        assert_eq!(file.read_owned_at(&mut eof, 0, 299_999).unwrap(), 2);
+        assert_eq!(&eof[..2], &data[299_999..]);
+        assert_eq!(file.read_owned_at(&mut eof, 0, 300_001).unwrap(), 0);
+    }
+
+    #[test]
+    fn oversized_native_staging_request_reads_through_win32() {
+        let data = pattern(16 * 1024 * 1024 + 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized-staging.bin");
+        std::fs::write(&path, &data).unwrap();
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        let mut actual = vec![0; data.len()];
+        assert_eq!(file.read_owned_at(&mut actual, 0, 0).unwrap(), data.len());
+        assert!(actual == data, "Win32 read changed the bytes");
+        assert!(file.native.get().is_none(), "oversized read must not open the native bridge");
+    }
+
+    #[test]
+    #[ignore = "requires experimental bridge and Microsoft runtime beside test executable"]
+    fn native_dispatch_concurrent_reads_match() {
+        let data = pattern(1_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-concurrent.bin");
+        std::fs::write(&path, &data).unwrap();
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        assert!(file.native.get().is_none(), "native must open lazily");
+        std::thread::scope(|scope| {
+            for worker in 0..4usize {
+                let file = &file;
+                let data = &data;
+                scope.spawn(move || {
+                    for i in 0..50 {
+                        let at = worker * 50_000 + i * 239;
+                        let mut actual = vec![0; 8193];
+                        assert_eq!(file.read_owned_at(&mut actual, 0, at as u64).unwrap(), actual.len());
+                        assert_eq!(&actual[..], &data[at..at + actual.len()]);
+                    }
+                });
+            }
+        });
+        assert!(file.native.get().is_some_and(Option::is_some), "native bridge did not load");
+    }
+
+    #[test]
+    #[ignore = "requires test-only simulated-stall bridge, never use in production"]
+    fn native_dispatch_falls_back_after_simulated_stall() {
+        let path = std::env::temp_dir().join(format!("victory-files-timeout-{}", std::process::id()));
+        let data = pattern(300_001);
+        std::fs::write(&path, &data).unwrap();
+        println!("FILE={}", path.display());
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        assert!(file.native.get().is_none(), "native must open lazily");
+        let mut actual = vec![0u8; 100];
+        let start = std::time::Instant::now();
+        assert_eq!(file.read_owned_at(&mut actual, 0, 239).unwrap(), 100);
+        assert!(start.elapsed().as_millis() >= 90 && start.elapsed().as_secs() < 3);
+        assert!(file.native.get().is_some_and(Option::is_some), "test bridge did not load");
+        assert_eq!(&actual[..], &data[239..339]);
+        let start = std::time::Instant::now();
+        assert_eq!(file.read_owned_at(&mut actual, 0, 239).unwrap(), 100);
+        assert!(start.elapsed().as_millis() < 90, "native must disable after a timeout");
+        assert_eq!(&actual[..], &data[239..339]);
+        let reopened = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        assert!(reopened.native.get().is_none(), "native must open lazily");
+        assert_eq!(reopened.read_owned_at(&mut actual, 0, 239).unwrap(), 100);
+        assert!(reopened.native.get().is_some_and(Option::is_none), "new native opens must stop after a timeout");
+        assert_eq!(&actual[..], &data[239..339]);
+        // The process invoking this test cleans up after exit; the quarantine
+        // intentionally retains the file while a queued request may be live.
+    }
+
+    #[test]
+    #[ignore = "requires bridge and VICTORY_DSTORAGE_IO=windows in a fresh test process"]
+    fn native_only_reads_owned_compressed_source() {
+        let plain = pattern(80_000);
+        let packed = compress_zlib(&plain);
+        let mut contents = plain.clone();
+        contents.extend_from_slice(&packed);
+        let (_dir, source) = file_with(&contents);
+        let files = &unsafe { &*source.cast::<Instance<File>>() }.state.files;
+        assert!(files.native.get().is_none(), "raw-only file must not open native bridge");
+        let attempts = NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed);
+        let guest_reads = GUEST_WIN32_READS.load(Ordering::Relaxed);
+        let mut raw = vec![0u8; 1000];
+        let r = request(0, raw.as_mut_ptr().cast(), raw.len(), source, 5000, raw.len());
+        assert_eq!(execute(&r, || ()), Ok(()));
+        assert_eq!(&raw[..], &plain[5000..6000]);
+        assert_eq!(NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed), attempts,
+            "raw guest destination must never use native memcpy");
+        assert!(GUEST_WIN32_READS.load(Ordering::Relaxed) > guest_reads);
+        assert!(files.native.get().is_none(), "raw guest read must not initialize native bridge");
+        let mut inflated = vec![0u8; plain.len()];
+        let r = request(ZLIB, inflated.as_mut_ptr().cast(), inflated.len(), source,
+            plain.len() as u64, packed.len());
+        let successes = NATIVE_READ_SUCCESSES.load(Ordering::Relaxed);
+        assert_eq!(execute(&r, || ()), Ok(()));
+        assert_eq!(inflated, plain);
+        assert!(files.native.get().is_some_and(Option::is_some), "native bridge not loaded");
+        assert!(NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed) > attempts);
+        assert!(NATIVE_READ_SUCCESSES.load(Ordering::Relaxed) > successes,
+            "compressed owned source must actually use native reads");
+    }
+
+    #[test]
+    #[ignore = "requires test-only busy-then-fail bridge, never use in production"]
+    fn native_busy_does_not_hide_later_failures() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_max_level(tracing::Level::INFO).with_writer(move || Sink(writer.clone())).finish();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-errors.bin");
+        let data = pattern(4096);
+        std::fs::write(&path, &data).unwrap();
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        let before = [NATIVE_READ_BUSY.load(Ordering::Relaxed), NATIVE_READ_ERRORS.load(Ordering::Relaxed),
+            NATIVE_READ_TIMEOUTS.load(Ordering::Relaxed), NATIVE_READ_ABORTS.load(Ordering::Relaxed),
+            NATIVE_READ_FALLBACKS.load(Ordering::Relaxed)];
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..4 {
+                let mut out = vec![0; 100];
+                assert_eq!(file.read_owned_at(&mut out, 0, 239).unwrap(), 100);
+                assert_eq!(&out[..], &data[239..339]);
+            }
+        });
+        assert!(file.native.get().is_some_and(Option::is_some));
+        let after = [NATIVE_READ_BUSY.load(Ordering::Relaxed), NATIVE_READ_ERRORS.load(Ordering::Relaxed),
+            NATIVE_READ_TIMEOUTS.load(Ordering::Relaxed), NATIVE_READ_ABORTS.load(Ordering::Relaxed),
+            NATIVE_READ_FALLBACKS.load(Ordering::Relaxed)];
+        assert_eq!(after, [before[0]+1, before[1]+1, before[2]+1, before[3]+1, before[4]+4]);
+        let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("INFO") && log.contains("native staging busy"), "{log}");
+        assert!(log.contains("WARN") && log.contains("native staging read failed"), "{log}");
+        assert!(log.contains("WARN") && log.contains("native staging timed out"), "{log}");
+        assert!(log.contains("WARN") && log.contains("native staging aborted or disabled"), "{log}");
+    }
+
+    #[test]
+    #[ignore = "synthetic cache-hot native-read benchmark; requires native bridge"]
+    fn native_staging_saturation_benchmark() {
+        use std::sync::{Arc, Barrier, Mutex};
+        let data = pattern(4 * 1024 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-bench.bin");
+        std::fs::write(&path, &data).unwrap();
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        let barrier = Arc::new(Barrier::new(13));
+        let durations = Mutex::new(Vec::with_capacity(1200));
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for worker in 0..12usize {
+                let file = &file;
+                let data = &data;
+                let durations = &durations;
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let mut out = vec![0; 65_536];
+                    barrier.wait();
+                    for i in 0..100usize {
+                        let at = (worker * 71_113 + i * 47_119) % (data.len() - out.len());
+                        let start = std::time::Instant::now();
+                        assert_eq!(file.read_owned_at(&mut out, 0, at as u64).unwrap(), out.len());
+                        durations.lock().unwrap().push(start.elapsed().as_micros() as u64);
+                        assert_eq!(&out[..], &data[at..at+out.len()]);
+                    }
+                });
+            }
+            barrier.wait();
+        });
+        let elapsed_ms = started.elapsed().as_millis();
+        let mut samples = durations.into_inner().unwrap();
+        samples.sort_unstable();
+        assert_eq!(samples.len(), 1200);
+        assert!(file.native.get().is_some_and(Option::is_some), "native bridge unavailable");
+        println!("BENCH elapsed_ms={elapsed_ms} p50_us={} p95_us={} attempts={} success={} busy={} other_errors={}",
+            samples[600], samples[1140], NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed),
+            NATIVE_READ_SUCCESSES.load(Ordering::Relaxed), NATIVE_READ_BUSY.load(Ordering::Relaxed),
+            NATIVE_READ_ERRORS.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "requires native bridge in a fresh test process"]
+    fn native_snapshots_and_effective_limits_are_reported() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_max_level(tracing::Level::INFO).with_writer(move || Sink(writer.clone())).finish();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-snapshots.bin");
+        let data = pattern(4096);
+        std::fs::write(&path, &data).unwrap();
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::Windows);
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..256 {
+                let mut out = vec![0; 100];
+                assert_eq!(file.read_owned_at(&mut out, 0, 239).unwrap(), 100);
+                assert_eq!(&out[..], &data[239..339]);
+            }
+        });
+        assert!(file.native.get().is_some_and(Option::is_some));
+        let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        for threshold in [1, 16, 64, 256] {
+            assert!(log.contains(&format!("native_completed_total={threshold}")), "{log}");
+        }
+        if std::env::var("VICTORY_DS_EXPECT_LIMITS").as_deref() == Ok("1") {
+            assert!(log.contains("slots=12") && log.contains("wait_ms=0") && log.contains("staging_bytes=67108864"), "{log}");
+        } else {
+            assert!(log.contains("effective limits unavailable"), "{log}");
+        }
+    }
+
     /// Lanes without workers: what `start` picks, and when statuses land.
     fn lanes(staging: u64) -> Lanes {
         Lanes {
@@ -3626,6 +4076,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            next: false,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -3700,6 +4151,37 @@ mod tests {
         for options in [0, MEMORY_SOURCE] {
             let r = request(options, out.as_mut_ptr().cast(), 1, std::ptr::null(), 0, 1);
             assert_eq!(read_into(&r, &mut out), Err(E_INVALIDARG));
+        }
+    }
+
+    #[test]
+    fn a_head_too_big_for_staging_lets_the_next_lane_start() {
+        for next in [false, true] {
+            let mut l = lanes(100);
+            l.next = next;
+            l.lanes.insert(0, Lane::new(1, 64));
+            l.lanes.insert(1, Lane::new(1, 64));
+            read(&mut l, 0, ZLIB, 50);
+            read(&mut l, 0, ZLIB, 80);
+            read(&mut l, 1, ZLIB, 30);
+            l.submit(0, false);
+            l.submit(1, false);
+            let first = l.start().unwrap();
+            assert_eq!((first.lane, l.staged), (0, 50));
+            // Lane 0 has started more bytes, but lane 1's clock is
+            // pushed ahead so that lane 0 stays the pick by weight.
+            l.lanes.get_mut(&1).unwrap().clock = 1000;
+            match l.start() {
+                None => assert!(!next && l.refused == 1, "50 + 80 > 100"),
+                Some(job) => {
+                    assert!(next);
+                    assert_eq!((job.lane, job.staging, l.staged, l.refused), (1, 30, 80, 0));
+                    assert!(l.starved);
+                    l.finish(job, Ok(()));
+                }
+            }
+            l.finish(first, Ok(()));
+            assert_eq!(l.start().unwrap().lane, 0);
         }
     }
 
@@ -3871,6 +4353,43 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// One synthetic BC2 block: zero predictor/residuals, explicit alpha 8,
+    /// black endpoints and rank-zero colour indices (code 2 for every pixel).
+    /// Encoded with uniform test models, independently of the built-in tables.
+    #[test]
+    fn bc2_requests_support_file_memory_and_zlib_sources() {
+        with_test_tables();
+        let packed = [
+            0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4,
+            1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+            2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 4,
+            4, 4, 4, 4, 5, 5, 1, 1, 4, 16, 4, 1, 1, 0, 0, 1,
+            8, 1, 2, 2, 2, 2, 0, 0, 0, 0, 0, 1, 1, 2, 9, 2,
+            3, 3, 2, 2, 5, 17, 5, 2, 2, 0, 0,
+        ];
+        let expected = [0x88u8, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
+                        0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa];
+        for memory in [false, true] {
+            for zlib in [false, true] {
+                let source = if zlib { compress_zlib(&packed) } else { packed.to_vec() };
+                let (_dir, file) = file_with(&source);
+                let (queue, array) = (new_queue(u64::from(memory)), status_array(1));
+                let mut out = [0xa5u8; 16];
+                let options = (2 << 1) | if memory { MEMORY_SOURCE } else { 0 }
+                    | if zlib { ZLIB } else { 0 };
+                let origin = if memory { source.as_ptr().cast() } else { file };
+                let mut r = request(options, out.as_mut_ptr().cast(), out.len(), origin, 0, source.len());
+                r.intermediate_size = packed.len() as u32;
+                enqueue(queue, &r);
+                enqueue_status(queue, array, 0);
+                void(queue, 0x30);
+                assert_eq!(wait(array, 0), S_OK, "memory={memory} zlib={zlib}");
+                assert_eq!(out, expected, "memory={memory} zlib={zlib}");
+            }
+        }
     }
 
     #[test]

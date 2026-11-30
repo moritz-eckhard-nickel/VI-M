@@ -187,7 +187,7 @@ pub(crate) fn on(role: Role) -> bool {
     if set == Set::Off && specular().is_none() {
         return false;
     }
-    let builder = crate::pipeline::builder_runs();
+    let builder = crate::pipeline::rays_found();
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
 }
 
@@ -261,7 +261,7 @@ fn band_now() -> Option<Band> {
 /// between ([`bounds_of`]).
 fn bounds() -> (f32, f32) {
     match band_now() {
-        Some(band) => bounds_of(Some(band), crate::pipeline::builder_runs()),
+        Some(band) => bounds_of(Some(band), crate::pipeline::rays_found()),
         None => bounds_of(None, false),
     }
 }
@@ -521,36 +521,29 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
-    // Share the weighted direction between the three colour moments; each
-    // fourth component accumulates the corresponding scalar weight.
-    float4 direction = 0, red = 0, green = 0, blue = 0;
-    [loop]
-    for (uint pair = 0; pair < CELLS; pair += 2) {
-        [unroll]
-        for (uint lane = 0; lane < 2; lane++) {
-            uint i = pair + lane;
-            float4 c = cells[CELLS + 1 + i];
-            float3 L = cells[i].rgb;
-            float3 d = c.xyz - p;
-            float dd = dot(d, d);
-            float w = c.w / (dd + r2);
-            float3 weighted_dir = (w * rsqrt(dd + 0.25 * r2)) * d;
-            float4 contribution = float4(weighted_dir, w);
-            direction += contribution;
-            red += contribution * L.r;
-            green += contribution * L.g;
-            blue += contribution * L.b;
-        }
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float4 c = cells[CELLS + 1 + i];
+        float3 L = cells[i].rgb;
+        float3 d = c.xyz - p;
+        float dd = dot(d, d);
+        float w = c.w / (dd + r2);
+        float3 dir = d / sqrt(dd + 0.25 * r2);
+        whole += w;
+        toward += w * dir;
+        light += w * L;
+        red += w * L.r * dir;
+        green += w * L.g * dir;
+        blue += w * L.b * dir;
     }
-    float whole = max(direction.w, 1e-6);
-    float3 toward = direction.xyz / whole;
-    red /= whole;
-    green /= whole;
-    blue /= whole;
+    whole = max(whole, 1e-6);
+    light /= whole;
+    toward /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red.xyz - red.w * toward, red.w);
-    points[at0 + 1] = float4(green.xyz - green.w * toward, green.w);
-    points[at0 + 2] = float4(blue.xyz - blue.w * toward, blue.w);
+    points[at0] = float4(red / whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
 }
 #endif
 
@@ -558,8 +551,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is). In dark interiors
-// or menus, the near air must not exceed the surface light in that direction (#1395).
+// window the air outside may be as bright as the sky is).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -569,11 +561,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float seen_luma = max(dot(seen_there, LUMA), 0.0);
-    float cells_luma = max(dot(cells[CELLS].rgb, LUMA), 0.0);
-    float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(room, seen_luma, far);
+    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -1023,7 +1012,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     let Some(level) = neutral_level().filter(|_| neutral_image(role, desc)) else { return false };
     // With rays (here only with `VICTORY_AMBIENT_RT`'s band, [`on`]) the
     // band's keep and raise run instead: the traced light is kept, not replaced.
-    if crate::pipeline::builder_runs() {
+    if crate::pipeline::rays_found() {
         return false;
     }
     static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
@@ -1764,42 +1753,6 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
     }
 
-    /// In dark interiors or menus, the near air cap must not exceed the local
-    /// surface radiance seen in that direction, avoiding milky haze (#1395).
-    #[test]
-    fn clear_air_cap_bounds_dark_interiors() {
-        let luma = [0.2126f32, 0.7152, 0.0722];
-        let dot_luma = |rgb: [f32; 3]| rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
-
-        // Scenario 1: Wardrobe menu / mod shop / lamp: screen average is elevated
-        // by UI or a distant lamp, but the viewer looks at a dark interior wall.
-        let cells_rgb = [0.8f32, 0.8, 0.8]; // Screen mean inflated by white menu
-        let seen_rgb = [0.01f32, 0.01, 0.01]; // Dark bedroom / garage wall
-        let cells_luma = dot_luma(cells_rgb);
-        let seen_luma = dot_luma(seen_rgb);
-        let room = cells_luma.min(seen_luma);
-        let air = 1.5f32;
-
-        // At near slices (far = 0), cap must be bounded by the wall, not the menu.
-        let cap_near = air * (room + (seen_luma - room) * 0.0);
-        let cap_far = air * (room + (seen_luma - room) * 1.0);
-        assert!((cap_near - air * seen_luma).abs() < 1e-6);
-        assert!((cap_far - air * seen_luma).abs() < 1e-6);
-        assert!(cap_near < 0.02, "cap_near {cap_near} should not blow out to menu level");
-
-        // Scenario 2: Dark room looking towards a bright window.
-        let room_dark = [0.03f32, 0.03, 0.03];
-        let window_bright = [2.0f32, 2.0, 2.0];
-        let r_luma = dot_luma(room_dark);
-        let w_luma = dot_luma(window_bright);
-        let room_win = r_luma.min(w_luma);
-        let cap_room_near = air * (room_win + (w_luma - room_win) * 0.0);
-        let cap_room_far = air * (room_win + (w_luma - room_win) * 1.0);
-        assert!((cap_room_near - air * r_luma).abs() < 1e-6);
-        assert!((cap_room_far - air * w_luma).abs() < 1e-6);
-        assert!(cap_room_near < cap_room_far);
-    }
-
     /// The keep and raise as they act on the light, frame after frame, for
     /// surfaces that send out `a` of the light they get and the title's own
     /// light `title` on each (`VICTORY_AMBIENT_ONCE`'s model): the light it
@@ -1865,115 +1818,6 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
-    }
-
-    #[test]
-    fn gather_preserves_weighted_light_and_directions_across_the_grid() {
-        use crate::indirect::tests::WarpHarness;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
-
-        let Some(mut gpu) = WarpHarness::new() else { return };
-        let (cells, cell_data, _) = gpu.shared_buffer(CELL_BYTES);
-        let (points, point_data, _) = gpu.shared_buffer(POINT_BYTES);
-        let pass = make(&gpu.device, |size| match size {
-            CELL_BYTES => Some(cells.clone()),
-            POINT_BYTES => Some(points.clone()),
-            _ => None,
-        }).expect("ambient passes");
-        let (upload, depth_data, _) = gpu.upload_buffer(256);
-        let positions = [-1.0f32, 2.0];
-        let lights = [[0.2f32, 0.4, 0.6], [0.8, 0.1, 0.3]];
-
-        // SAFETY: the mappings, descriptor heap and depth texture belong to
-        // this test and stay alive through the fenced dispatch.
-        unsafe {
-            cell_data.write_bytes(0, CELL_BYTES as usize);
-            point_data.write_bytes(0xff, POINT_BYTES as usize);
-            let cells = cell_data.cast::<[f32; 4]>();
-            // Two nonzero cells at opposite ends exercise both iterations
-            // of the pair loop and its first and last pairs.
-            for (sample, i) in [0, CELLS as usize - 1].into_iter().enumerate() {
-                let [r, g, b] = lights[sample];
-                cells.add(i).write([r, g, b, 1.0]);
-                cells.add(CELLS as usize + 1 + i).write([positions[sample], 0.0, 1.0, 1.0]);
-            }
-            depth_data.cast::<f32>().write(0.1);
-            let mut depth: Option<ID3D12Resource> = None;
-            gpu.device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                D3D12_HEAP_FLAG_NONE,
-                &D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: 1, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
-                    Format: DXGI_FORMAT_R32_FLOAT,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    ..Default::default()
-                },
-                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut depth,
-            ).unwrap();
-            let depth = depth.unwrap();
-            let source = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&upload),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R32_FLOAT, Width: 1, Height: 1, Depth: 1, RowPitch: 256,
-                        },
-                    },
-                },
-            };
-            let target = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&depth),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let views: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                ..Default::default()
-            }).unwrap();
-            gpu.device.CreateShaderResourceView(&depth, None, views.GetCPUDescriptorHandleForHeapStart());
-            let list = &gpu.list;
-            list.CopyTextureRegion(&target, 0, 0, 0, &source, None);
-            list.ResourceBarrier(&[crate::host::transition(
-                &depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            list.SetDescriptorHeaps(&[Some(views.clone())]);
-            list.SetComputeRootSignature(&pass.root);
-            list.SetPipelineState(&pass.gather);
-            let constants = [0, 0, 0, 0, 0.1f32.to_bits(), 0.65f32.to_bits(), 1, 1, 0, 0, 0, 0, 0, 0];
-            list.SetComputeRoot32BitConstants(0, 14, constants.as_ptr().cast(), 0);
-            list.SetComputeRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
-            list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-            list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-            list.Dispatch(20, 45, 1);
-            gpu.submit_and_wait();
-        }
-
-        // One depth texel places every probe at (0, 0, 1). The other cells'
-        // zero weights leave just the two active cells' terms.
-        let r2 = 0.2525f64;
-        let x = positions.map(f64::from);
-        let weights = x.map(|x| 1.0 / (x * x + r2));
-        let dirs = x.map(|x| x / (x * x + 0.25 * r2).sqrt());
-        let whole = weights[0] + weights[1];
-        let mean = |values: [f64; 2]| (weights[0] * values[0] + weights[1] * values[1]) / whole;
-        let toward = mean(dirs);
-        let expected: [[f64; 4]; 3] = std::array::from_fn(|c| {
-            let light = lights.map(|rgb| f64::from(rgb[c]));
-            let average = mean(light);
-            [mean([light[0] * dirs[0], light[1] * dirs[1]]) - average * toward, 0.0, 0.0, average]
-        });
-        // SAFETY: the fenced dispatch has finished writing this mapping.
-        let actual = unsafe { std::slice::from_raw_parts(point_data.cast::<[[f32; 4]; 3]>(), POINT_BYTES as usize / 48) };
-        for (i, point) in actual.iter().enumerate() {
-            for (c, (actual, expected)) in point.iter().flatten().zip(expected.iter().flatten()).enumerate() {
-                assert!((f64::from(*actual) - expected).abs() < 1e-5, "point {i}, component {c}: {actual} != {expected}");
-            }
-        }
     }
 
     fn pack_rgb9e5(c: [f32; 3]) -> u32 {

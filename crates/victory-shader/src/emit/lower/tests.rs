@@ -5,7 +5,7 @@ use crate::native::{
 };
 use crate::{io, ir, resource, spill, structure};
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
 thread_local! {
     pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
@@ -384,7 +384,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
 
 /// Lowers a compute program with the root parameters `layout` (in user
 /// SGPRs from s0 on) and the used resources `used`.
-fn lower_with(
+pub(super) fn lower_with(
     words: &[u32],
     layout: Vec<RootParam>,
     used: Vec<UsedResource>,
@@ -1107,7 +1107,7 @@ fn an_indexed_read_through_a_constant_buffer_record_keeps_the_sixteen_byte_rows(
 }
 
 /// Tables of 2D textures at s0 and samplers at s1.
-fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
+pub(super) fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let range = |kind, user_data, slot| UsedResource {
         kind,
         root: RootType::Table,
@@ -1694,7 +1694,7 @@ fn divergent_broadcast_quad_read_is_guarded() {
         mesh_stride: 0,
     };
     let bad = std::collections::HashMap::new();
-    let mut l = Lower::new(&parts, &bad, false);
+    let mut l = Lower::new(&parts, &bad);
     let ballot = "dx.op.waveActiveBallot";
 
     // In a block every lane runs, the lane a broadcast reads runs there too, so it stays
@@ -1738,4 +1738,76 @@ fn folding_is_put_back_when_the_translation_under_it_panics() {
     let panicked = std::panic::catch_unwind(|| with_folded(|| panic!("a folded translation that panics")));
     assert!(panicked.is_err());
     assert!(!FOLDED.get(), "folding stayed on for the programs after");
+}
+
+#[test]
+fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
+    use super::Lower;
+    use crate::emit::bitcode::pred;
+
+    let words = [0x7E02_0281, S_ENDPGM];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+
+    let sample = l.s.m.f32(1.5f32.to_bits());
+    let zero = l.s.m.f32(0);
+    let max = l.s.m.f32(super::HDR_MAX.to_bits());
+
+    let preds_before = l.s.m.cmp_preds().len();
+    let scrubbed = l.scrub_nan_value(sample);
+    let scrub_preds = &l.s.m.cmp_preds()[preds_before..];
+    assert!(
+        !scrub_preds.contains(&pred::UGE),
+        "scrub_nan must not rely on FP fcmp uge (fast-math foldable)"
+    );
+    assert!(
+        scrub_preds.contains(&pred::IUGE),
+        "scrub_nan must compare masked exponent bits via integer IUGE"
+    );
+    assert!(
+        matches!(l.s.m.select_operands(scrubbed), Some((_, t, f)) if t == zero && f == sample),
+        "scrub_nan must select 0.0 on NaN/Inf"
+    );
+
+    let preds_before_clamp = l.s.m.cmp_preds().len();
+    let clamped = l.clamp_hdr_value(sample);
+    let clamp_preds = &l.s.m.cmp_preds()[preds_before_clamp..];
+    assert!(
+        clamp_preds.contains(&pred::IUGT),
+        "clamp_hdr must detect NaN via bitwise IUGT"
+    );
+    assert!(
+        matches!(l.s.m.select_operands(clamped), Some((_, t, _)) if t == zero && t != max),
+        "clamp_hdr must replace NaN with 0.0, not +65024.0"
+    );
 }

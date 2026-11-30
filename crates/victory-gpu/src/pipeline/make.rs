@@ -79,10 +79,8 @@ pub(crate) struct Pending {
     /// How many times its compile was put off for the PC's memory: from
     /// [`STARVED_AFTER`] on it is held to the starved floor.
     put_off: AtomicU32,
-    /// How many times this pipeline was put off because the host refused it
-    /// for want of memory ([`OUT_OF_MEMORY_RETRIES`]): after that many, the
-    /// refusal is recorded for the run as any other is.
-    oom_retries: AtomicU32,
+    /// This key exhausted memory inside D3D; its rebuilds share a rate limit.
+    driver_oom: AtomicBool,
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
@@ -90,72 +88,6 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
-    /// Its build went past the library to the driver's compiler
-    /// ([`compile_begins`]): a draw waits no more ([`waits_compiles`]).
-    compiling: AtomicBool,
-    /// When the last of those began (`host::now_ms`), for [`compile_grace`].
-    compile_at: AtomicU64,
-    /// A thread of its own makes it for a dispatch ([`hurry`]).
-    hurried: AtomicBool,
-}
-
-/// Whether a draw keeps waiting for a pipeline the driver is compiling
-/// (`VICTORY_PIPELINE_WAIT_COMPILES=1`; off by default). A load from the
-/// pipeline library takes about 11 ms; a driver compile took 580 to 720 ms
-/// on average (an RTX 4090): the frame's half second of waiting rarely
-/// got it, and its draws were dropped all the same after a frame of about
-/// 500 ms, often two in a row. Those were the hard stutters while driving
-/// into streets not met before. Off, a draw waits through the translation
-/// and the library's load as before and stops waiting when the compile
-/// begins; its draws are dropped until a worker has made it, as they were
-/// past the budget. Passes over the screen and dispatches wait
-/// [`compile_grace`] into the compile; on, all wait as before (compute ones
-/// made on the asking thread).
-fn waits_compiles() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_COMPILES").is_some_and(|v| v == "1"))
-}
-
-thread_local! {
-    /// The pending pipeline this thread is building ([`Pending::make_with`]).
-    static BUILDING: std::cell::Cell<*const Pending> = const { std::cell::Cell::new(std::ptr::null()) };
-}
-
-/// Clears [`BUILDING`] when a build ends, a panicking one too.
-struct Building;
-
-impl Building {
-    fn begin(p: &Pending) -> Building {
-        BUILDING.with(|b| b.set(p));
-        Building
-    }
-}
-
-impl Drop for Building {
-    fn drop(&mut self) {
-        BUILDING.with(|b| b.set(std::ptr::null()));
-    }
-}
-
-/// The library did not have the pipeline this thread is building, and the
-/// driver compiles it now, or one of its shaders is translated afresh (not
-/// from the translations on disk): draws waiting for it are woken
-/// ([`waits_compiles`]); passes over the screen and dispatches wait out
-/// [`compile_grace`] from now at most.
-pub(crate) fn compile_begins() {
-    let p = BUILDING.with(|b| b.get());
-    if p.is_null() {
-        return;
-    }
-    // SAFETY: set by `make_with` on this thread for the time of its build,
-    // which is under way: the pending pipeline it borrows is alive.
-    let p = unsafe { &*p };
-    p.compile_at.store(crate::host::now_ms(), Ordering::SeqCst);
-    if !p.compiling.swap(true, Ordering::SeqCst) && p.waiters.load(Ordering::SeqCst) > 0 {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -257,8 +189,10 @@ impl DeadRtPolicy {
     fn current() -> Self {
         static POLICY: OnceLock<DeadRtPolicy> = OnceLock::new();
         *POLICY.get_or_init(|| {
+            // (hardware ray tracing, `VICTORY_HW_RT`, has real structures too)
+            let hw = crate::hwrt::requested().then(|| std::ffi::OsString::from("1"));
             let policy = Self::from_env(
-                std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+                hw.as_deref().or(std::env::var_os("VICTORY_BVH_BUILDER").as_deref()),
                 std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
             );
@@ -350,7 +284,8 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            || crate::hwrt::requested();
         if builder {
             return false;
         }
@@ -457,9 +392,6 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
-            compiling: AtomicBool::new(false),
-            compile_at: AtomicU64::new(0),
-            hurried: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -468,7 +400,7 @@ impl Pending {
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
             put_off: AtomicU32::new(0),
-            oom_retries: AtomicU32::new(0),
+            driver_oom: AtomicBool::new(false),
         }
     }
 
@@ -479,32 +411,43 @@ impl Pending {
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {
-        (self.screen || self.character) && screens_first()
+        (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
     }
 
     fn make(&self) {
-        self.make_with(|| {
+        self.make_with(|driver_oom| {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
     }
 
-    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+    fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
-            if self.made.get().is_none() {
+            if self.made.get().is_none() && self.retry_blocked() {
+                // A queued worker or synchronous caller may arrive after another
+                // has deferred this same object. Release the queue entry as well.
+                let _ = self.queue_state.compare_exchange(MAKING, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed);
+            } else if self.made.get().is_none() {
+                let mut driver_oom = false;
                 crate::memguard::take_deferred();
-                crate::pipeline::refused::take_out_of_memory();
                 // Put off again and again while draws still ask for it: held
                 // to the starved floor ([`crate::memguard::starved_compile`]).
                 let starved = self.put_off.load(Ordering::Relaxed) >= STARVED_AFTER;
-                let _building = Building::begin(self);
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| crate::memguard::starved_compile(starved, build))) {
-                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
+                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| {
+                    crate::memguard::starved_compile(starved, || build(&mut driver_oom))
+                })) {
+                    Ok(pipeline) => {
+                        let guarded = crate::memguard::take_deferred();
+                        if driver_oom && pipeline.is_none() {
+                            self.driver_oom.store(true, Ordering::Relaxed);
+                        }
+                        (pipeline, guarded || driver_oom)
+                    }
                     Err(_) => {
                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
                         crate::memguard::take_deferred();
@@ -512,18 +455,8 @@ impl Pending {
                     }
                 };
                 let made = built.is_some();
-                // The host refused it only for want of memory: the pipeline is not
-                // refused for the run, it is asked for again after the same wait the
-                // memory guard's own deferrals use. A handful of tries, then it is
-                // recorded as any other refusal, so a card that is really full does
-                // not retry for ever.
-                let out_of_memory = crate::pipeline::refused::take_out_of_memory();
-                let tries = self.oom_retries.load(Ordering::Relaxed);
-                if retry_after_refusal(built.is_none(), deferred, out_of_memory, tries) {
-                    self.oom_retries.store(tries + 1, Ordering::Relaxed);
-                    self.defer_after_out_of_memory();
-                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
-                    self.defer();
+                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                    self.defer(driver_oom);
                 } else if starved && made {
                     tracing::info!(
                         shaders = ?self.shaders,
@@ -547,25 +480,21 @@ const RETRY_AFTER_MS: u64 = 1000;
 /// draw that asks): starved, held to the lower floor.
 const STARVED_AFTER: u32 = 3;
 
-/// How many times a pipeline the host refused for want of memory is asked for
-/// again before the refusal is recorded for the run. Three covers a streaming
-/// burst of a few seconds without turning a card that is really full into a
-/// compile loop.
-const OUT_OF_MEMORY_RETRIES: u32 = 3;
+/// Across the process, at most four new attempts per second on keys previously
+/// refused by D3D for memory. New keys and cache hits do not need a retry slot.
+const DRIVER_RETRY_INTERVAL_MS: u64 = 250;
+static NEXT_DRIVER_RETRY: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a build that gave nothing is asked for again rather than recorded as
-/// refused for the run: the host refused it for want of memory (`out_of_memory`),
-/// the memory guard did not itself put the compile off (`deferred`, which
-/// [`settle`] already leaves unrecorded), and this pipeline has not used up its
-/// tries.
-fn retry_after_refusal(built_nothing: bool, deferred: bool, out_of_memory: bool, tries: u32) -> bool {
-    built_nothing && !deferred && out_of_memory && tries < OUT_OF_MEMORY_RETRIES
+fn reserve_driver_retry(next: &AtomicU64, now: u64) -> bool {
+    let at = next.load(Ordering::Relaxed);
+    now >= at && next.compare_exchange(at, now.saturating_add(DRIVER_RETRY_INTERVAL_MS),
+                                       Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
 /// Records what a build gave in `slot`, once: true if it was recorded. A build
 /// that gave nothing because the memory guard put off its compile (`deferred`)
 /// is not recorded: the pipeline is not refused, only not made yet, and the
-/// next ask makes it. (A refusal of the host's own is recorded for the run.)
+/// next ask makes it. (Other refusals are recorded for the run.)
 fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
     if deferred && built.is_none() {
         return false;
@@ -578,43 +507,45 @@ impl Pending {
     /// tried again.
     fn retry_waits(&self) -> bool {
         let at = self.retry_at.load(Ordering::Relaxed);
-        at != 0 && crate::host::now_ms() < at
+        if at == 0 {
+            return false;
+        }
+        let now = crate::host::now_ms();
+        now < at || (self.driver_oom.load(Ordering::Relaxed) && now < NEXT_DRIVER_RETRY.load(Ordering::Relaxed))
+    }
+
+    /// Called under this pipeline's build lock, so duplicate worker/draw asks
+    /// cannot bypass its pause or spend a second global retry token.
+    fn retry_blocked(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        if at == 0 {
+            return false;
+        }
+        let now = crate::host::now_ms();
+        now < at || (self.driver_oom.load(Ordering::Relaxed) && !reserve_driver_retry(&NEXT_DRIVER_RETRY, now))
     }
 
     /// The build was put off for the PC's low memory: queued again by the next
     /// ask after [`RETRY_AFTER_MS`], not recorded as refused.
-    fn defer(&self) {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    fn defer(&self, driver_oom: bool) {
+        static GUARD: AtomicU64 = AtomicU64::new(0);
+        static DRIVER: AtomicU64 = AtomicU64::new(0);
+        let (counter, reason) = if driver_oom {
+            (&DRIVER, "D3D12 returned E_OUTOFMEMORY")
+        } else {
+            (&GUARD, "memory guard")
+        };
+        let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n.is_power_of_two() {
             tracing::warn!(
                 shaders = ?self.shaders,
-                so_far = n,
-                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+                so_far = n, reason,
+                "host pipeline not made: {reason}; it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
         self.put_off.fetch_add(1, Ordering::Relaxed);
         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-    }
-
-    /// The host refused the compile for want of memory: queued again by the next
-    /// ask after [`RETRY_AFTER_MS`], and not recorded as refused unless that many
-    /// tries have been made ([`OUT_OF_MEMORY_RETRIES`]).
-    fn defer_after_out_of_memory(&self) {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == 1 || n.is_power_of_two() {
-            tracing::warn!(
-                shaders = ?self.shaders,
-                so_far = n,
-                tries = self.oom_retries.load(Ordering::Relaxed),
-                "host pipeline refused for want of memory: it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
-            );
-        }
-        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
-        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-        self.hurried.store(false, Ordering::Relaxed);
     }
 }
 
@@ -694,6 +625,20 @@ fn character_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CHARACTER_WAIT").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_PIPELINE_WAIT_ALL` (on; `0` off): every draw waits for its
+/// pipeline as passes over the screen do ([`screen_budget`], 10 s a frame),
+/// instead of being dropped once the frame's half second of budget is spent.
+/// Dropped, a draw is missing from the picture until a worker has made its
+/// pipeline: whole stands of trees went from the islands for about a second
+/// and came back (user's clip, 2026-11-30), as bodies did before
+/// [`character_wait`]. A hitch once (the library has the pipeline the next
+/// run) against a picture with things missing. While it is on, waits stop
+/// once a frame is held 20 s ([`held_limit`]), under the title's 30 s watchdog.
+fn wait_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ALL").is_none_or(|v| v != "0"))
+}
+
 /// Skinned pipelines seen ([`character_wait`]).
 static CHARACTERS: AtomicU64 = AtomicU64::new(0);
 
@@ -745,19 +690,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // until its pause is over.)
         if !p.retry_waits() {
             if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+                // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
-                if waits_compiles() {
-                    // Made here, or waited for while a worker makes it.
-                    p.make();
-                } else {
-                    // Made at once by a thread of its own, and waited for
-                    // until it is made, or [`compile_grace`] into a compile.
-                    hurry(p);
-                    wait_loop(p, compute_left(frame), Some(compile_grace()));
-                    if p.made.get().is_none() {
-                        dropped(p, frame);
-                    }
-                }
+                p.make();
                 compute_spent(frame, began.elapsed());
             } else {
                 let frame = crate::frame::current();
@@ -897,60 +832,8 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
 /// when its frames stop that long (the access violation at
 /// `+0x23cf683`, #1031, #1428).
 fn compute_room(frame: u64) -> bool {
-    !compute_left(frame).is_zero()
-}
-
-/// What is left of frame `frame`'s [`compute_waits_most`].
-fn compute_left(frame: u64) -> Duration {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    time_for_frame(&mut spent, frame).map_or(Duration::ZERO, |time| compute_waits_most().saturating_sub(*time))
-}
-
-/// `VICTORY_PIPELINE_COMPILE_GRACE_MS` (default 50): how long a pass over the
-/// screen or a dispatch still waits for its pipeline once the build has gone
-/// to the driver's compiler or translates a shader afresh
-/// ([`compile_begins`]), counted from then. A pipeline the driver keeps in
-/// its cache on disk (`victory warm --waited`) comes within it; a compile of
-/// its own does not, and the frame goes on without it. Waiting for those
-/// froze the game for 3 to 11 s at a time on an RTX 4090: compute pipelines made
-/// on the title's own thread (8.5 s in the driver for one of them), and a
-/// pass over the screen waited its whole 10 s.
-fn compile_grace() -> Duration {
-    static GRACE: OnceLock<Duration> = OnceLock::new();
-    *GRACE.get_or_init(|| {
-        let ms = std::env::var("VICTORY_PIPELINE_COMPILE_GRACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
-        Duration::from_millis(ms)
-    })
-}
-
-/// Threads of their own making a compute pipeline a dispatch asked for
-/// ([`hurry`]), and how many may at once.
-static HURRYING: AtomicU64 = AtomicU64::new(0);
-const HURRY_MOST: u64 = 4;
-
-/// A dispatch asks for a compute pipeline no worker has taken yet: it is made
-/// at once on a thread of its own, at the title's priority, as the title's own
-/// thread made it before (which no longer does, so that a compile cannot hold
-/// it), instead of after the workers' queue. A worker that takes it meanwhile
-/// waits for that build and finds it made.
-fn hurry(p: &Arc<Pending>) {
-    if p.made.get().is_some() || p.maker.load(Ordering::SeqCst) != 0 || p.hurried.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if HURRYING.fetch_add(1, Ordering::SeqCst) >= HURRY_MOST {
-        HURRYING.fetch_sub(1, Ordering::SeqCst);
-        p.hurried.store(false, Ordering::SeqCst);
-        return;
-    }
-    let q = p.clone();
-    let spawned = std::thread::Builder::new().name("victory-pipeline-asked".into()).spawn(move || {
-        q.make();
-        HURRYING.fetch_sub(1, Ordering::SeqCst);
-    });
-    if spawned.is_err() {
-        HURRYING.fetch_sub(1, Ordering::SeqCst);
-        p.hurried.store(false, Ordering::SeqCst);
-    }
+    time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
@@ -1154,11 +1037,12 @@ pub(crate) fn presented() {
 fn held_limit() -> Option<Duration> {
     static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let millis = std::env::var("VICTORY_HELD_FRAME_MS")
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
+        // With every draw waiting ([`wait_all`]): 20 s unless set.
+        let millis = match std::env::var("VICTORY_HELD_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(ms) => ms,
+            None if wait_all() => 20_000,
+            None => return None,
+        };
         tracing::info!(millis, "pipeline waits stop once a frame is held this long");
         (millis > 0).then(|| Duration::from_millis(millis))
     })
@@ -1208,6 +1092,27 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// Waits for a build or a memory deferral. Returns whether the budget ran out.
+fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // A driver-retry worker can release its claim because another key took the
+    // shared slot. The cooldown can expire before the waiter runs again;
+    // only a future demand can queue another attempt.
+    while p.made.get().is_none()
+        && !p.retry_waits()
+        && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
+    {
+        let rest = budget.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            return true;
+        }
+        let _span = crate::timeline::span("wait for demanded pipeline");
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    false
+}
+
 /// The time a draw may wait, reserving it while the draw waits when the
 /// frame's budget is shared between recording threads.
 fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room: Option<Duration>, shared: bool) -> Duration {
@@ -1223,18 +1128,6 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
-        return;
-    }
-    // A draw does not wait for the driver's compile ([`waits_compiles`]); a
-    // pass over the screen only [`compile_grace`] into it.
-    let grace = if waits_compiles() {
-        None
-    } else if screen {
-        Some(compile_grace())
-    } else {
-        Some(Duration::ZERO)
-    };
-    if grace.is_some_and(|g| compile_over(p, g)) || p.retry_waits() {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };
@@ -1262,9 +1155,18 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    wait_loop(p, left, grace);
+    // A draw waits: the worker making it runs at the title's priority
+    // meanwhile ([`boost`]).
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
+    let timed_out = wait_for_pipeline(p, started, left);
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
     let waited = started.elapsed().min(left);
     if screen
+        && timed_out
         && screen_wait_once()
         && p.made.get().is_none()
         && !p.ran_out.swap(true, Ordering::Relaxed)
@@ -1305,54 +1207,6 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
-}
-
-/// Whether `p`'s build went to the compiler (or translates afresh) at least
-/// `grace` ago ([`compile_begins`]).
-fn compile_over(p: &Pending, grace: Duration) -> bool {
-    p.compiling.load(Ordering::SeqCst)
-        && crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst)) >= grace.as_millis() as u64
-}
-
-/// Waits up to `left` for `p` to be made; once its build has gone to the
-/// compiler, until `grace` from then at most (`None`: until it is made).
-/// Never past a build put off for the PC's memory ([`Pending::defer`]):
-/// nothing makes it until a later frame asks for it again, and the thread
-/// that would ask is this one. A pass over the screen slept out its whole
-/// 10 s for one put off 6 ms into its wait, then was made in 18 ms by the
-/// next frame's ask.
-fn wait_loop(p: &Pending, left: Duration, grace: Option<Duration>) {
-    let started = Instant::now();
-    // A draw waits: the worker making it runs at the title's priority
-    // meanwhile ([`boost`]).
-    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
-        boost(p, true);
-    }
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        if p.retry_waits() {
-            break;
-        }
-        let mut rest = left.saturating_sub(started.elapsed());
-        // (`compile_begins` sets it, then looks for waiters: SeqCst on both
-        // sides, so either this sees it or that sees this waiter and wakes it.)
-        if let Some(grace) = grace
-            && p.compiling.load(Ordering::SeqCst)
-        {
-            let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
-            rest = rest.min(grace.saturating_sub(Duration::from_millis(since)));
-        }
-        if rest.is_zero() {
-            break;
-        }
-        let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
-    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
-        boost(p, false);
-    }
 }
 
 /// The formats a draw with `p` draws into.
@@ -1574,7 +1428,7 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         self.pop_in(screens_only, false, slow_limit)
     }
@@ -1854,10 +1708,12 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. Hosts with at most
-/// 32 GiB use at most eight; hosts with at most 16 GiB use at most four to
-/// bound cold pipeline-compilation memory on tight hosts.
-/// They run below the title's own threads, and a cold cache queues hundreds at once.
+/// 64), else three quarters of the logical processors, 2 to 24. Hosts with at
+/// most 32 GiB use at most eight; hosts with at most 16 GiB use at most four to
+/// bound cold pipeline-compilation memory on tight hosts. They run below the
+/// title's own threads, and a cold cache queues hundreds at once. The driver
+/// compiles each pipeline on one thread, so after a translator change thousands
+/// of compute pipelines wait on the workers.
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     worker_count_for(asked, processors, false, false)
 }
@@ -1867,7 +1723,7 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool, 
         Some(n) => n.clamp(1, 64),
         None if tight_ram => (processors / 4).clamp(2, 4),
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
-        None => (processors * 2 / 3).clamp(2, 16),
+        None => (processors * 3 / 4).clamp(2, 24),
     }
 }
 
@@ -2158,8 +2014,9 @@ mod tests {
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
+        assert_eq!(worker_count(None, 24), 18);
+        assert_eq!(worker_count(None, 32), 24);
+        assert_eq!(worker_count(None, 64), 24);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
         assert_eq!(worker_count_for(None, 8, true, false), 6);
@@ -2194,6 +2051,30 @@ mod tests {
         assert_eq!(own.get(), Some(&None));
     }
 
+    #[test]
+    fn a_deferred_compile_exits_the_wait_without_a_timeout() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(wait_for_pipeline(&p, Instant::now(), Duration::ZERO));
+        std::thread::scope(|threads| {
+            let (starting, started) = std::sync::mpsc::channel();
+            let (result, finished) = std::sync::mpsc::channel();
+            let pipeline = &p;
+            threads.spawn(move || {
+                starting.send(()).unwrap();
+                let timed_out = wait_for_pipeline(pipeline, Instant::now(), Duration::from_secs(5));
+                result.send(timed_out).unwrap();
+            });
+            started.recv().unwrap();
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
+            p.retry_at.store(u64::MAX, Ordering::Relaxed);
+            done.notify_all();
+            drop(_held);
+            assert!(!finished.recv_timeout(Duration::from_secs(2)).expect("waiter left on deferral"));
+            assert!(p.made.get().is_none());
+        });
+    }
+
     /// The same through [`Pending::make_with`]: the first build is put off for
     /// memory and leaves the pipeline unmade and unqueued, paused; after the
     /// pause the next build is made and recorded.
@@ -2201,7 +2082,7 @@ mod tests {
     fn a_pipeline_whose_compile_was_put_off_for_memory_is_made_later() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        p.make_with(|| {
+        p.make_with(|_| {
             // What the gate does on this thread when it will not start a compile.
             let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
             crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
@@ -2221,7 +2102,7 @@ mod tests {
         p.retry_at.store(0, Ordering::Relaxed);
         assert!(!p.retry_waits());
         let mut ran = false;
-        p.make_with(|| {
+        p.make_with(|_| {
             ran = true;
             None
         });
@@ -2239,7 +2120,7 @@ mod tests {
         for _ in 0..STARVED_AFTER {
             p.queue_state.store(MAKING, Ordering::Relaxed);
             p.retry_at.store(0, Ordering::Relaxed);
-            p.make_with(|| {
+            p.make_with(|_| {
                 assert_eq!(crate::memguard::floors_now().commit, ordinary, "not starved yet");
                 crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
                 None
@@ -2249,7 +2130,7 @@ mod tests {
         let mut floor = u64::MAX;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.retry_at.store(0, Ordering::Relaxed);
-        p.make_with(|| {
+        p.make_with(|_| {
             floor = crate::memguard::floors_now().commit;
             None
         });
@@ -2267,7 +2148,7 @@ mod tests {
             let p = p.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(30));
-                p.make_with(|| {
+                p.make_with(|_| {
                     crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
                     None
                 });
@@ -2282,130 +2163,178 @@ mod tests {
         assert!(p.retry_waits());
         assert!(waited < Duration::from_millis(400), "the wait ended with the refusal, not with its budget: {waited:?}");
     }
+    #[test]
+    fn actual_driver_allocation_error_leaves_the_pipeline_retryable() {
+        use windows::core::Error;
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        // The driver retry rate is shared between workers. Isolate this test.
+        const CHILD: &str = "VICTORY_TEST_DRIVER_PSO_OOM";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::make::tests::actual_driver_allocation_error_leaves_the_pipeline_retryable", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        if crate::host::host().is_none() {
+            return; // No D3D12 device on this test host.
+        }
+        let oom = Error::from_hresult(E_OUTOFMEMORY);
+        assert!(!super::super::refused::failed("compute", &[], &oom, &[], None),
+                "a caller without a pending retry must see the failure");
+        let p = Pending::new(Vec::new(), None);
+        p.make_with(|driver_oom| {
+            super::super::refused::failed("compute", &[], &Error::from_hresult(E_OUTOFMEMORY), &[], Some(driver_oom));
+            None
+        });
+        assert!(p.made.get().is_none(), "driver OOM permanently poisoned this pipeline");
+        assert!(p.retry_waits());
+        p.make_with(|_| panic!("immediate worker/draw duplicate reached compilation"));
+        assert!(p.made.get().is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while p.retry_waits() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut retried = false;
+        p.make_with(|_| { retried = true; None });
+        assert!(retried, "a later demand should be allowed to enter the compiler");
+        let bad = Pending::new(Vec::new(), None);
+        bad.make_with(|driver_oom| {
+            super::super::refused::failed("mesh", &[], &Error::from_hresult(E_INVALIDARG), &[], Some(driver_oom));
+            None
+        });
+        assert!(matches!(bad.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn driver_retry_slot_is_shared_across_contending_workers() {
+        let next = AtomicU64::new(0);
+        let until = super::DRIVER_RETRY_INTERVAL_MS;
+        let granted = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| { if super::reserve_driver_retry(&next, 1000) { granted.fetch_add(1, Ordering::Relaxed); } });
+            }
+        });
+        assert_eq!(granted.load(Ordering::Relaxed), 1);
+        assert!(!super::reserve_driver_retry(&next, 1000 + until - 1));
+        assert!(super::reserve_driver_retry(&next, 1000 + until));
+    }
+
+    #[test]
+    fn an_already_admitted_builder_rechecks_after_the_first_builder_defers() {
+        let p = Pending::new(Vec::new(), None);
+        let first_holds_build_lock = std::sync::Barrier::new(2);
+        let second_saw_no_cooldown = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| p.make_with(|_| {
+                first_holds_build_lock.wait();
+                second_saw_no_cooldown.wait();
+                crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+                None
+            }));
+            first_holds_build_lock.wait();
+            assert!(!p.retry_waits());
+            second_saw_no_cooldown.wait();
+            let mut ran = false;
+            p.make_with(|_| { ran = true; None });
+            first.join().unwrap();
+            assert!(!ran, "the second caller repeated the deferred build");
+            assert!(p.made.get().is_none());
+        });
+    }
+
+    #[test]
+    fn a_queued_worker_honours_a_deferral_by_the_asking_thread() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+        // A compute dispatch queued the job, then tried it on the asking thread.
+        p.make_with(|_| {
+            crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        assert!(p.retry_waits());
+        // Keep that pause in force independent of the test runner's scheduling.
+        p.retry_at.store(u64::MAX, Ordering::Relaxed);
+        let worker = queue.pop(false, 1).expect("the original queue entry");
+        let mut attempts = 0;
+        worker.make_with(|_| { attempts += 1; None });
+        assert_eq!(attempts, 0, "a second builder ran during the cooldown");
+        assert!(p.made.get().is_none(), "the result must stay retryable");
+
+        // The stale worker claim must also be released, or future requests skip it.
+        p.retry_at.store(0, Ordering::Relaxed);
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+        queue.pop(false, 1).unwrap().make_with(|_| { attempts += 1; None });
+        assert_eq!(attempts, 1);
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn a_waiter_wakes_when_the_driver_defers_a_live_pipeline() {
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        std::thread::scope(|threads| {
+            let (starting, started) = std::sync::mpsc::channel();
+            let pending = &p;
+            let waiter = threads.spawn(move || {
+                starting.send(()).unwrap();
+                super::wait_for_pipeline(pending, Instant::now(), Duration::from_secs(2))
+            });
+            started.recv().unwrap();
+            p.make_with(|driver_oom| {
+                *driver_oom = true;
+                None
+            });
+            assert!(!waiter.join().unwrap(), "driver deferral should finish the wait before timeout");
+        });
+    }
+
+    #[test]
+    fn an_expired_global_driver_retry_with_no_worker_is_not_waited_for() {
+        // Isolate the process-wide retry limiter from other pipeline tests.
+        const CHILD: &str = "VICTORY_TEST_IDLE_DRIVER_RETRY";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::make::tests::an_expired_global_driver_retry_with_no_worker_is_not_waited_for"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let p = Pending::new(Vec::new(), None);
+        p.driver_oom.store(true, Ordering::Relaxed);
+        p.retry_at.store(1, Ordering::Relaxed);
+        while crate::host::now_ms() <= 1 {
+            std::thread::yield_now();
+        }
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        super::NEXT_DRIVER_RETRY.store(u64::MAX, Ordering::Relaxed);
+        p.make_with(|_| panic!("a worker entered during another key's retry slot"));
+        assert!(p.made.get().is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        // The caller resumes after the slot expired. No new request has queued a job.
+        super::NEXT_DRIVER_RETRY.store(0, Ordering::Relaxed);
+        assert!(!p.retry_waits());
+        assert!(!super::wait_for_pipeline(&p, Instant::now(), Duration::ZERO),
+                "an idle deferred key has no worker to wait for");
+    }
+
 
     /// A panic after a compile was put off on the thread is a failure of its
     /// own, recorded, not a pause.
     #[test]
     fn a_panicking_build_is_recorded_even_after_a_put_off_compile() {
         let p = Arc::new(Pending::new(Vec::new(), None));
-        p.make_with(|| {
+        p.make_with(|_| {
             crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
             panic!("synthetic build panic after a compile was put off")
         });
         assert!(matches!(p.made.get(), Some(None)));
         assert!(!p.retry_waits());
-    }
-
-    /// A draw waits while its pipeline is translated or loaded and stops
-    /// waiting when the driver's compile begins; a later draw does not wait
-    /// for it at all. The compile still completes the pipeline.
-    #[test]
-    fn a_draw_stops_waiting_when_the_compile_begins() {
-        if waits_compiles() {
-            return;
-        }
-        let p = Arc::new(Pending::new(Vec::new(), None));
-        assert!(!p.waits_as_screen());
-        let (go, compile) = std::sync::mpsc::channel::<()>();
-        let (finish, finished) = std::sync::mpsc::channel::<()>();
-        let builder = {
-            let p = p.clone();
-            std::thread::spawn(move || {
-                p.make_with(|| {
-                    compile.recv().unwrap();
-                    compile_begins();
-                    finished.recv().unwrap();
-                    None
-                });
-                BUILDING.with(|b| b.get()).is_null()
-            })
-        };
-        // Frames of their own: the budget is per frame, for all threads.
-        let frame = u64::MAX - 7;
-        let waiter = {
-            let p = p.clone();
-            std::thread::spawn(move || {
-                let began = Instant::now();
-                wait(&p, frame);
-                began.elapsed()
-            })
-        };
-        let began = Instant::now();
-        while p.waiters.load(Ordering::SeqCst) == 0 && began.elapsed() < Duration::from_secs(5) {
-            std::thread::yield_now();
-        }
-        assert_eq!(p.waiters.load(Ordering::SeqCst), 1, "the draw waits while the pipeline is not compiling");
-        go.send(()).unwrap();
-        let waited = waiter.join().unwrap();
-        assert!(waited < wait_budget(), "woken by the compile, not by the end of the budget ({waited:?})");
-        assert!(p.made.get().is_none(), "the compile is still running");
-        let again = Instant::now();
-        wait(&p, frame - 1);
-        assert!(again.elapsed() < Duration::from_millis(100), "a later draw does not wait for the compile");
-        finish.send(()).unwrap();
-        assert!(builder.join().unwrap(), "the build's thread forgot it");
-        assert!(matches!(p.made.get(), Some(None)), "made all the same");
-    }
-
-    /// A pass over the screen or a dispatch waits [`compile_grace`] into a
-    /// compile, not for the compile.
-    #[test]
-    fn a_wait_ends_its_grace_into_the_compile() {
-        let p = Arc::new(Pending::new(Vec::new(), None));
-        let (finish, finished) = std::sync::mpsc::channel::<()>();
-        let (begun, began) = std::sync::mpsc::channel::<()>();
-        let builder = {
-            let p = p.clone();
-            std::thread::spawn(move || {
-                p.make_with(|| {
-                    compile_begins();
-                    begun.send(()).unwrap();
-                    finished.recv().unwrap();
-                    None
-                })
-            })
-        };
-        began.recv().unwrap();
-        let grace = Duration::from_millis(50);
-        let at = Instant::now();
-        wait_loop(&p, Duration::from_secs(5), Some(grace));
-        let waited = at.elapsed();
-        assert!(waited < Duration::from_secs(1), "the grace, not the compile ({waited:?})");
-        assert!(p.made.get().is_none(), "the compile is still running");
-        assert!(compile_over(&p, Duration::ZERO));
-        let at = Instant::now();
-        wait_loop(&p, Duration::from_secs(5), Some(grace));
-        assert!(at.elapsed() < Duration::from_millis(200), "a later wait has no grace of its own");
-        finish.send(()).unwrap();
-        builder.join().unwrap();
-        assert!(matches!(p.made.get(), Some(None)), "made all the same");
-    }
-
-    /// A build put off for memory is not waited for: nothing makes it before
-    /// a later ask.
-    #[test]
-    fn a_wait_ends_when_the_build_is_put_off() {
-        let p = Arc::new(Pending::new(Vec::new(), None));
-        p.defer();
-        let at = Instant::now();
-        wait_loop(&p, Duration::from_secs(5), None);
-        assert!(at.elapsed() < Duration::from_millis(200), "returned at once");
-        assert!(p.made.get().is_none());
-    }
-
-    /// A dispatch's compute pipeline is made at once by a thread of its own,
-    /// once.
-    #[test]
-    fn a_dispatch_hurries_its_pipeline_once() {
-        let p = Arc::new(Pending::new(Vec::new(), None));
-        hurry(&p);
-        hurry(&p);
-        let at = Instant::now();
-        while p.made.get().is_none() && at.elapsed() < Duration::from_secs(5) {
-            std::thread::yield_now();
-        }
-        assert!(matches!(p.made.get(), Some(None)), "made by the hurried thread");
-        assert!(p.hurried.load(Ordering::SeqCst));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
@@ -2431,15 +2360,15 @@ mod tests {
         let failed = bad.clone();
         let next = good.clone();
         let worker = std::thread::spawn(move || {
-            failed.make_with(|| panic!("synthetic pipeline build panic"));
-            next.make_with(|| None);
+            failed.make_with(|_| panic!("synthetic pipeline build panic"));
+            next.make_with(|_| None);
         });
 
         worker.join().expect("the pipeline worker should survive");
         assert!(matches!(bad.made.get(), Some(None)));
         assert!(matches!(good.made.get(), Some(None)));
 
-        bad.make_with(|| panic!("the refused pipeline should stay complete"));
+        bad.make_with(|_| panic!("the refused pipeline should stay complete"));
         assert!(matches!(bad.made.get(), Some(None)));
     }
 
@@ -3014,28 +2943,5 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
-    }
-    #[test]
-    fn a_refusal_for_want_of_memory_is_asked_for_again_three_times() {
-        // The host refused it and the device is still there: not recorded, asked again.
-        assert!(retry_after_refusal(true, false, true, 0));
-        assert!(retry_after_refusal(true, false, true, 2));
-        // The third try is the last: after it the refusal stands for the run.
-        assert!(!retry_after_refusal(true, false, true, 3));
-        assert!(!retry_after_refusal(true, false, true, 99));
-    }
-
-    #[test]
-    fn a_refusal_of_any_other_kind_is_recorded_at_once() {
-        // A shader the device cannot make, or a refusal whose memory came from the
-        // guard's own deferral (which `settle` already leaves unrecorded): no retry.
-        assert!(!retry_after_refusal(true, false, false, 0));
-        assert!(!retry_after_refusal(true, true, true, 0));
-    }
-
-    #[test]
-    fn a_pipeline_that_was_built_is_never_retried() {
-        assert!(!retry_after_refusal(false, false, true, 0));
-        assert!(!retry_after_refusal(false, false, false, 0));
     }
 }

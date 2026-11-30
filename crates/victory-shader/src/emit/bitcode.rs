@@ -491,7 +491,6 @@ impl Module {
                     _ => return None,
                 })
             }
-            Op::Cmp(pred::EQ, a, b) => Some(u32::from(eval(*a)? == eval(*b)?)),
             Op::Select(cond, yes, no) => eval(if eval(*cond)? != 0 { *yes } else { *no }),
             Op::Extract(V::Inst(i), dword) => {
                 let Op::Call(f, args) = &self.insts[*i as usize].op else {
@@ -949,6 +948,17 @@ impl Module {
             .iter()
             .filter(|i| matches!(i.op, Op::Select(..)))
             .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_operands(&self, v: V) -> Option<(V, V, V)> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts.get(i as usize)?.op {
+            Op::Select(c, t, f) => Some((c, t, f)),
+            _ => None,
+        }
     }
 
     pub fn write(&self) -> Vec<u8> {

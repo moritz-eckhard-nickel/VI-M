@@ -121,6 +121,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -143,7 +145,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_VIEW_REACH, VIEW_REACH_ENTRIES, view_reach_entry, view_reach_on,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_PRIVATE, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_UNORDERED, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     USER_TITLE_VIEWS, constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -169,6 +171,15 @@ pub fn loop_limit() -> u32 {
         } else {
             lower::LOOP_LIMIT
         }
+    })
+}
+
+/// Linear highlight knee for the measured small-particle material, off by default.
+pub fn particle_knee() -> Option<f32> {
+    static KNEE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *KNEE.get_or_init(|| {
+        std::env::var("VICTORY_PARTICLE_KNEE").ok()?.parse::<f32>().ok()
+            .filter(|value| (0.0001..=1.0).contains(value))
     })
 }
 
@@ -286,6 +297,88 @@ pub fn group_sync() -> u8 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// (`lower/rayquery.rs`); a loop that is not keeps the software traversal
+/// (`intersect.rs`). The host builds the acceleration structures from the
+/// title's `XboxBvhBuilder` calls (`victory-gpu` `hwrt.rs`) and reads this
+/// same variable (`victory_gpu::hwrt::requested`). Not with
+/// `VICTORY_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
+/// the translation: the shader cache keys on it. (Ported from
+/// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
+/// 85b0b11b, ecc49d5b and 72f8316a.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic, #3706; unset or any other value: the
+/// loops are lifted as before): with [`hw_rt`], no traversal loop is lifted
+/// to `RayQuery`, so every ray takes the software walk's forced miss
+/// ([`bvh_miss`]), while the host keeps everything else of the hardware path
+/// (the HLE builder, bottom/top level builds and refits, the instances'
+/// remap, the index/vertex copies). It tells a device removal in the
+/// structure building from one in the lifted traversal. The loops are still
+/// found and counted (`lifted 0 of N`, reason `VICTORY_HW_RT_LIFT=0`). Part of
+/// the translation: the shader cache keys on it when set to 0.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`). The host binds
+    /// there the host structure of the console structure whose address is in
+    /// the buffer descriptor at dword `table_dword` of the table of root
+    /// parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
@@ -330,7 +423,10 @@ pub fn bvh_no_hit() -> bool {
 
 /// Whether a ray's node test misses every node: `VICTORY_BVH_MISS=1`, and the
 /// title's structure builder off (`VICTORY_BVH_BUILDER=1`, the F1 menu's ray
-/// tracing: then the structures are real and the walk is the title's).
+/// tracing: then the structures are real and the walk is the title's); and
+/// always with hardware ray tracing ([`hw_rt`], `VICTORY_HW_RT=1`), whose
+/// loops left unlifted would otherwise walk console structures that are never
+/// written.
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does), and on this, not on the switch's value alone, which stays what it
 /// was when the builder is turned on.
@@ -610,6 +706,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
+    /// without any).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -901,24 +1000,16 @@ fn emit_strict(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // Two console lanes per host lane (`crate::fold`), exact wherever the rewrite
-        // covers the program (`VICTORY_WAVE_FOLDED=0`: not).
-        if crate::fold::enabled() && fold_named(c) {
+        let try_fold = || {
             let r = folded(c, native, why);
-            match r {
-                Ok(shader) => {
-                    if why {
-                        eprintln!("WAVE64-RETRY folded: wave Some(32)");
-                    }
-                    return Ok(shader);
-                }
-                Err(e) => {
-                    if why {
-                        eprintln!("WAVE64-RETRY folded: {e}");
-                    }
+            if why {
+                match &r {
+                    Ok(_) => eprintln!("WAVE64-RETRY folded: wave Some(32)"),
+                    Err(e) => eprintln!("WAVE64-RETRY folded: {e}"),
                 }
             }
-        }
+            r
+        };
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -1053,6 +1144,7 @@ fn emit_strict(
             && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
+            && !lower::wide_fallback_skipped()
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
@@ -1100,6 +1192,15 @@ fn emit_strict(
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
+                }
+                // Two console lanes per host lane (`crate::fold`) before `widen`:
+                // exact 64-lane semantics without wave-wide barrier transformations
+                // that break reflections/screen-probe passes (`WIDE_SKIP_DEFAULT`),
+                // capped to 255 host VGPRs so >126-VGPR shaders do not spill to VRAM.
+                if crate::fold::enabled() && fold_named(c) && crate::fold::fits_host_regs(native.vgprs)
+                    && let Ok(shader) = try_fold()
+                {
+                    return Ok(shader);
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
@@ -1201,6 +1302,11 @@ fn emit_strict(
                     return again.map(|(shader, _)| shader);
                 }
             }
+        }
+        if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
+            && let Ok(shader) = try_fold()
+        {
+            return Ok(shader);
         }
         // Folding is off by default for what it costs in card time, but a program no
         // other form takes was left untranslated and its dispatches dropped (three
@@ -1975,7 +2081,7 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower(&lower::Parts {
+    let l = lower::lower_container(&lower::Parts {
         native,
         p,
         st,
@@ -1985,7 +2091,7 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    }, c.digest)?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
@@ -2017,6 +2123,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
 }
@@ -3064,6 +3171,7 @@ mod tests {
             }
         };
         let ps = super::HostShader {
+            ray_queries: Default::default(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -3076,6 +3184,7 @@ mod tests {
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
+                ray_queries: Default::default(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -4101,6 +4210,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4242,6 +4352,7 @@ mod tests {
         let dxil = l.dxil;
         let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
         let cs = super::HostShader {
+            ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4390,6 +4501,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4549,6 +4661,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4690,6 +4803,7 @@ mod tests {
         #[cfg(windows)]
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -5134,6 +5248,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

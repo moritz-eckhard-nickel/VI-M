@@ -295,6 +295,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         write_unknown = true;
     }
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &used_written, write_unknown);
+    crate::hwrt::note_program(container, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
@@ -406,6 +407,15 @@ pub(crate) fn builder_rests(why: &'static str) {
 pub(crate) fn builder_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-ins for traced light
+/// (`crate::ambient`, `crate::mirror`) stand aside then.
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see
@@ -931,11 +941,13 @@ pub(crate) extern "system" fn create_compute_x(
 
 /// The largest part of a console pipeline that is believed (the biggest seen
 /// is 127 KiB of code).
+#[allow(dead_code)]
 const MAX_LOOSE_PART: usize = 16 << 20;
 
 /// A container holding one `ACCC` part: an `FSPX` of `entries` (kind, data), as
 /// the console compiler stores a compute program that another compiler made
 /// (`victory_shader::native::fspx_program` reads it back).
+#[allow(dead_code)]
 fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
     let mut fspx = b"FSPX".to_vec();
     fspx.extend(1u32.to_le_bytes());
@@ -975,6 +987,7 @@ fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
 ///
 /// # Safety
 /// Every pair names bytes of the title that are mapped.
+#[allow(dead_code)]
 unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
     let part = |at: usize| -> Option<&[u8]> {
         let (address, size) = (desc[at], desc[at + 1] as usize);
@@ -988,6 +1001,7 @@ unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
 /// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
 /// whose console parts come loose, not in a container. They are put into one
 /// and the pipeline goes on as any other.
+#[allow(dead_code)]
 pub(crate) extern "system" fn create_loose_compute(
     _: This,
     desc: *const [u64; 11],
@@ -1230,6 +1244,8 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     #[cfg(windows)]
+    let mut has_depth_stencil = false;
+    #[cfg(windows)]
     let event = loose_trace::begin(loose_trace::Operation::Stream);
     #[cfg(windows)]
     let mut root = 0;
@@ -1265,12 +1281,17 @@ pub(crate) extern "system" fn create_stream(
             root = loose_trace::stream_root(desc.stream, at + 8);
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
-        unsafe {
-            graphics.read(kind, desc.stream.add(at))
-        };
+        {
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            unsafe {
+                graphics.read(kind, desc.stream.add(at))
+            };
+            has_depth_stencil |= matches!(kind, 11 | 21);
+        }
         at += size;
     }
+    #[cfg(windows)]
+    graphics.apply_stream_defaults(has_depth_stencil);
     #[cfg(windows)]
     let trace = event.map(|event| loose_trace::Created::new(event, root, &shaders));
     hand_out(
@@ -1282,6 +1303,25 @@ pub(crate) extern "system" fn create_stream(
         iid,
         out,
     )
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn read_stream_graphics(stream: &[u8]) -> host::GraphicsState {
+    let desc = StreamDesc {
+        size: stream.len(),
+        stream: stream.as_ptr(),
+    };
+    let mut out = std::ptr::null();
+    assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out), object::S_OK);
+    // SAFETY: `create_stream` returned one of our `Pipeline` objects.
+    let g = unsafe { &*out.cast::<Pipeline>() }
+        .host
+        .graphics
+        .as_deref()
+        .expect("stream pipeline has graphics state")
+        .clone();
+    assert_eq!(release(out), 0);
+    g
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1340,12 +1380,6 @@ mod library;
 pub(crate) mod loose_trace;
 #[cfg(windows)]
 mod make;
-/// A shader of the pipeline this thread builds is translated afresh: what
-/// waits for that pipeline waits as for a compile (`make::compile_begins`).
-#[cfg(windows)]
-pub(crate) fn translation_begins() {
-    make::compile_begins();
-}
 #[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]

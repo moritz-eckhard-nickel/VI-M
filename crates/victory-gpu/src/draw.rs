@@ -8,7 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// äººè„¸é‡å®šä½è®¡ç®— CS_DefragHeap_ComputeRelocations çš„è°ƒåº¦ç»Ÿè®¡ã€‚
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -187,6 +187,21 @@ pub(crate) struct VertexView {
     stride: u32,
 }
 
+#[cfg(any(windows, test))]
+fn rectangle_vertex_bounds(v: VertexView, count: u32, first: u32) -> Option<(u64, u64, u32)> {
+    let stride = u64::from(v.stride);
+    let offset = u64::from(first).checked_mul(stride)?;
+    let from = v.address.checked_add(offset)?;
+    let end = (u64::from(first) + u64::from(count)).checked_mul(stride)?;
+    let src_bytes = u64::from(count / 3).checked_mul(3)?.checked_mul(stride)?;
+    from.checked_add(src_bytes)?;
+    if v.address == 0 || stride == 0 || end > u64::from(v.size) {
+        return None;
+    }
+    let dst_bytes = u32::try_from(u64::from(count / 3).checked_mul(6)?.checked_mul(stride)?).ok()?;
+    Some((from, src_bytes, dst_bytes))
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct IndexView {
@@ -274,8 +289,9 @@ fn early_budgets() -> (u64, u64) {
 }
 
 /// Whether the flights in the air are settled before a bake reads title
-/// memory on the CPU (`VICTORY_BAKE_SETTLE=0`: no). Port of trustno1 #1912:
-/// skin with colour noise like TV static at night (2026-11-28).
+/// memory on the CPU (`VICTORY_BAKE_SETTLE=0`: no).
+///
+/// 2026-11-28: skin with colour noise like TV static at night.
 fn bake_settle() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SETTLE").is_none_or(|v| v != "0"))
@@ -892,12 +908,6 @@ fn sample_mask_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_none_or(|v| v != "0"))
 }
 
-/// The draws dropped since [`take_dropped`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed).saturating_sub(DROPPED_TAKEN.load(Ordering::Relaxed))
-}
-
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
@@ -1158,6 +1168,42 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+/// The last time an exhausted texture queue asked for idle reclamation.
+static LAST_IDLE_RECLAIM: AtomicU64 = AtomicU64::new(0);
+static IDLE_RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn idle_reclaim_due(now: u64, last: u64) -> bool {
+    now.saturating_sub(last) >= 250
+}
+
+pub(crate) fn request_idle_reclaim() {
+    let now = crate::host::now_ms();
+    let last = LAST_IDLE_RECLAIM.load(Ordering::Relaxed);
+    if idle_reclaim_due(now, last)
+        && LAST_IDLE_RECLAIM
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        IDLE_RECLAIM_REQUESTED.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn take_idle_reclaim_request() -> bool {
+    IDLE_RECLAIM_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod idle_reclaim_tests {
+    use super::idle_reclaim_due;
+
+    #[test]
+    fn idle_reclaim_is_throttled_for_250_ms() {
+        assert!(!idle_reclaim_due(249, 0));
+        assert!(idle_reclaim_due(250, 0));
+        assert!(idle_reclaim_due(500, 250));
+        assert!(!idle_reclaim_due(200, 250));
+    }
+}
 
 /// Textures a pass makes from their small levels for want of room at most
 /// (`crate::resource::make_small`; 256 KiB each at most by default).
@@ -1824,16 +1870,27 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
-    let gpu = shadow.gpu(address);
-    if srv || gpu % 256 == 0 {
-        shadow.refresh(list, address, len);
-        #[cfg(feature = "diagnostics")]
-        crate::book::root(gpu, len);
-        return Some((gpu, Some(len)));
+    let (shadow, len) = if srv {
+        let shadow = crate::shadow::find(address, 1)?;
+        let len = shadow.left(address).min(limit);
+        (Some(shadow), len)
+    } else {
+        match crate::shadow::find_root_cbv(address)? {
+            crate::shadow::RootCbv::Shadow(shadow) => {
+                let len = shadow.left(address).min(crate::shadow::ROOT_CBV_LEN);
+                (Some(shadow), len)
+            }
+            crate::shadow::RootCbv::Scratch(len) => (None, len),
+        }
+    };
+    if let Some(shadow) = shadow {
+        let gpu = shadow.gpu(address);
+        if srv || gpu % 256 == 0 {
+            shadow.refresh(list, address, len);
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu, len);
+            return Some((gpu, Some(len)));
+        }
     }
     if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
         return Some((gpu, None));
@@ -2017,7 +2074,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+        let span = spans.entry(key).or_insert_with(|| {
+            crate::shadow::heap_used(shadow);
+            (shadow.clone(), *from, *to)
+        });
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }
@@ -2194,6 +2254,42 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+    }
+
+    /// Clears guest and cached host bindings within a recording, retaining
+    /// resources and descriptor-table allocations needed by previously
+    /// recorded commands.
+    pub(crate) fn clear_state(&mut self, pipeline: This) {
+        self.pipeline = pipeline as usize;
+        self.sample_mask = None;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = Default::default();
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.targets_synced = false;
+        self.topology = 0;
+        self.topology_set = false;
+        self.host_targets = None;
+        self.target_bounds = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.host_scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.window = None;
+        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2848,9 +2944,7 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return None;
-            };
+            let shadow = crate::shadow::find_any(v.address, u64::from(v.size))?;
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -3181,6 +3275,39 @@ impl State {
                                 if slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
                                     return false;
                                 }
+                            }
+                        }
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours (`VICTORY_HW_RT=1`): the host structure of the
+                        // console structure whose address is in the buffer
+                        // descriptor the title's table holds there (an empty
+                        // structure until it is built: every ray misses).
+                        // (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0.)
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
                             }
                         }
                         continue;
@@ -4064,11 +4191,12 @@ impl State {
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
-                // The flights in the air settled first (port of trustno1 #1912): with
-                // `PLACED_READS` / `PLACED_ORDER` a submission no longer waits for them, and
-                // `bake_sources` reads the title's constants and records on the CPU, which
-                // flights still in the air may be writing (skin with colour noise, black or
-                // holed arms). `VICTORY_BAKE_SETTLE=0`: not.
+                // The flights in the air settled first: with `PLACED_READS` /
+                // `PLACED_ORDER` a submission no longer waits for them, and
+                // `bake_sources` reads the title's constants and records on
+                // the CPU, which flights still in the air may be writing
+                // (colour noise on skin).
+                // `VICTORY_BAKE_SETTLE=0`: not.
                 if bake_settle() {
                     crate::host::settle_for_fence();
                 }
@@ -4303,6 +4431,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        if !room {
+            request_idle_reclaim();
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -5212,6 +5343,12 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        #[cfg(windows)]
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if crate::barstat::on() {
@@ -5737,10 +5874,21 @@ impl State {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
-            for &RootViewBinding { slot, .. } in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
+            for (&RootViewBinding { slot, .. }, is_cbv) in stage
+                .root_cbvs
+                .iter()
+                .map(|b| (b, true))
+                .chain(stage.root_srvs.iter().chain(&stage.root_uavs).map(|b| (b, false)))
+            {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
-                    let host = crate::shadow::find(*address, 1)
-                        .map(|s| (s.gpu(*address), s.left(*address)));
+                    let host = if is_cbv {
+                        match crate::shadow::find_root_cbv(*address) {
+                            Some(crate::shadow::RootCbv::Shadow(s)) => Some((s.gpu(*address), s.left(*address))),
+                            _ => None,
+                        }
+                    } else {
+                        crate::shadow::find(*address, 1).map(|s| (s.gpu(*address), s.left(*address)))
+                    };
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
                 }
             }
@@ -5970,6 +6118,7 @@ impl State {
             false
         };
         if !ran {
+            list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             dropped_why(self.pipeline);
             #[cfg(feature = "diagnostics")]
@@ -6053,7 +6202,13 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        flusher: &mut Option<crate::descriptor::host::QueueFlusher<'static>>,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -6095,7 +6250,11 @@ impl State {
         if key.is_some() {
             TESTED_DEPTH.set((depth_before.0, false));
         }
-        if let Some(mut view) = host.mirror_for_table(index, handle) {
+        if !flusher.as_ref().is_some_and(|f| f.same_host(host)) {
+            *flusher = Some(crate::descriptor::host::QueueFlusher::new(host));
+        }
+        let batch = flusher.as_mut().expect("flusher initialized");
+        if let Some((mut view, mut already_tabled)) = batch.mirror_tabled_for_table(index, handle) {
             // A slot made on a window a longer one took the place of is made
             // again on the longer one here, as the pass over the heap does
             // for the slots it looks at (`crate::shadow::grow`): the pass
@@ -6106,18 +6265,23 @@ impl State {
             // after the copy back and a refresh: a frame late.
             if host.shows_taken_over(index) {
                 host.make_again(index);
-                match host.mirror_for_table(index, handle) {
-                    Some(again) => view = again,
+                match batch.mirror_tabled_for_table(index, handle) {
+                    Some((again, tabled)) => {
+                        view = again;
+                        already_tabled = tabled;
+                    }
                     None => return,
                 }
                 crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
             }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+            if !already_tabled {
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.slot_tabled(index);
+                }
             }
             if let Some(key) = key {
                 let depth = TESTED_DEPTH.get().1;
@@ -6177,11 +6341,14 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                BINDING_WRITES.set(group.written[e]);
-                self.table_entry(list, &group.entries[e], compute);
+        {
+            let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if !selected_slot(&fresh, group.slot) {
+                    BINDING_WRITES.set(group.written[e]);
+                    self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -6626,12 +6793,18 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
+        let expanded = if rects {
+            (vertices / 3).checked_mul(6)
+        } else {
+            Some(vertices)
+        };
         let ran = if let Some(p) = ready
+            && expanded.is_some()
             && (!rects || self.rectangles(list, vertices, first))
         {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
+                (expanded.unwrap_or(0), 0)
             } else {
                 (vertices, first)
             };
@@ -6660,6 +6833,7 @@ impl State {
             false
         };
         if !ran {
+            list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             dropped_why(self.pipeline);
             #[cfg(feature = "diagnostics")]
@@ -6754,7 +6928,6 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
                 .inputs
@@ -6766,42 +6939,38 @@ impl State {
                 continue;
             }
             let v = self.vertex[slot as usize];
-            let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
-            if v.address == 0
-                || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
-            {
+            let Some((from, src_bytes, dst_bytes)) = rectangle_vertex_bounds(v, count, first)
+                .filter(|&(from, src_bytes, _)| crate::shadow::find(from, src_bytes).is_some())
+            else {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
-            }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            };
+            let Some((gpu, to)) = list.scratch(u64::from(dst_bytes)) else {
                 return false;
             };
-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
-            list.defer_host_read(from, n * 3 * stride, move || {
+            let (from, to, stride) = (from as usize, to as usize, v.stride as usize);
+            let (src_len, dst_len) = (src_bytes as usize, dst_bytes as usize);
+            list.defer_host_read(from, src_len, move || {
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
                 // the read (see `crate::watch::title_memory_reading`): while
                 // the world streams a change is under way most of the time,
                 // and this is the thread that submits.
-                let mut read = vec![0u8; n * 3 * stride];
+                let mut read = vec![0u8; src_len];
                 let held = (!crate::host::read_into(from as *const u8, &mut read)).then(crate::watch::title_memory_reading);
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded) and the scratch memory is the list's.
                 let (src, dst) = unsafe {
                     (
-                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) } else { &read[..] },
-                        std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
+                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, src_len) } else { &read[..] },
+                        std::slice::from_raw_parts_mut(to as *mut u8, dst_len),
                     )
                 };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: dst_bytes,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
@@ -6848,6 +7017,7 @@ impl State {
             false
         };
         if !ran {
+            list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             dropped_why(self.pipeline);
             #[cfg(feature = "diagnostics")]
@@ -6981,8 +7151,7 @@ impl State {
     /// Whether a full wait recorded now in `list` has anything to wait for,
     /// or is kept anyway ([`quiet_waits`]).
     pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
-        const QUIET_USE: usize = usize::MAX - 0x79;
-        if list.first_use(QUIET_USE) {
+        if list.first_use(Self::QUIET_USE) {
             self.quiet = false;
         }
         let needed = !self.quiet;
@@ -6992,6 +7161,22 @@ impl State {
             crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
         }
         needed || !quiet_waits()
+    }
+
+    const QUIET_USE: usize = usize::MAX - 0x79;
+
+    /// Whether anything that writes was recorded in `list` since our last
+    /// full wait, without counting one (`list::uav_fold`).
+    pub(crate) fn wrote_since_wait(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        !self.quiet
+    }
+
+    /// A full wait of the title's was kept (`list::uav_fold`).
+    pub(crate) fn waited(&mut self) {
+        self.quiet = true;
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
@@ -8866,6 +9051,295 @@ mod tests {
         );
         drop((probe_rt, probe_ds));
     }
+
+    #[test]
+    fn rectangle_vertex_bounds_widens_first_plus_count() {
+        use super::{VertexView, rectangle_vertex_bounds};
+        let view = VertexView {
+            address: 0x1000_0000,
+            size: 96,
+            stride: 16,
+        };
+        assert_eq!(rectangle_vertex_bounds(view, 3, 1), Some((0x1000_0010, 48, 96)));
+        assert_eq!(rectangle_vertex_bounds(view, 3, u32::MAX - 2), None);
+        assert_eq!(rectangle_vertex_bounds(view, u32::MAX, 1), None);
+        let wrap_addr = VertexView {
+            address: u64::MAX - 16,
+            ..view
+        };
+        assert_eq!(rectangle_vertex_bounds(wrap_addr, 3, 2), None);
+        assert_eq!(rectangle_vertex_bounds(wrap_addr, 3, 0), None);
+        let wide = VertexView {
+            size: u32::MAX,
+            stride: 0x4000_0000,
+            ..view
+        };
+        assert_eq!(rectangle_vertex_bounds(wide, 3, 0), None);
+    }
+
+    #[cfg(windows)]
+    fn test_title_list(kind: u32, pipeline: crate::object::This) -> (crate::object::This, crate::object::This) {
+        use crate::object::{IUNKNOWN, S_OK};
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            crate::list::create_allocator(null, kind, &IUNKNOWN, &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            crate::list::create_list(null, 0, kind, allocator, pipeline, &IUNKNOWN, &mut list),
+            S_OK
+        );
+        (list, allocator)
+    }
+
+    #[cfg(windows)]
+    fn test_release(object: crate::object::This) {
+        use crate::object::{This, slot};
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(object, 0x10)(object), 0);
+    }
+
+    /// A Wave32 compute shader that stores a literal to the buffer UAV at table slot 0.
+    #[cfg(windows)]
+    fn test_store_pipeline(value: u32) -> crate::object::This {
+        use crate::object::{IUNKNOWN, S_OK, This};
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_02FF, value, // v_mov_b32 v0, literal
+            0xE070_0000, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let packet = [0u32, 0, 0, 0x0001_0001, 0x0010_0001, 0, 5 << 1];
+        let meta = [
+            0x403, 36, code.len() as u32, 0, 0, 0x0001_0440,
+            // Resource record: a 4-dword UAV in the table passed in s4.
+            0x41, 0x0303, 0, 0, 1, 0x0404, u32::MAX, 0,
+        ];
+        let code_offset = 64 + size_of_val(&packet) as u32;
+        let meta_offset = code_offset + size_of_val(&code) as u32;
+        let directory = [
+            u32::from_le_bytes(*b"FSPX"), 1, 3, meta_offset + size_of_val(&meta) as u32,
+            0, 64, size_of_val(&packet) as u32, 0,
+            6, code_offset, size_of_val(&code) as u32, 0,
+            7, meta_offset, size_of_val(&meta) as u32, 0,
+        ];
+        let part_size = directory[3];
+        let header = [
+            u32::from_le_bytes(*b"DXBC"), 0, 0, 0, 0, 1, 44 + part_size, 1, 36,
+            u32::from_le_bytes(*b"ACCC"), part_size,
+        ];
+        let bytes: Vec<_> = header
+            .into_iter()
+            .chain(directory)
+            .chain(packet)
+            .chain(code)
+            .chain(meta)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        #[repr(C)]
+        struct ComputeDesc {
+            root: This,
+            code: *const u8,
+            size: usize,
+        }
+        let null = std::ptr::null();
+        let desc = ComputeDesc {
+            root: null,
+            code: bytes.as_ptr(),
+            size: bytes.len(),
+        };
+        let mut pipeline = null;
+        assert_eq!(
+            crate::pipeline::create_compute(
+                null,
+                std::ptr::from_ref(&desc).cast(),
+                &IUNKNOWN,
+                &mut pipeline
+            ),
+            S_OK
+        );
+        let started = std::time::Instant::now();
+        while crate::pipeline::host_pipeline(pipeline).is_none() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the host did not make the compute pipeline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pipeline
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_state_switches_compute_pipeline_without_losing_recorded_work() {
+        use crate::object::{HRESULT, IUNKNOWN, S_OK, This, slot};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+        let expected = [0x1357_9bdfu32, 0x2468_ace0];
+        let [a, b] = expected.map(test_store_pipeline);
+        let (list, allocator) = test_title_list(2, a);
+
+        let heap_desc: [u32; 8] = [0, 64, 1, 1, 0, 0, 0, 0];
+        let mut heap = std::ptr::null();
+        assert_eq!(
+            crate::descriptor::create_heap(std::ptr::null(), heap_desc.as_ptr().cast(), &IUNKNOWN, &mut heap),
+            S_OK
+        );
+        let start = crate::descriptor::heap(heap).start;
+        let handles = [start, start + 32];
+        let buffers = [crate::resource::test_buffer(64), crate::resource::test_buffer(64)];
+        let ptrs = buffers.map(|buf| {
+            let (ptr, _) = crate::resource::buffer_bytes(buf).expect("test buffer bytes");
+            // SAFETY: 64 bytes of committed test buffer memory.
+            unsafe { ptr.write_bytes(0, 64) };
+            ptr
+        });
+        let uav = [39u32, 1, 0, 0, 1, 0, 0, 0, 1, 0];
+        let heaps = slot::<extern "system" fn(This, u32, *const This)>(list, 0x100);
+        let table = slot::<extern "system" fn(This, u32, u64)>(list, 0x118);
+        let dispatch = slot::<extern "system" fn(This, u32, u32, u32)>(list, 0x70);
+        let record = |buffer, handle| {
+            let null = std::ptr::null();
+            crate::descriptor::create_uav(null, buffer, null, &uav, handle);
+            heaps(list, 1, &heap);
+            table(list, 0, handle);
+            dispatch(list, 1, 1, 1);
+        };
+        record(buffers[0], handles[0]);
+        slot::<extern "system" fn(This, This)>(list, 0x58)(list, b);
+        record(buffers[1], handles[1]);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        test_release(a);
+        test_release(b);
+        host.execute(&[crate::list::host_list(list).expect("host list")]);
+        assert_eq!(host.log_messages(), None);
+
+        // SAFETY: both test buffers are mapped and the GPU has finished.
+        let results = ptrs.map(|ptr| unsafe { ptr.cast::<u32>().read_volatile() });
+        assert_eq!(results, expected);
+        for object in [list, allocator, heap, buffers[0], buffers[1]] {
+            test_release(object);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_state_clears_graphics_bindings_retains_allocations_and_ignores_closed() {
+        use super::FreshTable;
+        use crate::object::{HRESULT, S_OK, This, slot};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+        let null = std::ptr::null();
+        let (list, allocator) = test_title_list(0, null);
+        crate::list::with_state(list, |host_list, state| {
+            state.pipeline = 1;
+            state.set_sample_mask(0x3);
+            state.heaps = [0x100, 0x200];
+            state.set_constants(false, 0, &[5], 0);
+            state.set_view(true, 0, 7);
+            state.vertex[0].address = 8;
+            state.index.address = 16;
+            state.targets.push(1);
+            state.depth = 1;
+            state.depth_state = 0x10;
+            state.targets_synced = true;
+            state.set_topology(host_list, 4);
+            state.set_viewports(
+                host_list,
+                &[D3D12_VIEWPORT {
+                    Width: 1.0,
+                    Height: 1.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }],
+            );
+            state.set_scissors(
+                host_list,
+                &[RECT { right: 1, bottom: 1, ..Default::default() }],
+            );
+            state.set_blend_factor(host_list, Some(&[0.5; 4]));
+            state.set_stencil_ref(host_list, 1);
+            state.set_depth_bounds(host_list, 0.25, 0.75);
+            state.host_pipeline = 1;
+            state.host_roots = [1; 2];
+            state.host_heaps = [1; 2];
+            state.host_heaps_set = true;
+            state.fresh_tables.insert(
+                (1, 2, 3),
+                FreshTable {
+                    first: 4,
+                    epoch: 5,
+                    ready: Vec::new(),
+                },
+            );
+            state.root_views.insert((0x1000, 1), (2, 3, 4, 5));
+        });
+
+        let clear = slot::<extern "system" fn(This, This)>(list, 0x58);
+        clear(list, null);
+        crate::list::with_state(list, |_, state| {
+            assert_eq!(state.pipeline, 0);
+            assert_eq!(state.sample_mask, None);
+            assert_eq!(state.heaps, [0; 2]);
+            assert!(state.graphics.is_empty() && state.compute.is_empty());
+            assert!(state.vertex.iter().all(|v| v.address == 0));
+            assert_eq!(state.index.address, 0);
+            assert!(state.targets.is_empty());
+            assert_eq!(state.depth, 0);
+            assert_eq!(state.depth_state, 0);
+            assert!(!state.targets_synced);
+            assert_eq!(state.topology, 0);
+            assert!(!state.topology_set);
+            assert!(state.host_targets.is_none());
+            assert!(state.target_bounds.is_none());
+            assert!(state.viewports.is_empty());
+            assert!(state.scissors.is_empty() && state.host_scissors.is_empty());
+            assert_eq!(state.blend, None);
+            assert_eq!(state.stencil, None);
+            assert_eq!(state.depth_bounds, None);
+            assert_eq!(state.host_pipeline, 0);
+            assert_eq!(state.host_roots, [0; 2]);
+            assert_eq!(state.host_heaps, [0; 2]);
+            assert!(!state.host_heaps_set);
+            assert_eq!(state.fresh_tables.get(&(1, 2, 3)).map(|t| t.first), Some(4));
+            assert_eq!(state.root_views.get(&(0x1000, 1)), Some(&(2, 3, 4, 5)));
+        });
+
+        // Calling ClearState after Close must be ignored cleanly.
+        let pso = test_store_pipeline(0x1111_2222);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        clear(list, pso);
+        crate::list::with_state(list, |_, state| {
+            assert_eq!(state.pipeline, 0);
+        });
+        assert_eq!(host.log_messages(), None);
+
+        // Reset re-opens the list so ClearState applies again.
+        assert_eq!(
+            slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50)(list, allocator, null),
+            S_OK
+        );
+        clear(list, pso);
+        crate::list::with_state(list, |_, state| {
+            assert_eq!(state.pipeline, pso as usize);
+        });
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        assert_eq!(host.log_messages(), None);
+
+        test_release(pso);
+        test_release(list);
+        test_release(allocator);
+    }
 }
 
 #[cfg(test)]
@@ -9590,5 +10064,281 @@ mod zero_alloc_tests {
             fast_ns / DRAWS as f64,
             base_ns / fast_ns
         );
+    }
+}
+
+#[cfg(test)]
+mod root_cbv_tests {
+    use super::root_view_len;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12PipelineState,
+        ID3D12RootSignature,
+    };
+    use windows::core::s;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+
+    /// End-to-end D3D12 verification for `root_view_len` on root CBVs:
+    /// - unaligned loose root CBVs (both inside a cell abutting an uncommitted
+    ///   page and near a 4 MiB cell boundary, including `VICTORY_WINDOW_REACH_KB=0`)
+    ///   allocate no `shadow::LOOSE` window for their address, return a 256-byte
+    ///   aligned scratch GPU VA, copy exact committed bytes, and zero-fill past
+    ///   uncommitted boundaries;
+    /// - small (`< 64 KiB`) registered `BUFFERS` entries still hit `BUFFERS`
+    ///   for both aligned and unaligned offsets without touching `LOOSE`;
+    /// - aligned loose root CBV near a 4 MiB cell boundary binds directly through
+    ///   the shared `shadow::find(_, 0)` loose window with exact bytes.
+    #[test]
+    fn root_cbv_scratch_small_registered_and_aligned_loose_read_exact_bytes() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+
+        // Reserve 12 MiB of exclusive virtual address space so `[cell0, cell0 + 8 MiB)`
+        // contains two complete 4 MiB cells owned exclusively by this test (isolated
+        // from any unrelated concurrent test's `LOOSE` allocations).
+        let window = crate::shadow::TEST_WINDOW as usize;
+        let reserve_len = 3 * window;
+        const PAGE: usize = 4096;
+        // SAFETY: reserving fresh virtual address space for synthetic testing.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), reserve_len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let cell0 = (base + window - 1) & !(window - 1);
+        let cell1 = cell0 + window;
+        assert!(cell1 + window <= base + reserve_len);
+
+        // Commit ONLY:
+        // - the first 4 KiB page of `cell0` (`cell0 + PAGE` stays uncommitted)
+        // - the last 4 KiB page of `cell0` right before the 4 MiB boundary (`cell1` stays uncommitted!)
+        // - a 4 KiB page at `cell0 + 0x1_0000` for the small registered buffer test
+        for page in [cell0, cell1 - PAGE, cell0 + 0x1_0000] {
+            // SAFETY: each page lies inside our reserved 12 MiB region.
+            let p = unsafe { VirtualAlloc(page as *mut _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_eq!(p, page);
+        }
+
+        const UNALIGNED_OFF: usize = 0x10;
+        let unaligned = cell0 + UNALIGNED_OFF;
+        let near_end_unaligned = cell1 - PAGE + UNALIGNED_OFF;
+        const COMMITTED_WORDS: usize = (PAGE - UNALIGNED_OFF) / 4; // 1020 u32s = 4080 B
+        const READ_WORDS: usize = 1040; // 4160 B -> crosses 80 B into the uncommitted page
+        let expected_word = |i: usize| -> u32 { 0x5a00_0001u32.wrapping_add((i as u32).wrapping_mul(0x0101_0003)) };
+        let expected_near_end = |i: usize| -> u32 { 0x7c00_0001u32.wrapping_add((i as u32).wrapping_mul(0x0001_0007)) };
+        // SAFETY: both pages are committed read-write memory of `PAGE` bytes.
+        unsafe {
+            let s0 = std::slice::from_raw_parts_mut(unaligned as *mut u32, COMMITTED_WORDS);
+            for (i, slot) in s0.iter_mut().enumerate() {
+                *slot = expected_word(i);
+            }
+            let s1 = std::slice::from_raw_parts_mut(near_end_unaligned as *mut u32, COMMITTED_WORDS);
+            for (i, slot) in s1.iter_mut().enumerate() {
+                *slot = expected_near_end(i);
+            }
+            let reg_words = std::slice::from_raw_parts_mut((cell0 + 0x1_0000) as *mut u32, PAGE / 4);
+            for (i, slot) in reg_words.iter_mut().enumerate() {
+                *slot = 0xa300_0000u32.wrapping_add(i as u32);
+            }
+        }
+
+        // Compile a tiny compute shader that copies `dword_count` (<= 1040) u32s
+        // from root CBV b0 into root UAV u0, bounding GPU loads strictly to the
+        // bytes available in the bound CBV for each test case.
+        const SHADER: &[u8] = br#"
+#define RS "RootConstants(num32BitConstants=1, b1), CBV(b0), UAV(u0)"
+cbuffer Params : register(b1) { uint dword_count; };
+cbuffer Cb : register(b0) { uint4 cb_data[260]; };
+RWStructuredBuffer<uint> out_buf : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void cs(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    if (i < dword_count) {
+        uint4 v = cb_data[i >> 2];
+        uint lane = i & 3;
+        out_buf[i] = lane == 0 ? v.x : (lane == 1 ? v.y : (lane == 2 ? v.z : v.w));
+    }
+}
+"#;
+        // SAFETY: compiles a valid CS_5_1 shader and creates its root signature and PSO on `host.device`.
+        let (root_sig, pso) = unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3DCompile(
+                SHADER.as_ptr().cast(),
+                SHADER.len(),
+                s!("root_cbv"),
+                None,
+                None,
+                s!("cs"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut blob,
+                None,
+            )
+            .expect("compile compute shader");
+            let cs = blob.unwrap();
+            let cs_bytes = std::slice::from_raw_parts(cs.GetBufferPointer().cast::<u8>(), cs.GetBufferSize());
+            let root_sig: ID3D12RootSignature = host.device.CreateRootSignature(0, cs_bytes).expect("root signature");
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root_sig),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs.GetBufferPointer(),
+                    BytecodeLength: cs.GetBufferSize(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&pso_desc).expect("compute PSO");
+            (root_sig, pso)
+        };
+
+        let run_readback = |list: &crate::host::HostList, cbv_gpu: u64, dword_count: usize| -> Vec<u32> {
+            assert!(dword_count > 0 && dword_count <= READ_WORDS);
+            let (out_buf, out_ptr) = host.shared_buffer((dword_count * 4) as u64).expect("shared UAV");
+            // SAFETY: open command list, valid root signature/PSO, 256-byte aligned CBV VA, and UAV buffer.
+            unsafe {
+                list.list.SetComputeRootSignature(&root_sig);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRoot32BitConstant(0, dword_count as u32, 0);
+                list.list.SetComputeRootConstantBufferView(1, cbv_gpu);
+                list.list.SetComputeRootUnorderedAccessView(2, out_buf.GetGPUVirtualAddress());
+                list.list.Dispatch(dword_count.div_ceil(64) as u32, 1, 1);
+            }
+            list.close();
+            host.execute(&[list]);
+            assert_eq!(host.log_messages(), None);
+            // SAFETY: `out_ptr` is mapped for `dword_count * 4` bytes and GPU execution has finished.
+            unsafe { std::slice::from_raw_parts(out_ptr.cast::<u32>(), dword_count).to_vec() }
+        };
+
+        let is_grow = crate::shadow::is_grow_for_test();
+
+        // 1. Unaligned loose root CBV near an uncommitted 4 KiB page boundary:
+        //    when `!grow()`, must allocate no LOOSE window covering `unaligned`,
+        //    return aligned scratch GPU VA, and read exact bytes + zero tail.
+        assert_eq!(crate::shadow::loose_covering(unaligned as u64), None);
+        let list = host.new_list().expect("host list");
+        let (gpu, refreshed) = root_view_len(&list, unaligned as u64, false).expect("unaligned loose root CBV");
+        assert_eq!(refreshed, None, "unaligned loose root CBV must go through scratch");
+        assert_eq!(gpu % 256, 0, "scratch root CBV GPU VA must be 256-byte aligned");
+        if !is_grow {
+            assert_eq!(
+                crate::shadow::loose_covering(unaligned as u64),
+                None,
+                "unaligned loose root CBV must not allocate any LOOSE window"
+            );
+        }
+        let avail1 = crate::shadow::expected_root_cbv_scratch_len(unaligned as u64);
+        let words1 = READ_WORDS.min((avail1 / 4) as usize);
+        let got = run_readback(&list, gpu, words1);
+        for (i, &w) in got[..COMMITTED_WORDS].iter().enumerate() {
+            assert_eq!(w, expected_word(i), "committed word mismatch at index {i}");
+        }
+        assert!(
+            got[COMMITTED_WORDS..].iter().all(|&w| w == 0),
+            "bytes past uncommitted page boundary must be zero-filled"
+        );
+
+        // 2. Unaligned loose root CBV near the 4 MiB cell boundary (`cell1 - 4096 + 0x10`):
+        //    preserves exact pre-patch scratch length (4080 B under VICTORY_WINDOW_REACH_KB=0,
+        //    64 KiB under default 2 MiB reach), allocates no LOOSE window when `!grow()`,
+        //    and bounds GPU loads strictly to the available bytes.
+        if !is_grow {
+            assert_eq!(crate::shadow::loose_covering(near_end_unaligned as u64), None);
+        }
+        let list_near = host.new_list().expect("host list near cell end");
+        let (gpu_near, refreshed_near) =
+            root_view_len(&list_near, near_end_unaligned as u64, false).expect("near-end unaligned loose root CBV");
+        assert_eq!(refreshed_near, None);
+        assert_eq!(gpu_near % 256, 0);
+        if !is_grow {
+            assert_eq!(crate::shadow::loose_covering(near_end_unaligned as u64), None);
+        }
+        let avail_near = crate::shadow::expected_root_cbv_scratch_len(near_end_unaligned as u64);
+        let words_near = READ_WORDS.min((avail_near / 4) as usize);
+        let got_near = run_readback(&list_near, gpu_near, words_near);
+        for (i, &w) in got_near[..COMMITTED_WORDS].iter().enumerate() {
+            assert_eq!(w, expected_near_end(i), "near-end committed word mismatch at index {i}");
+        }
+        assert!(
+            got_near[COMMITTED_WORDS..].iter().all(|&w| w == 0),
+            "bytes past uncommitted cell boundary must be zero-filled"
+        );
+
+        // 3. Small (< 64 KiB) registered title buffer: aligned and unaligned offsets
+        //    must both hit BUFFERS (clamped to remaining length) without touching LOOSE.
+        let reg_start = (cell0 + 0x1_0000) as u64;
+        let reg_len = PAGE as u64;
+        crate::shadow::register(0x2024_d001, reg_start, reg_len);
+
+        let list2 = host.new_list().expect("host list 2");
+        let (gpu_reg_aligned, len_reg_aligned) =
+            root_view_len(&list2, reg_start, false).expect("aligned registered root CBV");
+        assert_eq!(gpu_reg_aligned % 256, 0);
+        assert_eq!(len_reg_aligned, Some(reg_len));
+        if !is_grow {
+            assert_eq!(crate::shadow::loose_covering(reg_start), None);
+        }
+        let got_reg = run_readback(&list2, gpu_reg_aligned, (reg_len / 4) as usize);
+        assert_eq!(got_reg[0], 0xa300_0000);
+        assert_eq!(got_reg[1023], 0xa300_0000 + 1023);
+
+        let list3 = host.new_list().expect("host list 3");
+        let (gpu_reg_unaligned, len_reg_unaligned) =
+            root_view_len(&list3, reg_start + 0x20, false).expect("unaligned registered root CBV");
+        assert_eq!(gpu_reg_unaligned % 256, 0);
+        assert_eq!(len_reg_unaligned, None);
+        if !is_grow {
+            assert_eq!(crate::shadow::loose_covering(reg_start + 0x20), None);
+        }
+        let got_reg_unaligned = run_readback(&list3, gpu_reg_unaligned, ((reg_len - 0x20) / 4) as usize);
+        assert_eq!(got_reg_unaligned[0], 0xa300_0000 + 8);
+        assert_eq!(got_reg_unaligned[1015], 0xa300_0000 + 1023);
+
+        crate::shadow::unregister(0x2024_d001, reg_start);
+
+        // 4. Aligned loose root CBV starting 256 bytes before the 4 MiB cell boundary:
+        //    binds directly through the shared `shadow::find(_, 0)` loose window,
+        //    and bounds GPU loads strictly to the bytes left in that window
+        //    (e.g. 64 dwords = 256 B under `VICTORY_WINDOW_REACH_KB=0`).
+        let aligned_loose = (cell1 - 256) as u64;
+        let uav_shadow = crate::shadow::find(aligned_loose, 0).expect("shared loose window");
+        let expected_aligned_len = uav_shadow.left(aligned_loose).min(crate::shadow::ROOT_CBV_LEN);
+        let list4 = host.new_list().expect("host list 4");
+        let (gpu_aligned_loose, len_aligned_loose) =
+            root_view_len(&list4, aligned_loose, false).expect("aligned loose root CBV");
+        assert_eq!(gpu_aligned_loose, uav_shadow.gpu(aligned_loose));
+        assert_eq!(gpu_aligned_loose % 256, 0);
+        assert_eq!(len_aligned_loose, Some(expected_aligned_len));
+        let words_aligned = READ_WORDS.min((expected_aligned_len / 4) as usize);
+        let got_aligned_loose = run_readback(&list4, gpu_aligned_loose, words_aligned);
+        // `aligned_loose = cell1 - 256` starts at word index `(PAGE - 256 - UNALIGNED_OFF) / 4` of `s1`.
+        let word_start = (PAGE - 256 - UNALIGNED_OFF) / 4;
+        for i in 0..64 {
+            assert_eq!(
+                got_aligned_loose[i],
+                expected_near_end(word_start + i),
+                "aligned boundary CBV mismatch at word {i}"
+            );
+        }
+        assert!(
+            got_aligned_loose[64..].iter().all(|&w| w == 0),
+            "bytes past uncommitted cell1 boundary must be zero-filled"
+        );
+
+        // Clean up the test's own LOOSE window(s) and free virtual memory.
+        let (win_start, win_len) = uav_shadow.span();
+        drop(uav_shadow);
+        crate::shadow::remove_loose_for_test(win_start, win_len);
+        if let Some((s, l)) = crate::shadow::loose_covering(unaligned as u64) {
+            crate::shadow::remove_loose_for_test(s, l);
+        }
+        // SAFETY: `base` came from `VirtualAlloc` and all GPU work has completed.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

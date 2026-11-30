@@ -184,6 +184,15 @@ pub(crate) enum C {
     GuardPartAliased,
     GuardPartBlocks,
     GuardPartParts,
+    /// The title's own unordered access barriers (in `list::barrier`), on
+    /// every resource and on one; of them, and of the waits for buffers
+    /// with them, those a wait for every resource in the same call covers,
+    /// and those after nothing that writes since our last full wait
+    /// (`VICTORY_UAV_FOLD`).
+    UavGlobals,
+    UavOnResources,
+    UavFolded,
+    UavQuiet,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
@@ -522,19 +531,17 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// The system's allocator, through `victory_core::heap` (which writes a
-/// refused allocation to the crash log), with every block counted in
-/// [`OWN`] (two atomic additions per allocation and per release:
-/// diagnostics builds only).
+/// The global allocator (mimalloc) with every block counted in [`OWN`] (two atomic
+/// additions per allocation and per release: diagnostics builds only).
 #[allow(dead_code)]
 struct Counting;
 
-// SAFETY: every call goes to the system's allocator (through `Heap`)
-// unchanged; only counters are kept beside it.
+// SAFETY: every call goes to mimalloc unchanged; only
+// counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { victory_core::heap::Heap.alloc(layout) };
+        let at = unsafe { mimalloc::MiMalloc.alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -544,7 +551,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { victory_core::heap::Heap.alloc_zeroed(layout) };
+        let at = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -556,12 +563,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { victory_core::heap::Heap.dealloc(at, layout) };
+        unsafe { mimalloc::MiMalloc.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { victory_core::heap::Heap.realloc(at, layout, size) };
+        let moved = unsafe { mimalloc::MiMalloc.realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -1430,7 +1437,6 @@ fn log_memory() {
 /// The memory line on the slots the pass over the heap found showing another
 /// copy than the one it brings up to date (`VICTORY_WINDOW_GROW`).
 fn log_heap_elsewhere() {
-    let mb = |v: u64| v as f64 / (1 << 20) as f64;
     use crate::draw::{
         HEAP_ELSEWHERE_OUTSIDE, HEAP_ELSEWHERE_SLOTS, HEAP_ELSEWHERE_WHY, HEAP_LOOKS, HEAP_MADE_AGAIN_NULL,
         HEAP_VIEWS_ELSEWHERE, HEAP_VIEWS_STILL_ELSEWHERE,
@@ -2044,6 +2050,15 @@ pub(crate) fn log(frames: f64) {
          slots",
         c[C::FreshSameUsed as usize],
         c[C::FreshSameUsedSlots as usize]
+    );
+    tracing::info!(
+        "  the title's own unordered access barriers, per frame: {:.0} on every resource, {:.0} on one; \
+         {:.0} covered by another in the same call, {:.0} after nothing that writes (VICTORY_UAV_FOLD {})",
+        c[C::UavGlobals as usize],
+        c[C::UavOnResources as usize],
+        c[C::UavFolded as usize],
+        c[C::UavQuiet as usize],
+        if crate::list::uav_fold() { "on" } else { "off" }
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();

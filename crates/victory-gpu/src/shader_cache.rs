@@ -6,17 +6,21 @@
 //! atomically; an entry that does not read back is translated again.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! must be added to `encode` and `decode` too, and [`FORMAT`] raised.
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
+
+/// The form of an entry. This file is not part of the translator's
+/// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
+/// entries do not read back right must raise it.
+pub(crate) const FORMAT: u32 = 1;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -32,6 +36,13 @@ pub fn use_shader_cache(dir: PathBuf) {
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
+}
+
+/// What this build translates shaders with: the hash of the translator's
+/// sources and the entry form. A cache made under another one holds nothing
+/// this build reads (every key differs), so play mode clears it at the start.
+pub fn translator_id() -> String {
+    format!("{} {FORMAT}", env!("VICTORY_TRANSLATOR"))
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -121,6 +132,7 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -136,8 +148,11 @@ fn build() -> [u8; 32] {
         // a run with the builder was served the translations of the runs
         // without it, and a run without it those of a run with. Keyed only
         // where the switch is set: the caches of runs without it are what
-        // they were.
-        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+        // they were. With `VICTORY_HW_RT=1` the fallback misses whatever the
+        // switch says (`victory_shader::emit::bvh_miss`): keyed then too, so a
+        // run with `VICTORY_BVH_MISS=0` or unset is not served the walks of
+        // the builds before (the switch's value alone said "walk").
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") || victory_shader::emit::hw_rt() {
             bytes.extend_from_slice(if victory_shader::emit::bvh_miss() { b"rays miss every node\0".as_slice() } else { b"rays walk: the builder runs\0" });
         }
         // So is whether pixel programs keep the console's early depth test
@@ -195,10 +210,24 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Hardware ray tracing (`VICTORY_HW_RT=1`): traversal loops lifted to
+        // `RayQuery`. Only when on, as above.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
+            // `VICTORY_HW_RT_LIFT=0` (diagnostic): no loop lifted. Only when
+            // set, so the lifted translations keep their key.
+            if !victory_shader::emit::hw_rt_lift() {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if let Some(knee) = victory_shader::emit::particle_knee() {
+        hash.update(b"VICTORY_PARTICLE_KNEE");
+        hash.update(&knee.to_bits().to_le_bytes());
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
@@ -359,9 +388,6 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
-        // Not in the translations on disk: up to half a second here.
-        #[cfg(windows)]
-        crate::pipeline::translation_begins();
         let _turn = worker_turn();
         let hash = blake3::hash(c).to_hex();
         let run = || match &link {
@@ -530,6 +556,16 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
+        + ray_queries_len(&s.ray_queries)
+}
+
+/// With `VICTORY_HW_RT=1`: the ray queries' record after the rest, none for
+/// a program without any (so the entries of every other one are as before).
+fn ray_queries_len(q: &victory_shader::emit::RayQueries) -> usize {
+    if *q == victory_shader::emit::RayQueries::default() {
+        return 0;
+    }
+    16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len)
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -589,6 +625,20 @@ fn encode(s: &HostShader) -> Vec<u8> {
         ] {
             word(&mut out, value);
         }
+    }
+    let q = &s.ray_queries;
+    if ray_queries_len(q) > 0 {
+        word(&mut out, q.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &q.tlas_srvs {
+            word(&mut out, u32::from(tlas));
+            word(&mut out, u32::from(table));
+            word(&mut out, dword);
+        }
+        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
+        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
+        let why = q.why.as_deref().unwrap_or("");
+        word(&mut out, why.len() as u32);
+        out.extend(why.as_bytes());
     }
     out
 }
@@ -664,6 +714,24 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut ray_queries = victory_shader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.count(12)?;
+        for _ in 0..n {
+            ray_queries.tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        let (found, lifted) = (r.word()?, r.word()?);
+        ray_queries.found = [found as u16, (found >> 16) as u16];
+        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
+        let why = r.list()?;
+        if !why.is_empty() {
+            ray_queries.why = Some(String::from_utf8(why).ok()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -674,6 +742,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        ray_queries,
     })
 }
 
@@ -683,6 +752,7 @@ mod tests {
 
     fn shader() -> HostShader {
         HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {
@@ -709,6 +779,25 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    #[test]
+    fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
+        let plain = shader();
+        assert_eq!(encode(&plain).len(), encoded_len(&plain));
+        let mut lifted = shader();
+        lifted.ray_queries = victory_shader::emit::RayQueries {
+            tlas_srvs: vec![(victory_shader::emit::SLOT_TLAS_BASE, 1, 16)],
+            found: [3, 1],
+            lifted: [2, 0],
+            why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
+        };
+        let bytes = encode(&lifted);
+        assert_eq!(bytes.len(), encoded_len(&lifted));
+        let back = decode(&bytes).expect("decoded");
+        assert_eq!(back.ray_queries, lifted.ray_queries);
+        assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
     }
 
     #[test]
@@ -846,7 +935,10 @@ mod tests {
         let build = [7; 32];
         let container = b"synthetic shader";
         assert_eq!(cached(&cache, &build, container, |_| Ok(shader())), Ok(shader()));
-        let path = walk(dir.path()).pop().expect("published cache entry");
+        // Entries are in folders below the root; the root also holds the
+        // cache's own marker (`TOUCHED_SINCE`, for pruning).
+        let entries = || walk(dir.path()).into_iter().filter(|p| p.parent() != Some(dir.path())).collect::<Vec<_>>();
+        let path = entries().pop().expect("published cache entry");
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let runs = AtomicU64::new(0);
@@ -856,7 +948,7 @@ mod tests {
         }), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert!(path.is_dir());
-        assert!(walk(dir.path()).is_empty());
+        assert!(entries().is_empty());
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -999,12 +1091,20 @@ mod tests {
             "VICTORY_BVH_COHERENT_GLC",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).
             "VICTORY_SHADER_LOOP_LIMIT_OF",
+            // #2156: keyed only when set, beside the fixed part (`particle_knee`).
+            "VICTORY_PARTICLE_KNEE",
+            // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.
+            "VICTORY_HW_RT",
+            // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
+            "VICTORY_HW_RT_LIFT",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
         // and its tests'.
         const NOT_TRANSLATION: &[&str] = &[
             "VICTORY_WAVE_WHY",
+            "VICTORY_HW_RT_WHY",
+            "VICTORY_KNOWN_SHADERS",
             "VICTORY_FOLD_DUMP",
             "VICTORY_DESC_WHY",
             "VICTORY_EMIT_DUMP",

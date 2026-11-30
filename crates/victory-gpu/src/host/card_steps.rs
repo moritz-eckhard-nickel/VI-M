@@ -1253,43 +1253,119 @@ pub(super) struct Taken {
 /// steps took: 88 ms a frame against 94 without the check, and 95 without card
 /// steps (the frame waits on the card; runs at one place, within their
 /// spread). Only with `VICTORY_CARD_STEPS_LEARN=1`; off by default.
+///
+/// A page learned in loading stays learned, and every submission with a fill
+/// there waits from then on, even when the title never writes it late again.
+/// With `VICTORY_LEARN_FORGET=N` (8 when unset, 0 never) a submission refused
+/// for a learned page keeps what its fills there read when it was refused;
+/// once the wait is over that is compared with title memory, and a page found
+/// the same N times running is forgotten. A difference starts its count
+/// again. A forgotten page is back on the card, compared at landing, and
+/// learned again if it differs. Each time a page is learned again the waits
+/// it needs double, so a page the title really writes late now and then is
+/// drawn with old bytes a few times and then stays learned.
 mod late {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     const PAGE: usize = 4096;
 
-    static PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    /// Learned pages, and how many waits running each was found the same
+    /// after ([`waited`]).
+    static PAGES: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+    /// Pages forgotten ([`waited`]), for counting the ones learned again.
+    static FORGOTTEN: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+    /// What the refused submission's fills of learned pages read (place,
+    /// bytes) when it was refused.
+    static HELD: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
     /// Fills done on the card compared, found written again, submissions
     /// refused for a learned page; pages learned in all; fills done on the CPU
     /// compared, found written again; fills put off to the card's turn, and
-    /// the submissions with them ([`super::put_off`]).
-    pub(super) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    /// the submissions with them ([`super::put_off`]); fills of learned pages
+    /// compared after a wait, found written; pages forgotten in all, learned
+    /// again in all.
+    pub(super) static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_LEARN").is_some_and(|v| v == "1"))
     }
 
-    /// Forgets what was learned of the pages of `[from, to)`. For the tests:
-    /// what they learn stays for the process, and the memory one of them
-    /// learns of may be on pages an earlier one learned of before it let
-    /// its own go (`fills_done_on_the_cpu_are_learned_too` and then
-    /// `places_written_after_sending_are_learned`).
+    /// `VICTORY_LEARN_FORGET`: the waits a learned page is found the same
+    /// after before it is forgotten the first time; 0 never.
+    pub(super) fn forget() -> u32 {
+        static N: OnceLock<u32> = OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_LEARN_FORGET").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+    }
+
+    /// Whether the title was found writing a page of `[from, to)` late.
+    pub(super) fn written(from: usize, to: usize) -> bool {
+        let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains_key(&page)))
+    }
+
+    /// A submission is refused for a learned page: what its fill of
+    /// `[src, src + len)` reads now is kept for [`waited`].
+    pub(super) fn hold(src: usize, len: usize) {
+        let mut now = vec![0; len];
+        if crate::host::read_into(src as *const u8, &mut now) {
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push((src, now));
+        }
+    }
+
+    /// The refused submission's wait is over (`waited`), or it did not wait:
+    /// what [`hold`] kept compared with title memory now.
+    pub(super) fn waited(waited: bool) {
+        let held = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
+        if !waited || held.is_empty() {
+            return;
+        }
+        let n = forget();
+        let mut now = Vec::new();
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pages) = pages.as_mut() else { return };
+        for (src, then) in held {
+            now.clear();
+            now.resize(then.len(), 0);
+            if !crate::host::read_into(src as *const u8, &mut now) {
+                continue;
+            }
+            COUNTS[8].fetch_add(1, Ordering::Relaxed);
+            let same = now == then;
+            if !same {
+                COUNTS[9].fetch_add(1, Ordering::Relaxed);
+            }
+            for page in src / PAGE..(src + then.len()).div_ceil(PAGE) {
+                let Some(clean) = pages.get_mut(&page) else { continue };
+                *clean = if same { *clean + 1 } else { 0 };
+                let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+                let times = forgotten.get_or_insert_with(Default::default).entry(page).or_insert(0);
+                if *clean < n.saturating_mul(1 << (*times).min(10)) {
+                    continue;
+                }
+                *times += 1;
+                drop(forgotten);
+                let waits = *clean;
+                pages.remove(&page);
+                COUNTS[10].fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    page = format_args!("{:#x}", page * PAGE),
+                    fill = format_args!("{src:#x}+{:#x}", then.len()),
+                    "card steps: a learned page was found the same after {waits} waits running (VICTORY_LEARN_FORGET); \
+                     fills there go on the card again"
+                );
+            }
+        }
+    }
+
     #[cfg(test)]
-    pub(super) fn forget(from: usize, to: usize) {
+    pub(super) fn forget_pages(from: usize, to: usize) {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = pages.as_mut() {
             for page in from / PAGE..to.div_ceil(PAGE) {
                 p.remove(&page);
             }
         }
-    }
-
-    /// Whether the title was found writing a page of `[from, to)` late.
-    pub(super) fn written(from: usize, to: usize) -> bool {
-        let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
     }
 
     /// The submission has landed: what the fills of `sent` (place, length,
@@ -1356,17 +1432,28 @@ mod late {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = pages.get_or_insert_with(Default::default);
         for page in from / PAGE..to.div_ceil(PAGE) {
-            if pages.insert(page) {
+            if pages.insert(page, 0).is_none() {
                 COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                let forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+                let again = forgotten.as_ref().is_some_and(|f| f.get(&page).is_some_and(|&t| t > 0));
+                if again {
+                    COUNTS[11].fetch_add(1, Ordering::Relaxed);
+                }
                 tracing::info!(
                     page = format_args!("{:#x}", page * PAGE),
                     fill = format_args!("{from:#x}+{:#x}", to - from),
                     by,
+                    again,
                     "card steps: the title wrote a constant buffer after the submission that reads it was sent; fills \
                      there wait from now on"
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset() {
+        *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1383,6 +1470,14 @@ const WRITTEN_LATE: &str = "a fill reads a place the title was found writing aft
 ///
 /// In play every submission that still waited waited for this, with the
 /// card idle behind us.
+/// The submission [`Host::card_steps`] gave nothing for is past its wait for
+/// flights (`waited`), or did not wait ([`late`]).
+pub(super) fn waited(waited: bool) {
+    if late::on() && late::forget() > 0 {
+        late::waited(waited);
+    }
+}
+
 pub(super) mod put_off {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1527,13 +1622,16 @@ impl Slots {
     /// the same one, in the steps' order.)
     pub(super) fn write(self) {
         let Slots { ops, between, parts } = self;
+        // SAFETY: a live buffer.
+        let buffer_gpu = unsafe { between.GetGPUVirtualAddress() };
         crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
-                if index as usize / 4 % parts == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
-                }
-            }
+            crate::descriptor::constant_slots_batch(
+                &between,
+                buffer_gpu,
+                ops.iter()
+                    .copied()
+                    .filter(|&(_, index, _, _)| index as usize / 4 % parts == part),
+            );
         });
     }
 }
@@ -1570,13 +1668,15 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
-        if let Some(back) = &self.own.back {
-            late::landed(&self.sent, back);
+        if late::on() {
+            if let Some(back) = &self.own.back {
+                late::landed(&self.sent, back);
+            }
+            late::landed_cpu(&self.cpu);
         }
-        late::landed_cpu(&self.cpu);
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
+        self.own.list.deferred().clear();
         POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
 }
@@ -1658,6 +1758,15 @@ impl Host {
                 }))
         {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            if late::forget() > 0 {
+                for d in &does {
+                    if let Does::Fill { src, len, .. } = *d
+                        && late::written(src, src + len)
+                    {
+                        late::hold(src, len);
+                    }
+                }
+            }
             return Err(WRITTEN_LATE);
         }
         if chosen.is_empty() && served.is_empty() && forwards.is_empty() {
@@ -1919,14 +2028,16 @@ impl Host {
             if slot_ops > 0 {
                 let parts = if slot_ops < 256 { 1 } else { 8 };
                 crate::land::each_under(parts, &|part| {
-                    for op in &ops {
-                        if let To::Slot(heap, index) = &op.to
-                            && *index as usize / 4 % parts == part
-                        {
-                            // (A heap that is gone: nothing can read the slot.)
-                            crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                        }
-                    }
+                    crate::descriptor::constant_slots_batch(
+                        &own.between,
+                        gpu,
+                        ops.iter().filter_map(|op| match op.to {
+                            To::Slot(heap, index) if index as usize / 4 % parts == part => {
+                                Some((heap, index, gpu + op.at, op.len as u32))
+                            }
+                            _ => None,
+                        }),
+                    );
                 });
             }
             None
@@ -2076,7 +2187,7 @@ pub(super) fn log(frames: f64) {
         let c: Vec<f64> = late::COUNTS
             .iter()
             .enumerate()
-            .map(|(i, c)| if i == 3 { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
+            .map(|(i, c)| if matches!(i, 3 | 10 | 11) { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
             .collect();
         tracing::info!(
             "card steps, places the title writes after sending (VICTORY_CARD_STEPS_LEARN), per frame: {:.1} fills on the card \
@@ -2092,6 +2203,17 @@ pub(super) fn log(frames: f64) {
             c[6],
             c[7]
         );
+        if late::forget() > 0 {
+            tracing::info!(
+                "card steps, learned pages let go (VICTORY_LEARN_FORGET={}), per frame: {:.2} fills of learned pages \
+                 compared after their wait, {:.2} found written; in all {} pages forgotten, {} learned again",
+                late::forget(),
+                c[8],
+                c[9],
+                late::COUNTS[10].load(Ordering::Relaxed),
+                late::COUNTS[11].load(Ordering::Relaxed)
+            );
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2240,15 +2362,25 @@ mod tests {
         plan(does, 2, true, &mut None).unwrap()
     }
 
+    /// The tests of the learned pages run one at a time, the registry
+    /// forgotten between them: the pages are global, and heap reuse gives
+    /// one test's leftovers to the next.
+    fn learned_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        late::reset();
+        guard
+    }
+
     /// A place written between sending and landing is learned, page by page;
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
-        // Two pages of memory of our own, page-aligned, as title memory. Never
-        // freed: pages learned stay learned, and another test must not get them.
-        let memory = vec![0u8; 4 * 4096].leak();
+        let _guard = learned_test_lock();
+        // Two pages of memory of our own, page-aligned, as title memory.
+        let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
-        late::forget(memory.as_ptr() as usize, memory.as_ptr() as usize + memory.len());
+        late::forget_pages(page, page + 2 * 4096);
         let (kept, changed) = (page, page + 4096 + 64);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
@@ -2268,10 +2400,10 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
-        // Never freed, as above.
-        let memory = vec![0u8; 4 * 4096].leak();
+        let _guard = learned_test_lock();
+        let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
-        late::forget(memory.as_ptr() as usize, memory.as_ptr() as usize + memory.len());
+        late::forget_pages(page, page + 2 * 4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];

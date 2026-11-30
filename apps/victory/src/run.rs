@@ -383,6 +383,12 @@ pub fn run(
     if let Some(dir) = cfg.prepare_page_files()? {
         victory_hle::modules::xmem::use_page_files(dir);
     }
+    if std::env::var("VICTORY_CARD_CPU_FILE").as_deref() == Ok("1") {
+        // cache_subdir enforces the asset policy; the absolute path survives
+        // a title changing its process working directory after startup.
+        let folder = cfg.cache_subdir("cpu-mirrors")?.canonicalize()?;
+        victory_hle::cpu_mirror_files(folder)?;
+    }
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
@@ -917,18 +923,6 @@ pub fn run(
     Ok(())
 }
 
-/// Whether a bindings file binds the stock keys ([`crate::play::MNK_BINDINGS`]): its lines, without
-/// comments, blank lines and the mouse sensitivity, as the stock file's.
-fn stock_keys(text: &str) -> bool {
-    fn keys(text: &str) -> Vec<String> {
-        text.lines()
-            .map(|l| l.split('#').next().unwrap_or("").split_whitespace().collect::<String>())
-            .filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("sensitivity="))
-            .collect()
-    }
-    !text.trim().is_empty() && keys(text) == keys(crate::play::MNK_BINDINGS)
-}
-
 /// Whether the settings ask for keyboard prompts: CONTROLS is KEYBOARD
 /// (`VICTORY_CONTROLS=keyboard`) or MOUSE AND KEYBOARD is on (`VICTORY_MNK=1`).
 fn keyboard_selected() -> bool {
@@ -953,17 +947,6 @@ mod prompt_choice_tests {
         assert!(!keyboard_selected_by(Some("gamepad"), None));
         assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
     }
-
-    /// A bindings file with the stock keys keeps the keyboard prompts whatever its sensitivity; one
-    /// with a key moved does not.
-    #[test]
-    fn stock_keys_whatever_the_sensitivity() {
-        let stock = crate::play::MNK_BINDINGS;
-        assert!(super::stock_keys(stock));
-        assert!(super::stock_keys(&stock.replace("Sensitivity = 0.135", "Sensitivity = 0.060")));
-        assert!(!super::stock_keys(&stock.replace("LB = Tab", "LB = Q")));
-        assert!(!super::stock_keys(""));
-    }
 }
 
 #[cfg(windows)]
@@ -975,13 +958,8 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
         return;
     };
-    // The keyboard prompts show the stock keys: a bindings file whose keys differ keeps the gamepad
-    // pictures. `play` always names one with MOUSE AND KEYBOARD on (written with the stock keys the
-    // first time), so a file with the stock keys (the sensitivity aside) still gets the keys.
-    if let Some(file) = std::env::var_os("VICTORY_MNK_BINDINGS")
-        && !stock_keys(&std::fs::read_to_string(&file).unwrap_or_default())
-    {
-        println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
+    if !victory_hle::modules::gameinput::uses_stock_key_prompts() {
+        println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
         return;
     }
     // SAFETY: the original executable's hash matched this build. The mapped

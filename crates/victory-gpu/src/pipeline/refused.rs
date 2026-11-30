@@ -232,35 +232,6 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
-thread_local! {
-    /// Set when the host refused a pipeline only because it ran out of memory, and
-    /// the device is still there. Such a refusal says nothing about the shader: on a
-    /// card whose budget is nearly spent the title's streaming runs the process past
-    /// it for a second or two, and a compile that happens to land in that second is
-    /// refused, while the same compile a second later succeeds (#2520, where 157
-    /// pipelines stayed refused for a whole run and dropped 30-60 % of the draws
-    /// after the memory had recovered).
-    ///
-    /// Per thread, as `memguard`'s `DEFERRED`: [`failed`] runs on the thread that
-    /// builds the pipeline (`HostPipeline::new`, inside `make::Pending::make_with`),
-    /// and with one flag for the whole process a pipeline worker took the refusal
-    /// of another (built meanwhile, or refused for another reason), which then
-    /// stood for the run after all.
-    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a refusal on this thread since the last call was the host running
-/// out of memory: the caller asks this after a build came back empty, and
-/// makes the pipeline again later rather than recording it as refused for the
-/// run. (Asked before a build too, so nothing earlier on the thread counts.)
-pub(crate) fn take_out_of_memory() -> bool {
-    OUT_OF_MEMORY.replace(false)
-}
-
-/// The one code that means "no memory right now" rather than "this cannot be
-/// made": `E_OUTOFMEMORY`, as `0x8007000E`.
-const E_OUTOFMEMORY: u32 = 0x8007_000E;
-
 fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     f(seen.get_or_insert_with(|| Seen {
@@ -285,31 +256,34 @@ fn key(shaders: &[std::sync::Arc<Shader>]) -> String {
 
 /// Logs a pipeline the host refused, once per key, and counts it by reason.
 /// `stage` is the part that refused it (compute, graphics, mesh, stream,
-/// root signature).
+/// root signature). A queued build supplies its own failure flag. Return
+/// true when that build should retry later and skip synchronous fallback.
 pub(crate) fn failed(
     stage: &'static str,
     shaders: &[std::sync::Arc<Shader>],
     error: &windows::core::Error,
     code: &[&[u8]],
-) {
-    // A compile the memory guard put off gives the driver's E_OUTOFMEMORY but is no
-    // refusal: it is made again later. Counted here, a Linux run's 46 "failed
-    // 0x8007000e" pipelines were all put off for a commit floor (2026-11-29).
-    if crate::memguard::deferred() {
-        return;
+    driver_oom: Option<&mut bool>,
+) -> bool {
+    // The allocation guard deliberately returns the same HRESULT as the driver.
+    // It already marked this worker and logged the admission refusal.
+    let oom = error.code() == windows::Win32::Foundation::E_OUTOFMEMORY;
+    if oom && driver_oom.is_some() && crate::memguard::deferred() {
+        return true;
     }
-    let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
     let removed = host
         // SAFETY: a plain query of the device.
         .and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err())
         .map(|e| e.code().0 as u32);
-    // Out of memory, with the device still there: the pipeline is not refused
-    // for the run, only not made yet, and `make` asks again after its wait.
-    if hr == E_OUTOFMEMORY && removed.is_none() {
-        OUT_OF_MEMORY.set(true);
+    if let Some(mark) = driver_oom
+        && oom && host.is_some() && removed.is_none()
+    {
+        *mark = true;
+        return true;
     }
+    let key = key(shaders);
     let messages = host.and_then(|h| h.log_messages());
     let lacks = lacks(code);
     let reason = if !lacks.is_empty() {
@@ -340,6 +314,7 @@ pub(crate) fn failed(
             "host pipeline failed (logged once per key)"
         );
     }
+    false
 }
 
 /// The result of a `VICTORY_SHADER_CAPS` retry.
@@ -355,6 +330,20 @@ fn retried(shaders: &[std::sync::Arc<Shader>], made: &windows::core::Result<ID3D
     }
 }
 
+fn retry_if(
+    enabled: bool,
+    shaders: &[std::sync::Arc<Shader>],
+    code: &[&[u8]],
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> Option<ID3D12PipelineState> {
+    if crate::memguard::deferred() || !enabled || !lacks(code).is_empty() {
+        return None;
+    }
+    let made = create();
+    retried(shaders, &made);
+    made.ok()
+}
+
 /// Under `VICTORY_SHADER_CAPS=1`, a refused pipeline whose shaders ask for
 /// nothing the device lacks, made once more by `create` (straight from the driver).
 pub(crate) fn retry(
@@ -362,14 +351,7 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    // Not a compile the memory guard put off: straight from the driver, the retry
-    // would make it past the guard while the PC is short of memory.
-    if !retry_on() || !lacks(code).is_empty() || crate::memguard::deferred() {
-        return None;
-    }
-    let made = create();
-    retried(shaders, &made);
-    made.ok()
+    retry_if(retry_on(), shaders, code, create)
 }
 
 /// A shader that does not translate, counted once by hash.
@@ -406,37 +388,87 @@ pub(crate) fn summary(always: bool) {
 }
 
 #[cfg(test)]
-mod tests {
-    /// A compile the memory guard put off is not counted as a refused pipeline
-    /// (it is made again later), nor retried past the guard; a refusal of the
-    /// driver's own is counted.
-    #[test]
-    fn a_compile_put_off_for_memory_is_no_failure() {
-        let error = crate::memguard::refusal();
-        let keys = || super::seen(|s| s.keys.len());
-        let before = keys();
-        crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
-        super::failed("graphics", &[], &error, &[]);
-        assert_eq!(keys(), before, "put off: not recorded");
-        assert!(super::retry(&[], &[], || panic!("not made past the guard")).is_none());
-        assert!(crate::memguard::take_deferred());
-        super::failed("graphics", &[], &error, &[]);
-        assert!(keys() >= before.max(1), "the driver's own refusal is recorded");
-    }
+pub(super) fn recorded(shaders: &[std::sync::Arc<Shader>]) -> bool {
+    let k = key(shaders);
+    seen(|s| s.keys.contains(&k))
 }
 
 #[cfg(test)]
-mod oom_tests {
+pub(super) fn forget_for_test(shaders: &[std::sync::Arc<Shader>]) {
+    let k = key(shaders);
+    seen(|s| {
+        s.keys.remove(&k);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, OnceLock};
+
     use super::*;
-    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+
+    fn synthetic_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: hash.as_bytes().to_vec(),
+            ambient: None,
+            mirror: None,
+            translated: OnceLock::new(),
+            masked: false,
+            masked_twin: OnceLock::new(),
+        })
+    }
 
     #[test]
-    fn first_oom_is_shared_by_load_and_create_and_independent_per_stage() {
-        let seen = AtomicU8::new(0);
-        for stage in [PipelineStage::Mesh, PipelineStage::Compute, PipelineStage::Graphics] {
-            assert!(!stage.first_oom(&seen, E_INVALIDARG));
-            assert!(stage.first_oom(&seen, E_OUTOFMEMORY));
-            assert!(!stage.first_oom(&seen, E_OUTOFMEMORY));
-        }
+    fn deferred_compile_is_not_recorded_and_does_not_invoke_retry() {
+        crate::memguard::take_deferred();
+        let shaders = [synthetic_shader("compute", "synthetic_deferred_refused_01")];
+        forget_for_test(&shaders);
+        let retried_before = seen(|s| s.retried);
+
+        crate::memguard::refuse_compile("synthetic-deferred", crate::memguard::Verdict::Commit, None);
+        assert!(crate::memguard::deferred());
+
+        // A queued build (with its own failure flag) is put off, not refused.
+        let mut driver_oom = false;
+        assert!(failed("compute", &shaders, &crate::memguard::refusal(), &[], Some(&mut driver_oom)));
+        assert!(!recorded(&shaders), "deferred compile must not be recorded as refused");
+        assert!(crate::memguard::deferred(), "deferred flag must remain set for make.rs");
+
+        let mut create_called = false;
+        let retried_pso = retry_if(true, &shaders, &[], || {
+            create_called = true;
+            Err(crate::memguard::refusal())
+        });
+        assert!(retried_pso.is_none());
+        assert!(!create_called, "retry closure must not bypass compilemem when deferred");
+        assert_eq!(seen(|s| s.retried), retried_before);
+        assert!(crate::memguard::deferred(), "deferred flag must still be set after skipped retry");
+        assert!(crate::memguard::take_deferred(), "make.rs observes and consumes deferred");
+        assert!(!crate::memguard::deferred());
+    }
+
+    #[test]
+    fn non_deferred_failure_is_recorded_and_retry_runs_when_enabled() {
+        crate::memguard::take_deferred();
+        let shaders = [synthetic_shader("compute", "synthetic_real_refused_01")];
+        forget_for_test(&shaders);
+        let retried_before = seen(|s| s.retried);
+
+        assert!(!failed("compute", &shaders, &crate::memguard::refusal(), &[], None));
+        assert!(recorded(&shaders), "non-deferred failure must be recorded");
+
+        let mut create_called = false;
+        let retried_pso = retry_if(true, &shaders, &[], || {
+            create_called = true;
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+        });
+        assert!(retried_pso.is_none());
+        assert!(create_called, "retry closure runs when enabled and not deferred");
+        assert_eq!(seen(|s| s.retried), retried_before + 1);
+        assert!(!crate::memguard::deferred());
+
+        forget_for_test(&shaders);
     }
 }

@@ -433,38 +433,6 @@ pub fn try_keys(dir: &Path) -> io::Result<Vec<String>> {
     Ok(all)
 }
 
-/// The keys (as the early list writes them) of the pipelines known in `dir`
-/// that a run waits for when one is first asked for: compute pipelines, and
-/// passes over the screen without a mesh stage (`make::Pending`'s `screen`).
-/// A draw of another pipeline is dropped while it is made; these are the
-/// ones whose compile the game stopped for (`victory warm --waited`).
-pub fn waited(dir: &Path) -> HashSet<String> {
-    let mut all = HashSet::new();
-    let _ = walk_pipelines(dir, |_, e| {
-        if waited_entry(e) == Some(true) {
-            all.insert(e[..16].iter().map(|b| format!("{b:02x}")).collect());
-        }
-    });
-    all
-}
-
-fn waited_entry(entry: &[u8]) -> Option<bool> {
-    let mut rest = entry.get(16..)?;
-    let (&count, after) = rest.split_first()?;
-    rest = after;
-    let mut stages = Vec::new();
-    for _ in 0..count {
-        let (head, after) = rest.split_first_chunk::<33>()?;
-        stages.push(*STAGES.get(usize::from(head[0]))?);
-        rest = after;
-    }
-    let (&graphics, rest) = rest.split_first()?;
-    Some(match graphics {
-        0 => !stages.is_empty() && stages.iter().all(|&s| s == "compute"),
-        _ => !stages.contains(&"mesh") && GraphicsState::get(rest)?.screen_pass(),
-    })
-}
-
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -475,6 +443,77 @@ pub fn fingerprint() -> String {
     }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// What a driver's cached pipelines depend on besides what is in each of them
+/// (its name, [`names`]): the driver and the order of the static samplers.
+/// Not the translator: a pipeline whose translated code a change of the
+/// translator or of its settings left as it was keeps its name, and the
+/// driver keeps it by what is in it.
+pub fn made_for() -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"by name\n");
+    if let Some(host) = crate::host::host() {
+        h.update(&host.driver().to_le_bytes());
+    }
+    h.update(&super::samplers::order());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// The library name of each pipeline of `which` (numbers in the file), in
+/// that order, as this process makes it (`HostPipeline::name_of`): the hash
+/// of its translated code, root signature and graphics state. `None` where
+/// it has no host pipeline here (a translation that fails, a stage the host
+/// lacks). Named on `threads` threads; nothing is compiled.
+pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |_, hash, at, len| {
+        places.insert(hash, (at, len));
+    });
+    let wanted: HashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    let mut entries = vec![Vec::new(); which.len()];
+    if walk_pipelines(dir, |n, bytes| {
+        if let Some(&i) = wanted.get(&n) {
+            entries[i] = bytes.to_vec();
+        }
+    })
+    .is_err()
+    {
+        return vec![None; which.len()];
+    }
+    let threads = threads.clamp(1, which.len().max(1));
+    let (places, entries) = (&places, &entries);
+    let mut named = vec![None; which.len()];
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+                    let mut read = |hash: &[u8; 32]| {
+                        let &(at, len) = places.get(hash)?;
+                        let mut bytes = vec![0; len as usize];
+                        file.seek(SeekFrom::Start(at)).ok()?;
+                        file.read_exact(&mut bytes).ok()?;
+                        Some(bytes)
+                    };
+                    (t..entries.len())
+                        .step_by(threads)
+                        .map(|i| {
+                            let name = parse(&entries[i], &mut read)
+                                .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
+                            (i, name)
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (i, name) in worker.join().unwrap_or_default() {
+                named[i] = name;
+            }
+        }
+    });
+    named
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is

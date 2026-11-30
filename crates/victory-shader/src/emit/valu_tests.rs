@@ -209,6 +209,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2371,6 +2372,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2583,6 +2585,7 @@ fn build_table_typed_cs(
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -3337,4 +3340,887 @@ fn ldexp_keeps_every_factor_normal() {
             "{backend}: ldexp({a:e}, {n}) = {got:e}, not {want:e}"
         );
     });
+}
+
+#[test]
+fn v_cmp_class_f32_matches_rdna2() {
+    let build_mod = |abs0: bool, neg0: bool| {
+        let [mut w0, mut w1] = vop3(0x088, 6, vgpr(1), vgpr(2), 0);
+        if abs0 {
+            w0 |= 1 << 8;
+        }
+        if neg0 {
+            w1 |= 1 << 29;
+        }
+        let sel = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+        build_valu_cs(&[w0, w1, sel[0], sel[1]])
+    };
+    let plain = build_mod(false, false);
+    let neg = build_mod(false, true);
+    let abs = build_mod(true, false);
+    let abs_neg = build_mod(true, true);
+
+    // SDWA: v_cmp_class_f32_sdwa s6, -v1, v2 src0_sel:WORD_0 src1_sel:DWORD.
+    // Zero-extending WORD_0 of 0xDEAD_0001 yields +denormal 0x0000_0001;
+    // bitwise `neg` must flip bit 31 to -denormal 0x8000_0001 (class 4),
+    // not flush under FTZ to -0.0 (class 5).
+    let sdwa_w0 = 0x7C00_0000 | 0x088 << 17 | 2 << 9 | 0xF9;
+    let sdwa_ext = 1 | 6 << 8 | 1 << 15 | 4 << 16 | 1 << 20 | 6 << 24;
+    let sel = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+    let sdwa_word0_neg = build_valu_cs(&[sdwa_w0, sdwa_ext, sel[0], sel[1]]);
+
+    let classes: &[(u32, u32)] = &[
+        (0x7F80_0001, 0), // +sNaN (quiet bit 0x0040_0000 clear)
+        (0xFFBF_FFFF, 0), // -sNaN
+        (0x7FC0_0000, 1), // +qNaN
+        (0xFFC0_0001, 1), // -qNaN
+        (0xFF80_0000, 2), // -inf
+        (0xBF80_0000, 3), // -normal (-1.0)
+        (0x8000_0001, 4), // -denormal
+        (0x8000_0000, 5), // -0.0
+        (0x0000_0000, 6), // +0.0
+        (0x0000_0001, 7), // +denormal
+        (0x3F80_0000, 8), // +normal (+1.0)
+        (0x7F80_0000, 9), // +inf
+    ];
+    let classify = |bits: u32| -> u32 {
+        let exp = (bits >> 23) & 0xFF;
+        let mant = bits & 0x007F_FFFF;
+        let sign = bits >> 31;
+        if exp == 0xFF && mant != 0 {
+            u32::from(mant & 0x0040_0000 != 0)
+        } else {
+            let pos = if exp == 0xFF {
+                9
+            } else if exp == 0 {
+                if mant == 0 { 6 } else { 7 }
+            } else {
+                8
+            };
+            if sign != 0 { 11 - pos } else { pos }
+        }
+    };
+
+    for (label, cs, xform) in [
+        ("plain", &plain, (|b: u32| b) as fn(u32) -> u32),
+        ("neg", &neg, |b| b ^ 0x8000_0000),
+        ("abs", &abs, |b| b & 0x7FFF_FFFF),
+        ("abs+neg", &abs_neg, |b| (b & 0x7FFF_FFFF) ^ 0x8000_0000),
+    ] {
+        let mut cases = Vec::new();
+        for &(bits, base_cls) in classes {
+            if label == "plain" {
+                assert_eq!(classify(bits), base_cls);
+            }
+            let cls = classify(xform(bits));
+            cases.push(([bits, 1u32 << cls, 0, 0], 1u32));
+            cases.push(([bits, 0x3FF & !(1u32 << cls), 0, 0], 0u32));
+        }
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+        run_cases(cs, &inputs, |backend, i, inp, got| {
+            let want = cases[i].1;
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f32[{label}]({:#010x}, {:#05x}) = {got}, want {want}",
+                inp[0], inp[1],
+            );
+        });
+    }
+
+    let sdwa_cases: &[([u32; 4], u32)] = &[
+        ([0xDEAD_0001, 1 << 4, 0, 0], 1), // -denormal
+        ([0xDEAD_0001, 1 << 5, 0, 0], 0), // must not flush to -0.0
+        ([0xBEEF_0000, 1 << 5, 0, 0], 1), // -0.0
+    ];
+    let sdwa_in: Vec<[u32; 4]> = sdwa_cases.iter().map(|c| c.0).collect();
+    run_cases(&sdwa_word0_neg, &sdwa_in, |backend, i, inp, got| {
+        let want = sdwa_cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_cmp_class_f32_sdwa(-word0({:#010x}), {:#05x}) = {got}, want {want}",
+            inp[0], inp[1],
+        );
+    });
+}
+
+#[test]
+fn add_scc_carry_in_table_and_code_addresses_runs_on_host() {
+    // Load the UAV descriptor through `s_add_u32 lo, s4, 0` + `src_scc` in
+    // the high half (`s_add_u32 s7, 0/src_scc, src_scc/0` and `s_mov_b32 s7, src_scc`).
+    for (hi_inst, add_k) in [
+        (0x8007_FD80u32, 1u32), // s_add_u32 s7, 0, src_scc
+        (0x8007_80FD, 2),       // s_add_u32 s7, src_scc, 0
+        (0xBE87_03FD, 3),       // s_mov_b32 s7, src_scc
+    ] {
+        let shader = build_valu_cs(&[
+            0x8006_8004,                         // s_add_u32 s6, s4, 0
+            hi_inst,                             // s7 = 0 + SCC
+            0xF408_0203,                         // s_load_dwordx4 s[8:11], s[6:7], null
+            0xFA00_0000,                         // ^
+            0x25 << 25 | 1 << 9 | (128 + add_k), // v_add_nc_u32 v0, add_k, v1
+        ]);
+        run_cases(&shader, &[[10, 0, 0, 0]], |backend, _, _, got| {
+            assert_eq!(got, 10 + add_k, "{backend}: {hi_inst:#010x}");
+        });
+    }
+
+    // `CODE` table: `s_getpc_b64 s[6:7]` + `s_add_u32 s6, s6, 32` + `s_add_u32 s7, s7, src_scc`.
+    let mut words = vec![s_mov_b32(5, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&[
+        0xBE86_1F00,              // s_getpc_b64 s[6:7] (returns P + 4)
+        0x8006_A006,              // s_add_u32 s6, s6, 32 (points right after S_ENDPGM)
+        0x8007_FD07,              // s_add_u32 s7, s7, src_scc
+        0xF400_0303,              // s_load_dword s12, s[6:7], null
+        0xFA00_0000,              // ^
+        vop1(0x001, 0, sgpr(12)), // v_mov_b32 v0, s12
+    ]);
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
+    words.push(0xCAFE_BABE);
+
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .unwrap();
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+        assert_eq!(got, 0xCAFE_BABE, "{backend}");
+    });
+}
+
+/// SMEM `s_load_dwordx4` (count 2) or `s_load_dwordx8` (count 3) with byte offset.
+const fn smem_load(count_code: u8, dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | (count_code as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        125 << 25 | (byte_off & 0x1F_FFFF),
+    ]
+}
+
+/// MIMG instruction (`dim` 3 = CUBE).
+const fn mimg_cube(
+    op: u8,
+    vdata: u8,
+    vaddr: u8,
+    srsrc: u8,
+    ssamp: u8,
+    dmask: u8,
+    a16: bool,
+) -> [u32; 2] {
+    [
+        0x3C << 26 | (op as u32) << 18 | (dmask as u32) << 8 | 3 << 3,
+        (vaddr as u32)
+            | (vdata as u32) << 8
+            | ((srsrc as u32 >> 2) & 0x1F) << 16
+            | ((ssamp as u32 >> 2) & 0x1F) << 21
+            | (a16 as u32) << 30,
+    ]
+}
+
+/// Builds a 1-thread compute shader with root constants `s0..s3` copied into
+/// `v1..v4`, SRV 0 (`s[8:15]`) at view heap index 0, raw UAV (`s[20:23]`) at
+/// view heap index 1, and point-clamp sampler (`s[16:19]`) at sampler index 0.
+/// `body` writes `uav_dwords` result dwords starting at `v0`.
+fn build_cube_cs(body: &[u32], uav_dwords: u8) -> HostShader {
+    let mut words = Vec::new();
+    // Copy user SGPR s5 (sampler table) into s6 before zeroing s5 for s[4:5].
+    words.push(s_mov_b32(6, 5));
+    words.push(s_mov_b32(7, 0x80));
+    words.push(s_mov_b32(5, 0x80));
+    words.extend_from_slice(&smem_load(0x03, 8, 4, 0));
+    words.extend_from_slice(&smem_load(0x02, 16, 6, 0));
+    words.extend_from_slice(&smem_load(0x02, 20, 4, 32));
+    for i in 0..4u8 {
+        words.push(vop1(0x001, i + 1, sgpr(i)));
+    }
+    words.extend_from_slice(body);
+    for k in 0..uav_dwords {
+        words.extend_from_slice(&buffer_store_dword(k, 20, 4 * u16::from(k)));
+    }
+    words.push(S_ENDPGM);
+
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 5,
+                slot: 2,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 4,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 5,
+                slot: 2,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 6 << 1,
+            threads: [1, 1, 1],
+        }),
+        code,
+    };
+
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
+    };
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        let ours = copy[4..20].to_vec();
+        v.validate(&mut copy).expect("DXIL validation failed");
+        assert_eq!(copy[4..20], ours[..], "container hash mismatch");
+    }
+
+    shader
+}
+
+/// Runs `shader` on every SM 6.6 adapter (`Host::adapters`, including hardware
+/// GPUs and WARP) with `srv` at heap index 0 and a raw UAV of `uav_dwords` at
+/// heap index 1.
+fn run_cube_cases(
+    shader: &HostShader,
+    srv: View,
+    uav_dwords: u32,
+    cases: &[[u32; 4]],
+    mut check: impl FnMut(&str, usize, [u32; 4], &[u32]),
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let samplers = [D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }];
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let adapters = Host::adapters();
+    assert!(
+        !adapters.is_empty(),
+        "no SM 6.6 hardware or WARP device available"
+    );
+    let views = [srv, View::RawUav(uav_dwords)];
+    for (label, host) in &adapters {
+        eprintln!("cube test adapter: {label}");
+        let (root, pso) = host
+            .compute_pipeline(shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        for (i, &inputs) in cases.iter().enumerate() {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => inputs[u.dword as usize],
+                    (RootType::Table, 1 | 2) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &views,
+                        samplers: &samplers,
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            check(label, i, inputs, &out[0]);
+        }
+    }
+}
+
+#[test]
+fn cube_array_samples_layers_faces_and_clamped_ids() {
+    // 2-cube array (12 faces, 4x4 per face): each texel encodes layer, face
+    // and (x, y) in RGBA so both layer/face selection and s/t direction
+    // reconstruction are checked on every face of every layer.
+    let mut texels = Vec::with_capacity(12 * 16);
+    for layer in 0..2u32 {
+        for face in 0..6u32 {
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    texels.push([
+                        (10 * layer + face) as f32,
+                        x as f32,
+                        y as f32,
+                        (100 + layer) as f32,
+                    ]);
+                }
+            }
+        }
+    }
+
+    // v1 = s, v2 = t, v3 = layer, v4 = face:
+    // v_fma_f32 v3, v3, 8.0, v4  (VOP3 0x14b, src1 = literal 0x4100_0000)
+    // image_sample_lz v[0:3], v[1:3], s[8:15], s[16:19] dmask:0xf dim:CUBE
+    let [fma_w0, fma_w1] = vop3(0x14b, 3, vgpr(3), 255, vgpr(4));
+    let [img_w0, img_w1] = mimg_cube(0x27, 0, 1, 8, 16, 0xF, false);
+    let shader = build_cube_cs(&[fma_w0, fma_w1, 0x4100_0000, img_w0, img_w1], 4);
+
+    // Centre of texel (x=2, y=1) in [1, 2] face space: 1.0 + (idx + 0.5) / 4.0.
+    let (s, t) = (1.625f32.to_bits(), 1.375f32.to_bits());
+    let mut cases = Vec::new();
+    let mut expected = Vec::new();
+    for layer in 0..2u32 {
+        // Faces 0..=5 plus out-of-range 6 and 7, which clamp to face 5 (-Z)
+        // of the same layer on RDNA2.
+        for face in 0..8u32 {
+            cases.push([s, t, (layer as f32).to_bits(), (face as f32).to_bits()]);
+            expected.push((layer, face.min(5)));
+        }
+    }
+    run_cube_cases(
+        &shader,
+        View::CubeArray(4, 2, &texels),
+        4,
+        &cases,
+        |backend, i, inp, got| {
+            let (layer, clamped_face) = expected[i];
+            let want_r = (10 * layer + clamped_face) as f32;
+            let got_rgba = [got[0], got[1], got[2], got[3]].map(f32::from_bits);
+            assert_eq!(
+                got_rgba,
+                [want_r, 2.0, 1.0, (100 + layer) as f32],
+                "{backend}: layer={} face={} got {got_rgba:?}",
+                f32::from_bits(inp[2]),
+                f32::from_bits(inp[3]),
+            );
+        },
+    );
+
+    // Literal-operand reproducer: v3 = 10.0 (layer 1, face 2 = +Y)
+    // with no v_fma in the shader still infers TextureCubeArray and reads 12.0.
+    let const_face = build_cube_cs(
+        &[
+            0x7E02_02FF,
+            0x3FC0_0000, // v_mov_b32 v1, 1.5
+            0x7E04_02FF,
+            0x3FC0_0000, // v_mov_b32 v2, 1.5
+            0x7E06_02FF,
+            0x4120_0000, // v_mov_b32 v3, 10.0
+            mimg_cube(0x27, 0, 1, 8, 16, 0x1, false)[0],
+            mimg_cube(0x27, 0, 1, 8, 16, 0x1, false)[1],
+        ],
+        1,
+    );
+    run_cube_cases(
+        &const_face,
+        View::CubeArray(4, 2, &texels),
+        1,
+        &[[0; 4]],
+        |backend, _, _, got| {
+            assert_eq!(
+                f32::from_bits(got[0]),
+                12.0,
+                "{backend}: constant face 10.0"
+            );
+        },
+    );
+}
+
+#[test]
+fn cube_samples_bare_faces_on_plain_cube_view() {
+    // Plain 1-cube view (`D3D12_SRV_DIMENSION_TEXTURECUBE`): a bare face
+    // operand stays `TextureCube` (kind 5) without regressing single cubes.
+    let mut texels = Vec::with_capacity(6 * 16);
+    for face in 0..6u32 {
+        for _ in 0..16 {
+            texels.push([face as f32, 0.0, 0.0, 1.0]);
+        }
+    }
+    let [img_w0, img_w1] = mimg_cube(0x27, 0, 1, 8, 16, 0x1, false);
+    let shader = build_cube_cs(&[img_w0, img_w1], 1);
+    let mid = 1.5f32.to_bits();
+    let cases: Vec<[u32; 4]> = (0..8u32)
+        .map(|f| [mid, mid, (f as f32).to_bits(), 0])
+        .collect();
+    run_cube_cases(
+        &shader,
+        View::Cube(4, 1, &texels),
+        1,
+        &cases,
+        |backend, f, _, got| {
+            let want = f.min(5) as f32;
+            assert_eq!(
+                f32::from_bits(got[0]),
+                want,
+                "{backend}: plain cube face {f}"
+            );
+        },
+    );
+}
+
+#[test]
+fn cube_array_gather_and_resinfo_match_rdna2() {
+    // 3-cube array (18 faces, 4x4 per face): texel = 100 * layer + 10 * face + y * 4 + x.
+    let mut texels = Vec::with_capacity(18 * 16);
+    for layer in 0..3u32 {
+        for face in 0..6u32 {
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    texels.push([(100 * layer + 10 * face + y * 4 + x) as f32; 4]);
+                }
+            }
+        }
+    }
+
+    // `image_gather4_lz` (0x47, dmask 1) with `v_fma_f32 v3, v3, 8.0, v4`.
+    let [fma_w0, fma_w1] = vop3(0x14b, 3, vgpr(3), 255, vgpr(4));
+    let [gat_w0, gat_w1] = mimg_cube(0x47, 0, 1, 8, 16, 0x1, false);
+    let gather_cs = build_cube_cs(&[fma_w0, fma_w1, 0x4100_0000, gat_w0, gat_w1], 4);
+    // At s = t = 1.5 (centre of the 4x4 face, footprint across texels (1,1)..(2,2)),
+    // all four gathered texels come from the requested (layer, face) and sum to
+    // 4 * (100 * layer + 10 * face) + (5 + 6 + 9 + 10) = 400 * layer + 40 * face + 30.
+    let mid = 1.5f32.to_bits();
+    let gather_cases = [
+        ([mid, mid, 0.0f32.to_bits(), 0.0f32.to_bits()], 0, 0),
+        ([mid, mid, 1.0f32.to_bits(), 2.0f32.to_bits()], 1, 2),
+        ([mid, mid, 2.0f32.to_bits(), 5.0f32.to_bits()], 2, 5),
+    ];
+    let g_in: Vec<[u32; 4]> = gather_cases.iter().map(|c| c.0).collect();
+    run_cube_cases(
+        &gather_cs,
+        View::CubeArray(4, 3, &texels),
+        4,
+        &g_in,
+        |backend, i, _, got| {
+            let (_, layer, face) = gather_cases[i];
+            let vals = [got[0], got[1], got[2], got[3]].map(f32::from_bits);
+            let sum: f32 = vals.iter().sum();
+            let want_sum = (400 * layer + 40 * face + 30) as f32;
+            assert_eq!(
+                sum, want_sum,
+                "{backend}: gather4 layer={layer} face={face} got {vals:?}"
+            );
+        },
+    );
+
+    // Standalone `image_get_resinfo v[0:3], v1, s[8:15] dmask:0xf dim:CUBE`:
+    // RDNA2 returns [width, height, 6 * cubes, levels] = [4, 4, 18, 1] for 3 cubes,
+    // and [4, 4, 12, 1] for 2 cubes.
+    let [res_w0, res_w1] = mimg_cube(0x0e, 0, 1, 8, 0, 0xF, false);
+    let resinfo_cs = build_cube_cs(&[res_w0, res_w1], 4);
+    run_cube_cases(
+        &resinfo_cs,
+        View::CubeArray(4, 3, &texels),
+        4,
+        &[[0; 4]],
+        |backend, _, _, got| {
+            assert_eq!(&got[..4], &[4, 4, 18, 1], "{backend}: 3-cube resinfo");
+        },
+    );
+    run_cube_cases(
+        &resinfo_cs,
+        View::CubeArray(4, 2, &texels[..12 * 16]),
+        4,
+        &[[0; 4]],
+        |backend, _, _, got| {
+            assert_eq!(&got[..4], &[4, 4, 12, 1], "{backend}: 2-cube resinfo");
+        },
+    );
+}
+
+/// Three-XOR swaps on a descriptor table SGPR (via `vcc_lo`, then `s_xor_b64`)
+/// preserve its root origin across lowering and run on hardware and WARP.
+#[test]
+fn three_xor_swap_tracks_table_through_vcc_and_64bit_pair() {
+    let mut words = vec![
+        s_mov_b32(12, 4),         // s12 = s4 (descriptor table)
+        s_mov_b32(106, 193),      // vcc_lo = -1
+        sop2(0x12, 12, 12, 106),  // s_xor_b32 s12, s12, vcc_lo
+        sop2(0x12, 106, 12, 106), // s_xor_b32 vcc_lo, s12, vcc_lo
+        sop2(0x12, 12, 12, 106),  // s_xor_b32 s12, s12, vcc_lo
+        s_mov_b32(14, 106),       // s14 = vcc_lo (descriptor table)
+        s_mov_b32(15, 0x80),      // s15 = 0
+        s_mov_b32(16, 0x80),      // s16 = 0
+        s_mov_b32(17, 0x80),      // s17 = 0
+        sop2(0x13, 14, 14, 16),   // s_xor_b64 s[14:15], s[14:15], s[16:17]
+        sop2(0x13, 16, 14, 16),   // s_xor_b64 s[16:17], s[14:15], s[16:17]
+        sop2(0x13, 14, 14, 16),   // s_xor_b64 s[14:15], s[14:15], s[16:17]
+    ];
+    words.extend_from_slice(&s_load_dwordx4(8, 16));
+    words.push(vop1(0x001, 0, sgpr(0))); // v_mov_b32 v0, s0
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
+
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code,
+    };
+
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .unwrap();
+
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    run_cases(&shader, &[[0xCAFE_BEEF, 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 0xCAFE_BEEF, "{backend}");
+    });
+}
+
+#[test]
+fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
+    // The first load covers lanes 0-15, which all add 128 to their
+    // offset. After restoring EXEC, lanes 16-31 still read at lane * 4.
+    let words: &[u32] = &[
+        s_mov_b32(4, 2),    // s4 = s2 (UAV table)
+        s_mov_b32(5, 0x80), // s5 = 0
+        s_load_dwordx4(8, 4)[0],
+        s_load_dwordx4(8, 4)[1],
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0 (byte offset = lane * 4)
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0 (UAV byte offset = lane * 4)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+        0x4A02_02FF,
+        128, // v_add_nc_u32 v1, 128, v1
+        0xDC30_8100,
+        0x0200_0001, // global_load_dword v2, v1, s[0:1] offset:256
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        0xDC30_8000,
+        0x0300_0001, // global_load_dword v3, v1, s[0:1]
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000,
+        0x8002_0204, // buffer_store_dword v2, v4, s[8:11], 0 offen
+        0xE070_1080,
+        0x8002_0304, // buffer_store_dword v3, v4, s[8:11], 0 offen offset:128
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 5,
+        layout: vec![
+            RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 2,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 3 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
+    }
+    let srv_data: Vec<u32> = (0..112u32).map(|i| 0x1000 + i).collect();
+    let mut want = vec![0u32; 64];
+    for lane in 0..32 {
+        if lane < 16 {
+            want[lane] = srv_data[96 + lane];
+            want[32 + lane] = srv_data[32 + lane];
+        } else {
+            want[lane] = 0;
+            want[32 + lane] = srv_data[lane];
+        }
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (
+                            0,
+                            Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]),
+                        ),
+                        (
+                            1,
+                            Root::View {
+                                srv: true,
+                                data: srv_data.clone(),
+                            },
+                        ),
+                    ],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+        assert_eq!(out[0], want, "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }

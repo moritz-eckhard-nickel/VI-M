@@ -291,6 +291,14 @@ impl GraphicsState {
         }
     }
 
+    /// A stream with neither a depth-stencil subobject nor a depth format
+    /// defaults to disabled depth testing.
+    pub(super) fn apply_stream_defaults(&mut self, has_depth_stencil: bool) {
+        if !has_depth_stencil && self.depth_format == DXGI_FORMAT_UNKNOWN {
+            self.depth.DepthEnable = false.into();
+        }
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
@@ -495,6 +503,16 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::build(shaders, g, None)
+    }
+
+    /// Only a queued game pipeline has a later demand on which to retry.
+    /// Offline warmers and direct callers retain their usual failure diagnostics.
+    pub(super) fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        mut driver_oom: Option<&mut bool>,
+    ) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -602,6 +620,9 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            // (a hardware ray tracing structure, `VICTORY_HW_RT`)
+                            || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                                .contains(&slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -654,7 +675,7 @@ impl HostPipeline {
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
+                    MipLODBias: s.mip_lod_bias_for_host(),
                     MaxAnisotropy: s.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
@@ -671,7 +692,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("root signature", shaders, &e, &dxils);
+                super::refused::failed("root signature", shaders, &e, &dxils, driver_oom.as_deref_mut());
                 return None;
             }
         };
@@ -714,9 +735,12 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("compute", shaders, &e, &dxils);
+                    if super::refused::failed("compute", shaders, &e, &dxils, driver_oom.as_deref_mut()) {
+                        return None;
+                    }
                     super::refused::retry(shaders, &dxils, create)?
                 }
             };
@@ -799,6 +823,7 @@ impl HostPipeline {
             );
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     // A mesh pipeline is refused with E_OUTOFMEMORY while an
                     // upload burst holds the card's budget, and the draw then
@@ -843,7 +868,7 @@ impl HostPipeline {
                         Err(e) => {
                             // Recorded only now: one made on a retry is not a refusal.
                             let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                            super::refused::failed("mesh", shaders, &e, &dxils);
+                            super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut());
                             return None;
                         }
                     }
@@ -943,7 +968,12 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
+        if made.is_err() && super::library::naming_only() {
+            return None;
+        }
+        if made.as_ref().is_err_and(|e| driver_oom.is_none() || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY)
+            && rect_gs.is_some() && !crate::memguard::deferred()
+        {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
@@ -955,7 +985,9 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("graphics", shaders, &e, &dxils);
+                if super::refused::failed("graphics", shaders, &e, &dxils, driver_oom) {
+                    return None;
+                }
                 if depth_bounds {
                     return None;
                 }
@@ -1013,6 +1045,18 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+        })
+    }
+}
+
+impl HostPipeline {
+    /// The library name [`HostPipeline::new`] would give this pipeline (the
+    /// hash of its translated code, root signature and state), found without
+    /// asking the driver for anything but the root signature; `None` where it
+    /// would have none.
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g);
         })
     }
 }
@@ -1999,6 +2043,7 @@ mod tests {
         let translated = std::sync::OnceLock::new();
         let _ = translated.set(Some(Translated {
             host: victory_shader::emit::HostShader {
+                ray_queries: Default::default(),
                 stage: hw,
                 dxil,
                 user_data,
@@ -3151,6 +3196,58 @@ mod tests {
         );
     }
 
+    /// Immediate console samplers can carry signed 14-bit 6.8 mip LOD biases
+    /// outside D3D12's `[-16.0, 15.99]` static-sampler range; clamping lets
+    /// `D3D12SerializeVersionedRootSignature` accept them.
+    #[test]
+    fn out_of_range_static_sampler_mip_lod_bias_serializes_for_host() {
+        use victory_shader::emit::StaticSampler;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let aniso_point_mip = crate::sampler::aniso_point_mip(&host.device);
+        let raw_samplers = [
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_2800, 0x8000_0000]), // -24.0
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_2000, 0x8000_0000]), // -32.0
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_1800, 0x8000_0000]), // +24.0
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_1FFF, 0x8000_0000]), // +31.996
+        ];
+        let clamped: Vec<D3D12_STATIC_SAMPLER_DESC> = raw_samplers
+            .iter()
+            .enumerate()
+            .map(|(n, s)| {
+                let bias = s.mip_lod_bias_for_host();
+                assert!(
+                    (D3D12_MIP_LOD_BIAS_MIN..=D3D12_MIP_LOD_BIAS_MAX).contains(&bias),
+                    "clamped bias {bias} outside D3D12 bounds"
+                );
+                D3D12_STATIC_SAMPLER_DESC {
+                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip) as i32),
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                    MipLODBias: bias,
+                    MaxAnisotropy: s.max_anisotropy,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                    MinLOD: s.min_lod,
+                    MaxLOD: s.max_lod,
+                    ShaderRegister: n as u32,
+                    RegisterSpace: SAMPLER_SPACE,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }
+            })
+            .collect();
+        root_signature(&host.device, &[], &clamped, true)
+            .expect("clamped static samplers serialize");
+
+        // Confirm D3D12 itself rejects the unclamped -24.0 value.
+        let mut unclamped = clamped[0];
+        unclamped.MipLODBias = raw_samplers[0].mip_lod_bias;
+        assert!(root_signature(&host.device, &[], &[unclamped], true).is_err());
+    }
+
     #[repr(C, align(8))]
     struct TargetsSub(u32, D3D12_RT_FORMAT_ARRAY);
 
@@ -3386,5 +3483,126 @@ mod tests {
             }
             assert!(bad.is_empty(), "D3D12 debug layer errors: {bad:#?}");
         }
+    }
+
+    fn read_graphics(words: &[u32]) -> GraphicsState {
+        let stream: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        super::super::read_stream_graphics(&stream)
+    }
+
+    #[test]
+    fn omitted_stream_depth_defaults_to_dsv_format() {
+        let state = read_graphics(&[]);
+        assert_eq!(state.depth_format, DXGI_FORMAT_UNKNOWN);
+        assert!(!state.depth.DepthEnable.as_bool());
+
+        for (format, enabled) in [(DXGI_FORMAT_UNKNOWN, false), (DXGI_FORMAT_D32_FLOAT, true)] {
+            let state = read_graphics(&[16, format.0 as u32]);
+            assert_eq!(state.depth_format, format);
+            assert_eq!(state.depth.DepthEnable.as_bool(), enabled, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_stream_depth_overrides_dsv_default() {
+        for (format, enabled) in [(DXGI_FORMAT_UNKNOWN, true), (DXGI_FORMAT_D32_FLOAT, false)] {
+            for (kind, words, bounds) in [(11, 14, false), (21, 16, true)] {
+                let mut depth = [0; 16];
+                depth[..6].copy_from_slice(&[
+                    kind,
+                    u32::from(enabled),
+                    D3D12_DEPTH_WRITE_MASK_ZERO.0 as u32,
+                    D3D12_COMPARISON_FUNC_GREATER.0 as u32,
+                    1,                                      // StencilEnable
+                    u32::from_le_bytes([0x12, 0x34, 0, 0]), // Stencil masks and padding
+                ]);
+                depth[14] = u32::from(bounds); // DepthBoundsTestEnable in DESC1
+                let dsv = [16, format.0 as u32];
+                let state = read_graphics(&[&depth[..words], &dsv].concat());
+                assert_eq!(state.depth_format, format);
+                assert_eq!(
+                    state.depth.DepthEnable.as_bool(),
+                    enabled,
+                    "{format:?}, kind {kind}"
+                );
+                assert_eq!(state.depth.DepthWriteMask, D3D12_DEPTH_WRITE_MASK_ZERO);
+                assert_eq!(state.depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER);
+                assert!(state.depth.StencilEnable.as_bool());
+                assert_eq!(state.depth.StencilReadMask, 0x12);
+                assert_eq!(state.depth.StencilWriteMask, 0x34);
+                assert_eq!(state.depth_bounds, bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_stream_depth_builds_forced_sample_count_pipeline() {
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let Some((root, _)) = empty_root(&host.device) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+
+        #[repr(C)]
+        struct Stream {
+            raster_kind: u32,
+            raster: D3D12_RASTERIZER_DESC,
+            topology: [u32; 2],
+            rtv_kind: u32,
+            rtvs: D3D12_RT_FORMAT_ARRAY,
+        }
+        let stream = Stream {
+            raster_kind: 10,
+            raster: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ForcedSampleCount: 1,
+                ..Default::default()
+            },
+            topology: [14, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 as u32],
+            rtv_kind: 15,
+            rtvs: targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]),
+        };
+        // SAFETY: `stream` is a packed sequence of initialized subobjects.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(&stream).cast::<u8>(),
+                size_of_val(&stream),
+            )
+        };
+        let state = super::super::read_stream_graphics(bytes);
+        assert_eq!(state.rasterizer.ForcedSampleCount, 1);
+        assert_eq!(state.topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        assert_eq!(state.targets.NumRenderTargets, 1);
+        assert!(!state.depth.DepthEnable.as_bool());
+
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed pointer, never released by the descriptor.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: code(&vs),
+            PS: code(&ps),
+            BlendState: host_blend(&state.blend, &state.targets),
+            SampleMask: state.sample_mask,
+            RasterizerState: state.rasterizer,
+            DepthStencilState: state.depth,
+            IBStripCutValue: state.strip_cut,
+            PrimitiveTopologyType: state.topology,
+            NumRenderTargets: state.targets.NumRenderTargets,
+            RTVFormats: state.targets.RTFormats,
+            DSVFormat: state.depth_format,
+            SampleDesc: state.samples,
+            ..Default::default()
+        };
+        // SAFETY: valid graphics PSO desc.
+        unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) }
+            .expect("color-only stream with ForcedSampleCount=1 must build PSO");
     }
 }

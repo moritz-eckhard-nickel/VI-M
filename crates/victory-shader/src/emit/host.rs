@@ -256,6 +256,78 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
+    fn check_sm66(device: ID3D12Device) -> Result<Self, String> {
+        // SAFETY: `sm` is a valid feature-query struct for `device`.
+        unsafe {
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                HighestShaderModel: D3D_SHADER_MODEL_6_6,
+            };
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut sm).cast(),
+                    size_of_val(&sm) as u32,
+                )
+                .map_err(err)?;
+            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+                return Err(format!(
+                    "the device supports SM {:#x} only",
+                    sm.HighestShaderModel.0
+                ));
+            }
+            Ok(Host { device })
+        }
+    }
+
+    /// Every SM 6.6 hardware adapter and WARP, with its name.
+    #[cfg(test)]
+    pub fn adapters() -> Vec<(String, Self)> {
+        let mut out = Vec::new();
+        if std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1") {
+            if let Ok(h) = Self::new(true) {
+                out.push(("WARP".into(), h));
+            }
+            return out;
+        }
+        // SAFETY: plain DXGI/D3D12 enumeration with valid out pointers.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            else {
+                return out;
+            };
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                    || desc.DedicatedVideoMemory == 0
+                {
+                    continue;
+                }
+                let len = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
+                    && let Some(dev) = device
+                    && let Ok(host) = Self::check_sm66(dev)
+                {
+                    out.push((name, host));
+                }
+            }
+            if let Ok(host) = Self::new(true) {
+                out.push(("WARP".into(), host));
+            }
+        }
+        out
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.
@@ -339,7 +411,7 @@ impl Host {
                     AddressU: u,
                     AddressV: v,
                     AddressW: w,
-                    MipLODBias: d.mip_lod_bias,
+                    MipLODBias: d.mip_lod_bias_for_host(),
                     MaxAnisotropy: d.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(d.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(d.border as i32),
@@ -732,6 +804,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         .collect();
     s.m.terminate(b, Term::Ret);
     HostShader {
+        ray_queries: Default::default(),
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
@@ -1143,6 +1216,8 @@ pub enum View<'a> {
     TextureArray(u32, u32, u16, u16, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube-array SRV (face size, cubes, texels per cube as `Cube`).
+    CubeArray(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F 3D texture SRV (width, height, depth, texels x fastest).
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1366,12 +1441,65 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::Texture(..) | View::TextureMips(..) | View::TextureArray(..) | View::Cube(..) => {
-                        let (w, h, mut texels, faces, mips) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::TextureMips(w, h, mips, t) => (w, h, t, 1, mips),
-                            View::TextureArray(w, h, layers, mips, t) => (w, h, t, u32::from(layers), mips),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                    View::Texture(..)
+                    | View::TextureMips(..)
+                    | View::TextureArray(..)
+                    | View::Cube(..)
+                    | View::CubeArray(..) => {
+                        let cube_srv = |mips: u16| {
+                            Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    TextureCube: D3D12_TEXCUBE_SRV {
+                                        MipLevels: u32::from(mips),
+                                        ..Default::default()
+                                    },
+                                },
+                            })
+                        };
+                        let array_srv = |mips: u16, layers: u32| {
+                            Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                        MipLevels: u32::from(mips),
+                                        ArraySize: layers,
+                                        ..Default::default()
+                                    },
+                                },
+                            })
+                        };
+                        let (w, h, mut texels, faces, mips, srv) = match *v {
+                            View::Texture(w, h, t) => (w, h, t, 1, 1, None),
+                            View::TextureMips(w, h, mips, t) => (w, h, t, 1, mips, None),
+                            View::TextureArray(w, h, layers, mips, t) => {
+                                (w, h, t, u32::from(layers), mips, array_srv(mips, u32::from(layers)))
+                            }
+                            View::Cube(n, mips, t) => (n, n, t, 6, mips, cube_srv(mips)),
+                            View::CubeArray(n, cubes, t) => (
+                                n,
+                                n,
+                                t,
+                                6 * cubes,
+                                1,
+                                Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                                    Shader4ComponentMapping:
+                                        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                        TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                            MipLevels: 1,
+                                            NumCubes: cubes,
+                                            ..Default::default()
+                                        },
+                                    },
+                                }),
+                            ),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1421,34 +1549,11 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
-                        let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                TextureCube: D3D12_TEXCUBE_SRV {
-                                    MipLevels: u32::from(mips),
-                                    ..Default::default()
-                                },
-                            },
-                        };
-                        let array = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                                    MipLevels: u32::from(mips),
-                                    ArraySize: faces,
-                                    ..Default::default()
-                                },
-                            },
-                            ..cube
-                        };
-                        let view = match v {
-                            View::Cube(..) => Some(&cube as *const _),
-                            View::TextureArray(..) => Some(&array as *const _),
-                            _ => None,
-                        };
-                        dev.CreateShaderResourceView(&tex, view, at);
+                        dev.CreateShaderResourceView(
+                            &tex,
+                            srv.as_ref().map(std::ptr::from_ref),
+                            at,
+                        );
                         keep.push(tex);
                     }
                     View::RawUav(_) | View::HalfUav(_) => {
@@ -1772,6 +1877,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            ray_queries: Default::default(),
         };
         let ps = stub_ps();
         let vs = stub_vs(&ps).expect("stub_vs");

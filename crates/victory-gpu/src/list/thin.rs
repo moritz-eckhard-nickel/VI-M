@@ -302,6 +302,7 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    query_objects: std::collections::HashMap<usize, crate::query::Reference>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -503,10 +504,14 @@ fn threads_for(asked: Option<&str>, physical: impl FnOnce() -> usize) -> usize {
 
 fn start() {
     // An explicit `VICTORY_THIN_THREADS` (a number, or `auto`) wins; else
-    // `VICTORY_THREADS_BY_CORES=1`: one a physical core, 2 to 8.
+    // `VICTORY_THREADS_BY_CORES=1`: one a physical core, 2 to 8; else half the
+    // logical processors (2..=8), so 8-vCPU machines are not oversubscribed.
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4);
     let asked = std::env::var("VICTORY_THIN_THREADS").ok();
     let threads = match asked.as_deref() {
-        None => crate::cores::sized("victory-list", 8usize, |cores| cores.clamp(2, 8)),
+        None => crate::cores::sized("victory-list", default_threads, |cores| cores.clamp(2, 8)),
         asked => threads_for(asked, crate::cores::physical_cores),
     };
     for i in 0..threads {
@@ -676,6 +681,7 @@ plain! {
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
     SET_PIPELINE put_pipeline = super::set_pipeline, (pipeline: This);
+    CLEAR_STATE put_clear_state = super::clear_state, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -687,7 +693,6 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
-    RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
@@ -695,6 +700,39 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
+    BEGIN_QUERY record_begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
+    END_QUERY record_end_query = super::end_query, (heap: This, kind: u32, index: u32);
+    RESOLVE_QUERIES record_resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+}
+
+fn hold_query_objects(this: This, heap: This, kind: u32, buffer: This) {
+    if kind > 1 || !crate::query::enabled() {
+        return;
+    }
+    if let Some(recording) = &front(this).recording {
+        let mut inner = held(&recording.inner);
+        if !heap.is_null() {
+            inner.query_objects.entry(heap as usize).or_insert_with(|| crate::query::Reference::heap(heap));
+        }
+        if !buffer.is_null() {
+            inner.query_objects.entry(buffer as usize).or_insert_with(|| crate::query::Reference::buffer(buffer));
+        }
+    }
+}
+
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    hold_query_objects(this, heap, kind, std::ptr::null());
+    record_begin_query(this, heap, kind, index);
+}
+
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    hold_query_objects(this, heap, kind, std::ptr::null());
+    record_end_query(this, heap, kind, index);
+}
+
+extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) {
+    hold_query_objects(this, heap, kind, buffer);
+    record_resolve_queries(this, heap, kind, first, count, buffer, offset);
 }
 
 const fn after(n: u64) -> u64 {
@@ -773,6 +811,10 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     // the call, or the first written down again ([`in_order`]).
     front(this).bound(bakes(pipeline));
     put_pipeline(this, pipeline);
+}
+pub(super) extern "system" fn clear_state(this: This, pipeline: This) {
+    front(this).bound(bakes(pipeline));
+    put_clear_state(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
@@ -923,7 +965,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    if handle == 0 {
+    if handle == 0 || flags & 3 == 0 {
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
@@ -982,7 +1024,7 @@ fn binds_only(op: u64) -> bool {
         Plain::COMPUTE_VIEW as u64,
         Plain::GRAPHICS_VIEW as u64,
         Plain::SET_PIPELINE as u64,
-        Plain::SAMPLE_MASK as u64,
+        Plain::CLEAR_STATE as u64,
         Plain::SAMPLE_MASK as u64,
         VIEWPORTS,
         SCISSORS,
@@ -1161,9 +1203,10 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 52] = [
+const MINE: [(usize, *const ()); 55] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
+    (11, clear_state as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
     (14, dispatch as *const ()),
@@ -1178,6 +1221,8 @@ const MINE: [(usize, *const ()); 52] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, begin_query as *const ()),
+    (29, end_query as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1535,7 +1580,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

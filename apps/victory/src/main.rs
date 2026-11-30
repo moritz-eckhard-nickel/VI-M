@@ -444,11 +444,6 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
-        /// Only the pipelines a run would wait for (compute pipelines and
-        /// passes over the screen) that no earlier run drew with: the driver
-        /// has them when a run first asks for one.
-        #[arg(long, conflicts_with = "used")]
-        waited: bool,
     },
     /// Preload: `shaders` and then `warm` over the title's folder, and the
     /// pipelines a run makes while it loads stored in the pipeline library
@@ -688,28 +683,31 @@ fn main() -> Result<()> {
             || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let update_check = std::env::var("VICTORY_UPDATE_CHECK").ok();
+        let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
         let done = play::prepare(options).and_then(|ready| {
             // After `prepare`, which sets the environment while no other thread runs.
             update::spawn(update_check);
+            // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
+            play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.
             if clear && let Err(e) = play::clear_shaders() {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
             }
             // `preload` is the one asked for by a start that already named it (`--preload`, the F1
-            // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
-            // this victory.exe, which `prepare` decides and marks. Setting `VICTORY_PRELOAD` for
-            // it there would not work: it is read above, before `prepare` runs.
+            // menu's restart, `scripts\play-nvidia.ps1`); `ready.warmup_mark` is the first start of
+            // this victory.exe, which `prepare` decides; the mark is written once the preload ends well.
             // `--preload-only` (a launcher's "make the pipelines" step): the preload with this
             // start's settings, and no game after it; a preload that stopped is an error.
             if options.preload_only {
                 anyhow::ensure!(
-                    play::preload(&ready.exe, options.preload_all, ""),
+                    play::preload(&ready.exe, options.preload_all, ready.warmup_mark.as_deref(), ""),
                     "the preload stopped before the end; what it made is kept, and the next one goes on from there"
                 );
                 return Ok(());
             }
-            if preload || ready.preload {
-                play::preload(&ready.exe, options.preload_all, " Starting the game.");
+            // An explicit request also runs when the automatic preload already completed.
+            if preload || ready.warmup_mark.is_some() {
+                play::preload(&ready.exe, options.preload_all, ready.warmup_mark.as_deref(), " Starting the game.");
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -736,6 +734,11 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::GpuCheck { warp } = &cli.command {
         return gpu_check(*warp);
+    }
+    // Their shader cache key and pipelines must be the ones a start uses.
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
+        play::apply_defaults();
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -781,7 +784,7 @@ fn main() -> Result<()> {
             translate::precompile(paths, jobs.map(NonZeroUsize::get))
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, waited } => warm::run(jobs, limit, again, used, these, waited),
+        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -809,7 +812,7 @@ fn main() -> Result<()> {
                     "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
-            warm::run(jobs, None, false, used, None, false)?;
+            warm::run(jobs, None, false, used, None)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]
@@ -862,11 +865,11 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            // MFG Unlocker named by the script launcher (`play-foxhound.ps1 -ForceMfg` sets
+            // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
             // VICTORY_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or victory-settings.txt) turned it on: `victory play`
             // names the DLL itself in `VICTORY_MFG_UNLOCKER_DLL`, while this path — what
-            // scripts\play-foxhound.ps1 and the Steam program that runs it use — only ever set
+            // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
             // `VICTORY_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
             // game. Only a start that runs the title loads it (`victory run` without `--execute`
             // binds the image and stops).

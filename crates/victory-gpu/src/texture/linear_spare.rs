@@ -37,6 +37,19 @@ impl<T> LinearSpares<T> {
         }
     }
 
+    /// Every spare, for a trim under pressure: the caller drops them after
+    /// unlocking.
+    pub(super) fn take_all(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.buffers).into_values().flatten().map(|(_, item)| item).collect()
+    }
+
+    /// The bytes the spares hold.
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     fn pressured(&self, budget: u64, used: u64) -> bool {
         if budget == 0 { self.over_budget } else { used >= budget }
     }
