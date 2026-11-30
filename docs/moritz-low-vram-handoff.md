@@ -795,3 +795,10 @@ Rückfall-Schalter zum Eingrenzen, falls es schlechter wird:
   durch keinen der PRs gelöst; der eigentliche Grund laut #2890 sind Slots, die Shader
   per Index wählen (`blocked`).
 - Rotes CI-Gate auf upstream `main` (s. o.) bleibt bestehen.
+
+### Runde 16b: Haenger-Fix (2026-11-30)
+
+Neuer Bench (`moritz-bench.ps1`: Zelle + Spielstand nach dem Prolog, offene Welt; Messung erst ab Zeile `R`).
+Runde 16 fror einmal ein (Zelle, nichts im Log). Ursache vermutlich der #3475-Port: `placed_named` wartete unter
+der Slot-Sperre auf `PLACED_TEXTURES`, das `texture_at` beim Anlegen haelt. Jetzt nur `try_lock` (b9a68bf00).
+Gegenprobe 6 Laeufe ohne Haenger. Zelle 12,4-12,9 fps, offene Welt 8,6-9,2 fps (R16 vorher 12,1 / 8,4-8,6).
