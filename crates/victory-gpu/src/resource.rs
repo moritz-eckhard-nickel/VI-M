@@ -2641,7 +2641,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // A card that runs out of its budget mid-frame has the driver refuse a
     // command list and the run ends there (2026-11-30: 8 GiB card, texture
     // copies 5.1 GiB of 7.4 GiB, "a host command list did not reset
-    // (0x8007000E)"). Keep `VICTORY_TEXTURE_KEEP_FREE_MB` (1 GiB by
+    // (0x8007000E)"). Keep `VICTORY_TEXTURE_KEEP_FREE_MB` (512 MiB by
     // default, 0: off as before) of the card's budget free: the cap for the
     // host copies is what the budget leaves after the other card bytes
     // (render targets, buffers, scratch) and that reserve, so it moves with
@@ -3370,6 +3370,13 @@ const SOFT_IDLE_MS: u64 = 5_000;
 /// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
 pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Keep both limits in force: the configured idle-sweep budget and the room
+/// left for textures after the reserve and other card allocations.
+#[cfg(any(windows, test))]
+fn sweep_texture_cap(soft: Option<u64>, dynamic: Option<u64>) -> Option<u64> {
+    soft.into_iter().chain(dynamic).min()
+}
+
 /// The sweep's idle time and bytes at most (`kept`) with `filled` bytes of
 /// copies against a soft budget of `soft`: under it as they are; over it,
 /// the copies idle [`SOFT_IDLE_MS`] go down to it at least, and what the
@@ -3453,7 +3460,7 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
+    let (idle_ms, most) = match sweep_texture_cap(soft_budget(), dynamic_texture_cap(memory)) {
         Some(soft) => {
             let filled = HOST_TEXTURES[1].load(Relaxed);
             let kept = soft_keep(filled, soft, (idle_ms, most));
@@ -8310,6 +8317,20 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(soft_keep(9 * gb, 7 * gb, (600_000, u64::MAX)), (SOFT_IDLE_MS, 2 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (1_500, 3 * gb)), (1_500, 3 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (5_000, gb)), (5_000, 2 * gb));
+    }
+
+    #[test]
+    fn the_texture_sweep_keeps_the_stricter_active_cap() {
+        let soft = 3000 << 20;
+        let dynamic = 2000 << 20;
+        let cap = sweep_texture_cap(Some(soft), Some(dynamic)).unwrap();
+        assert_eq!(cap, dynamic);
+        assert_eq!(sweep_texture_cap(Some(dynamic), Some(soft)), Some(dynamic));
+        assert_eq!(sweep_texture_cap(Some(soft), Some(0)), Some(0));
+        assert_eq!(sweep_texture_cap(Some(soft), None), Some(soft));
+        assert_eq!(sweep_texture_cap(None, Some(dynamic)), Some(dynamic));
+        assert_eq!(sweep_texture_cap(None, None), None);
+        assert_eq!(soft_keep(soft, cap, (600_000, u64::MAX)), (SOFT_IDLE_MS, soft - dynamic));
     }
 
     #[test]
