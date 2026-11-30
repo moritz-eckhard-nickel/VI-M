@@ -613,9 +613,15 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let frame = crate::frame::current();
-    for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+    // Optional low-overhead performance runs: keep pipeline tracking and the
+    // separate loose trace intact, but skip per-shader informational output.
+    // Read once so the hot path never queries the process environment.
+    static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*QUIET.get_or_init(|| std::env::var_os("VICTORY_QUIET_HOT_LOGS").is_some_and(|v| v == "1")) {
+        let frame = crate::frame::current();
+        for shader in &p.shaders {
+            tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        }
     }
     #[cfg(windows)]
     loose_trace::first_bind(this, p.trace_creation, &p.shaders);

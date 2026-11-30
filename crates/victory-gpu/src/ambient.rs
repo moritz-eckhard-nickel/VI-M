@@ -400,7 +400,13 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    // Inside the view bound too: `size` is the depth resource's, and the
+    // view the Miss role finds may be smaller (a later level, an alias); a
+    // read past it is undefined under Vulkan.
+    uint dw, dh;
+    depth.GetDimensions(dw, dh);
+    int2 last = min(int2(size), int2(dw, dh)) - 1;
+    float d = depth.Load(int3(clamp(p, int2(0, 0), last), 0));
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);

@@ -3902,6 +3902,12 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
+        // Most pages have several disjoint changed runs. Reserve once when
+        // the first run appears so the merge path does not repeatedly grow
+        // this vector while walking a page.
+        if runs.is_empty() {
+            runs.reserve(16);
+        }
         runs.push((first, i - first));
     }
     runs
@@ -9253,7 +9259,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             if let Some(cpu) = staging.shared() {
                 crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
             }
-            tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
+            // Optional benchmark mode: avoid formatting a line for every
+            // buffer while preserving allocation and residency behavior.
+            static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*QUIET.get_or_init(|| std::env::var_os("VICTORY_QUIET_HOT_LOGS").is_some_and(|v| v == "1")) {
+                tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
+            }
             Card {
                 staging,
                 before: std::sync::OnceLock::new(),
