@@ -146,6 +146,8 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
+const ASPECT: &str = "VICTORY_ASPECT_RATIO";
+const DISPLAY: &str = "VICTORY_NATIVE_DISPLAY";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
@@ -177,7 +179,12 @@ struct Item {
 
 impl Item {
     /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
+    /// The values this row offers. The display row's are the displays there are, so the row
+    /// never shows a slot with nothing in it.
     fn values(&self) -> &'static [(&'static str, &'static str)] {
+        if self.var == DISPLAY {
+            return display_values();
+        }
         if self.var == ADAPTER { adapters() } else { self.values }
     }
 }
@@ -251,7 +258,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     // The box full screen and a maximised window are fitted into: 16:9 keeps the picture's own
     // proportions; STRETCH fills the screen (what full screen used to do).
-    Item { var: "VICTORY_ASPECT", label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("16:10", "16:10"), ("21:9", "21:9"), ("32:9", "32:9"), ("4:3", "4:3"), ("stretch", "STRETCH (FILL)")], live: false },
+    Item { var: ASPECT, label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("native", "NATIVE"), ("stretch", "STRETCH (FILL)")], live: false },
+    // Shown only while ASPECT RATIO is NATIVE: which display's size the picture takes. The
+    // numbers are the ones the start's log lists (0 is the first Windows reports).
+    // Its values are the displays there are (`display_values`).
+    Item { var: DISPLAY, label: "DISPLAY (NATIVE)", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
@@ -349,10 +360,15 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
             "OFF WHILE YOU PLAY.",
         ],
-        "VICTORY_ASPECT" => [
-            "THE SHAPE OF THE PICTURE IN FULL SCREEN AND WHEN THE WINDOW",
-            "IS MAXIMISED. 16:9 KEEPS IT AS THE GAME DRAWS IT, WITH BARS",
-            "BESIDE IT ON A WIDER SCREEN. STRETCH FILLS THE WHOLE SCREEN.",
+        "VICTORY_ASPECT_RATIO" => [
+            "THE SHAPE THE GAME DRAWS IN: 16:9 IS AS THE GAME DRAWS IT,",
+            "21:9 AND 32:9 DRAW IT (NOT STRETCHED), NATIVE USES THE",
+            "DISPLAY SHAPE. EACH SETS SERIES X AND THE PICTURE ITSELF.",
+        ],
+        DISPLAY => [
+            "WHICH DISPLAY NATIVE DRAWS AT: AUTO TAKES THE BIGGEST,",
+            "AND THE NUMBERS ARE THE START LOG ORDER (0 FIRST).",
+            "RESTART TO APPLY.",
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
@@ -396,8 +412,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_MENU_CONSOLE" => [
             "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT",
-            "A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON",
-            "SMALLER CARDS.",
+            "A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER.",
+            "SERIES X ONLY WITH 21:9, 32:9 OR NATIVE.",
         ],
         X_RES => [
             "THE SIZE THE GAME DRAWS AT AS A SERIES X. SMALLER IS",
@@ -745,6 +761,24 @@ fn fps_line() -> Option<String> {
 
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
+/// AUTO, then one entry per display: its number (as `VICTORY_NATIVE_DISPLAY` names it) and the
+/// size it draws at. Built once, from the displays this desktop has.
+fn display_values() -> &'static [(&'static str, &'static str)] {
+    static LIST: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        // Built once: the menu keeps its values as `&'static str`, so these are leaked (a few
+        // bytes each, once per process).
+        let mut list: Vec<(&'static str, &'static str)> = vec![("", "AUTO")];
+        for (index, display) in crate::displays::displays().iter().enumerate() {
+            let key: &'static str = Box::leak(index.to_string().into_boxed_str());
+            let label: &'static str =
+                Box::leak(format!("{index}: {}", display.size().to_ascii_uppercase()).into_boxed_str());
+            list.push((key, label));
+        }
+        Box::leak(list.into_boxed_slice())
+    })
+}
+
 fn index_of(item: &Item, value: &str) -> Option<usize> {
     if matches!(item.var, "VICTORY_SHADOW_LIFT" | SHARPEN) && value.is_empty() {
         return Some(0);
@@ -977,7 +1011,11 @@ impl Menu {
         if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_FULLSCREEN") {
             values[i] = Self::fullscreen_state();
         }
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        // A saved shaping aspect with Series S: the menu starts as the run will.
+        menu.lock_console();
+        menu.started = menu.values.clone();
+        menu
     }
 
     fn open() -> bool {
@@ -997,7 +1035,11 @@ fn fullscreen_state() -> String {
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|i| {
+            (if series_s { i.var == X_RES } else { i.var == S_RES })
+                || (self.shaping() && (i.var == CONSOLE || i.var == X_RES))
+                || (i.var == DISPLAY && self.value(ASPECT) != "native")
+        })
     }
 
     /// The rows shown, settings then actions.
@@ -1166,9 +1208,19 @@ fn fullscreen_state() -> String {
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
+        if self.shaping() && item.var == CONSOLE {
+            "SERIES X AND THE 1440P PICTURE GO WITH THIS ASPECT RATIO".clone_into(&mut self.note);
+            return;
+        }
         let n = item.values().len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        // The 4K picture cannot draw a shaping aspect: step over it rather than leave the row on
+        // a size the game will not use.
+        if self.shaping() && item.var == X_RES && item.values()[next as usize].0 == "4k" {
+            "SERIES X AND THE 1440P PICTURE GO WITH THIS ASPECT RATIO".clone_into(&mut self.note);
+            next = (next + step.signum()).rem_euclid(n);
+        }
         // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
         if item.var == DLSS && item.values()[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
             next = (next + step.signum()).rem_euclid(n);
@@ -1182,6 +1234,33 @@ fn fullscreen_state() -> String {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
+        if item.var == ASPECT {
+            self.lock_console();
+        }
+    }
+
+    /// Whether the aspect row names a shape only the Series X 1440p output can draw
+    /// (`native_display::prepare`, which writes the output size into the title's settings): the
+    /// console is then Series X and the picture is that output. Both rows go away while the
+    /// aspect says the size itself, and a run after that starts as Series X whatever they said,
+    /// so leaving either in the menu would offer a change nothing would act on.
+    fn shaping(&self) -> bool {
+        matches!(self.value(ASPECT), "21:9" | "32:9" | "native")
+    }
+
+    /// Keeps the console and the picture where a shaping aspect needs them.
+    fn lock_console(&mut self) {
+        if !self.shaping() {
+            return;
+        }
+        if let Some(i) = ITEMS.iter().position(|i| i.var == CONSOLE) {
+            "series-x".clone_into(&mut self.values[i]);
+        }
+        if let Some(i) = ITEMS.iter().position(|i| i.var == X_RES)
+            && !matches!(self.values[i].as_str(), "1440" | "1080to1440")
+        {
+            "1440".clone_into(&mut self.values[i]);
+        }
     }
 
     /// On Series S the scene's size and DLSS's mode are one choice: a change of either
@@ -1540,6 +1619,7 @@ fn fullscreen_state() -> String {
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_FULLSCREEN") {
                         self.values[i] = Self::fullscreen_state();
                     }
+                    self.lock_console();
                 }
                 self.changed = true;
                 continue;
@@ -2332,6 +2412,41 @@ mod tests {
         crate::WINDOW_FULLSCREEN.store(false, Ordering::Relaxed);
         assert!(Menu::fullscreen_state().is_empty());
     }
+    #[test]
+    fn a_shaping_aspect_keeps_the_console_on_series_x() {
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+        let (aspect, console, x_res) = (at(ASPECT), at(CONSOLE), at(X_RES));
+        // A 21:9 picture is the Series X 1440p output's to draw: the console and the picture
+        // follow it, and cannot be changed back while it is chosen.
+        "series-s".clone_into(&mut menu.values[console]);
+        "4k".clone_into(&mut menu.values[x_res]);
+        menu.values[aspect] = "21:9".to_owned();
+        menu.lock_console();
+        assert_eq!(menu.values[console], "series-x");
+        assert_eq!(menu.values[x_res], "1440");
+        menu.change(console, 1);
+        assert_eq!(menu.values[console], "series-x", "the console stays Series X");
+        assert!(!menu.note.is_empty(), "and the menu says why");
+        // The 4K picture is stepped over while the aspect shapes the picture.
+        menu.values[aspect] = "21:9".to_owned();
+        menu.values[x_res] = "1080to1440".to_owned();
+        menu.change(x_res, 1);
+        assert_eq!(menu.values[x_res], "1440", "4K is skipped for the 1440p one");
+        assert_eq!(menu.values[console], "series-x");
+        // And both rows are gone while the aspect says the size itself.
+        let rows = menu.rows();
+        assert!(!rows.contains(&console), "the console row is gone");
+        assert!(!rows.contains(&x_res), "and so is the picture row");
+        // 16:9 lets the console be picked again.
+        menu.values[aspect] = "16:9".to_owned();
+        menu.change(console, 1);
+        assert_eq!(menu.values[console], "series-s");
+        let rows = menu.rows();
+        assert!(rows.contains(&console), "16:9 shows the console again");
+        assert!(rows.contains(&at(S_RES)), "with the picture row of the console it names");
+    }
+
     #[test]
     fn the_picture_line_is_the_consoles() {
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };

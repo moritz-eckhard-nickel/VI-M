@@ -225,11 +225,13 @@ enum Fit {
     Picture,
     /// A named ratio, e.g. 21:9 on a screen that wide.
     Ratio(i32, i32),
-    /// The whole area, stretched (`VICTORY_ASPECT=stretch`, or `VICTORY_FULLSCREEN=stretch`).
+    /// The monitor itself: the game draws at the display's own resolution (`native`).
+    Native,
+    /// The whole area, stretched (`VICTORY_ASPECT_RATIO=stretch`, or `VICTORY_FULLSCREEN=stretch`).
     Stretch,
 }
 
-/// The ratio `VICTORY_ASPECT` names. `stretch` (and the older `VICTORY_FULLSCREEN=stretch`) fill
+/// The ratio `VICTORY_ASPECT_RATIO` names. `stretch` (and the older `VICTORY_FULLSCREEN=stretch`) fill
 /// the area; an unknown name keeps the picture's own, as does leaving it unset.
 fn asked_fit(name: &str, fullscreen: Option<&str>) -> Fit {
     let name = name.trim();
@@ -238,6 +240,7 @@ fn asked_fit(name: &str, fullscreen: Option<&str>) -> Fit {
     }
     match name.to_ascii_lowercase().as_str() {
         "16:9" => Fit::Ratio(16, 9),
+        "native" => Fit::Native,
         "16:10" => Fit::Ratio(16, 10),
         "21:9" => Fit::Ratio(21, 9),
         "32:9" => Fit::Ratio(32, 9),
@@ -248,16 +251,24 @@ fn asked_fit(name: &str, fullscreen: Option<&str>) -> Fit {
 
 fn fit_asked() -> Fit {
     asked_fit(
-        &std::env::var("VICTORY_ASPECT").unwrap_or_default(),
+        &std::env::var("VICTORY_ASPECT_RATIO").unwrap_or_default(),
         std::env::var("VICTORY_FULLSCREEN").ok().as_deref(),
     )
 }
 
 /// The ratio to fit `picture` into, or `None` to fill the whole area.
-fn fit_ratio(fit: Fit, picture: (i32, i32)) -> Option<(i32, i32)> {
+fn fit_ratio(fit: Fit, picture: (i32, i32), area: (i32, i32)) -> Option<(i32, i32)> {
     match fit {
         Fit::Picture => Some(picture),
         Fit::Ratio(width, height) => Some((width, height)),
+        Fit::Native => {
+            // Fill only a monitor of the picture's own shape. Another shape (a 16:9 picture on a
+            // 21:9 or 32:9 monitor, say) is letterboxed with the bars painted rather than
+            // stretched: NATIVE means the display's own shape, and one that has not got it keeps
+            // the picture's.
+            let same = i64::from(picture.0) * i64::from(area.1) == i64::from(picture.1) * i64::from(area.0);
+            Some(if same { area } else { picture })
+        }
         Fit::Stretch => None,
     }
 }
@@ -328,7 +339,7 @@ fn fit_rect(area: RECT, content_w: i32, content_h: i32, stretch: bool) -> RECT {
 }
 
 /// `width` x `height` centred inside `area` (a `VICTORY_FULLSCREEN_RES` smaller than the monitor).
-fn centered_rect(area: RECT, width: i32, height: i32) -> RECT {
+fn centred_rect(area: RECT, width: i32, height: i32) -> RECT {
     let area_w = area.right - area.left;
     let area_h = area.bottom - area.top;
     let width = width.clamp(1, area_w.max(1));
@@ -340,21 +351,16 @@ fn centered_rect(area: RECT, width: i32, height: i32) -> RECT {
 
 /// The monitor `hwnd` is on, in physical pixels (the process is per-monitor DPI aware by then).
 fn monitor_of(hwnd: HWND) -> Option<RECT> {
-    use windows_sys::Win32::Graphics::Gdi as gdi;
-    // SAFETY: plain queries on a window of this thread; the structure is ours.
-    unsafe {
-        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() {
-            return None;
-        }
-        let mut info: gdi::MONITORINFO = std::mem::zeroed();
-        info.cbSize = size_of::<gdi::MONITORINFO>() as u32;
-        (gdi::GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
-    }
+    monitor_info(hwnd).map(|info| info.rcMonitor)
 }
 
 /// [`monitor_of`]'s work area: the monitor without its taskbar and docked bars.
 fn work_area_of(hwnd: HWND) -> Option<RECT> {
+    monitor_info(hwnd).map(|info| info.rcWork)
+}
+
+/// Both of the above: `MONITORINFO` of the monitor `hwnd` is on, nearest when it is between two.
+fn monitor_info(hwnd: HWND) -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO> {
     use windows_sys::Win32::Graphics::Gdi as gdi;
     // SAFETY: plain queries on a window of this thread; the structure is ours.
     unsafe {
@@ -364,7 +370,7 @@ fn work_area_of(hwnd: HWND) -> Option<RECT> {
         }
         let mut info: gdi::MONITORINFO = std::mem::zeroed();
         info.cbSize = size_of::<gdi::MONITORINFO>() as u32;
-        (gdi::GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+        (gdi::GetMonitorInfoW(monitor, &mut info) != 0).then_some(info)
     }
 }
 
@@ -401,7 +407,7 @@ fn bars_needed(bars: bool, site: RECT, filled: bool) -> bool {
 /// The shell's taskbars (`Shell_TrayWnd` on the primary, `Shell_SecondaryTrayWnd` on each other
 /// monitor) are topmost windows: a borderless window narrower than the screen — an aspect-fitted
 /// one — cannot cover them, so full screen hides the one on **its own** monitor while it is up
-/// (`VICTORY_FULLSCREEN_TRAY=0` leaves them alone). Hiding the others would clear the taskbars of
+/// (`VICTORY_FULLSCREEN_TASKBAR=0` leaves them alone). Hiding the others would clear the taskbars of
 /// a screen the game is not on.
 fn taskbars(monitor: isize, show: bool) {
     use windows_sys::Win32::Graphics::Gdi as gdi;
@@ -436,19 +442,55 @@ fn taskbars(monitor: isize, show: bool) {
     tracing::info!(show, "full screen: the taskbar on this monitor");
 }
 
+/// Shows every taskbar once per start. A run that crashes does not get to its restore (an abort
+/// takes the watchdog with it), so the next start, or the first after the machine comes back,
+/// brings back what that run hid.
+fn heal_taskbars() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_FULLSCREEN_TASKBAR").is_some_and(|v| v == "0") {
+            return;
+        }
+        // SAFETY: plain queries and the shell's own windows; nothing of the title's is touched.
+        unsafe {
+            let primary = wm::FindWindowW(w!("Shell_TrayWnd"), std::ptr::null());
+            if !primary.is_null() {
+                ShowWindow(primary, SW_SHOW);
+            }
+            let mut secondary = std::ptr::null_mut();
+            loop {
+                secondary = wm::FindWindowExW(
+                    std::ptr::null_mut(),
+                    secondary,
+                    w!("Shell_SecondaryTrayWnd"),
+                    std::ptr::null(),
+                );
+                if secondary.is_null() {
+                    break;
+                }
+                ShowWindow(secondary, SW_SHOW);
+            }
+        }
+    });
+}
+
 /// The window whose full screen hid the taskbar (0: it is the shell's again) and the monitor it
 /// was hidden on. Only that window leaving full screen brings it back: the title makes and
 /// destroys other top-level windows while it loads, and their `WM_NCDESTROY` must not show the
 /// tray mid-game.
 static TRAY_HOST: AtomicUsize = AtomicUsize::new(0);
-static TRAY_MONITOR: AtomicUsize = AtomicUsize::new(0);
+/// Every monitor whose taskbar this full screen hid: a window dragged to another monitor before
+/// Alt+Enter hid a second one, and the first must come back too (a start that went full screen on
+/// the primary left its taskbar hidden for the rest of the run otherwise).
+static TRAY_MONITORS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static TRAY_WATCHDOG: std::sync::Once = std::sync::Once::new();
 
 /// Hides the taskbars for `hwnd`'s full screen, or shows them again when it leaves it. A taskbar
 /// left hidden by a window that goes away (a crash) is brought back by a thread of ours.
 fn show_tray(hwnd: HWND, show: bool) {
     use windows_sys::Win32::Graphics::Gdi as gdi;
-    if std::env::var_os("VICTORY_FULLSCREEN_TRAY").is_some_and(|v| v == "0") {
+    if std::env::var_os("VICTORY_FULLSCREEN_TASKBAR").is_some_and(|v| v == "0") {
         return;
     }
     if show {
@@ -456,13 +498,20 @@ fn show_tray(hwnd: HWND, show: bool) {
             return;
         }
         TRAY_HOST.store(0, Ordering::Relaxed);
-        taskbars(TRAY_MONITOR.load(Ordering::Relaxed) as isize, true);
+        for monitor in TRAY_MONITORS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            taskbars(monitor, true);
+        }
         return;
     }
     // SAFETY: a plain query on a window of this thread; the nearest monitor is the one it is on.
     let monitor = unsafe { gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST) } as isize;
     TRAY_HOST.store(hwnd as usize, Ordering::Relaxed);
-    TRAY_MONITOR.store(monitor as usize, Ordering::Relaxed);
+    {
+        let mut hidden = TRAY_MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+        if !hidden.contains(&monitor) {
+            hidden.push(monitor);
+        }
+    }
     taskbars(monitor, false);
     TRAY_WATCHDOG.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-tray".into()).spawn(|| {
@@ -475,7 +524,9 @@ fn show_tray(hwnd: HWND, show: bool) {
                 // SAFETY: a plain query of a window handle; a stale one answers 0.
                 if unsafe { wm::IsWindow(host as HWND) } == 0 {
                     TRAY_HOST.store(0, Ordering::Relaxed);
-                    taskbars(TRAY_MONITOR.load(Ordering::Relaxed) as isize, true);
+                    for monitor in TRAY_MONITORS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                        taskbars(monitor, true);
+                    }
                 }
             }
         });
@@ -546,6 +597,7 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
         return;
     }
     ensure_dpi_aware();
+    heal_taskbars();
     let fit = fit_asked();
     // SAFETY: this thread owns the newly created top-level window.
     unsafe {
@@ -561,7 +613,6 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             };
             proportions(remembered_content(), shown)
         };
-        let (cw, ch) = fit_ratio(fit, picture).unwrap_or(picture);
         let monitor = monitor_of(hwnd).unwrap_or(RECT {
             left: 0,
             top: 0,
@@ -573,10 +624,18 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             .ok()
             .as_deref()
             .and_then(parse_window_limit)
-            .map_or(monitor, |(width, height)| centered_rect(monitor, width, height));
+            .map_or(monitor, |(width, height)| centred_rect(monitor, width, height));
+        let (cw, ch) = fit_ratio(fit, picture, (area.right - area.left, area.bottom - area.top)).unwrap_or(picture);
         let site = fit_rect(area, cw, ch, matches!(fit, Fit::Stretch));
         enter_borderless(hwnd, site);
         victory_gpu::WINDOW_FULLSCREEN.store(true, Ordering::Relaxed);
+        if matches!(fit, Fit::Native) && (site.right - site.left, site.bottom - site.top) != (cw, ch) {
+            tracing::warn!(
+                picture = ?(cw, ch),
+                monitor = ?(monitor.right - monitor.left, monitor.bottom - monitor.top),
+                "native: this monitor is not the picture's shape; letterboxed (restart with ASPECT RATIO 21:9 or NATIVE to draw that shape)"
+            );
+        }
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
         let filled = site.left == monitor.left
             && site.top == monitor.top
@@ -676,10 +735,17 @@ fn toggle_fullscreen(hwnd: HWND) {
         };
         let picture = proportions(remembered_content(), shown);
         let fit = fit_asked();
-        let (cw, ch) = fit_ratio(fit, picture).unwrap_or(picture);
+        let (cw, ch) = fit_ratio(fit, picture, (area.right - area.left, area.bottom - area.top)).unwrap_or(picture);
         let site = fit_rect(area, cw, ch, matches!(fit, Fit::Stretch));
         enter_borderless(hwnd, site);
         victory_gpu::WINDOW_FULLSCREEN.store(true, Ordering::Relaxed);
+        if matches!(fit, Fit::Native) && (site.right - site.left, site.bottom - site.top) != (cw, ch) {
+            tracing::warn!(
+                picture = ?(cw, ch),
+                monitor = ?(area.right - area.left, area.bottom - area.top),
+                "native: this monitor is not the picture's shape; letterboxed (restart with ASPECT RATIO 21:9 or NATIVE to draw that shape)"
+            );
+        }
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
         let filled = site.left == area.left
             && site.top == area.top
@@ -900,6 +966,22 @@ fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i
     (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, OFFSCREEN, OFFSCREEN)
 }
 
+/// `VICTORY_WINDOW_ON=left,top,width,height`: the display the picture's size was taken from, so
+/// that the title's window opens there — the DISPLAY row's choice, or the one the app picked —
+/// instead of on the primary monitor every time.
+fn window_on() -> Option<RECT> {
+    let value = std::env::var("VICTORY_WINDOW_ON").ok()?;
+    let mut parts = value.split(',');
+    let mut next = || parts.next()?.trim().parse::<i32>().ok();
+    let (left, top, width, height) = (next()?, next()?, next()?, next()?);
+    (width > 0 && height > 0).then_some(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
 /// A console title sizes its window to its render target (
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
@@ -907,8 +989,22 @@ fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    // Before anything of the title's: a taskbar a crashed run left hidden comes back at once.
+    heal_taskbars();
     if parent.is_null() && width >= 320 && height >= 200 {
         ensure_dpi_aware();
+    }
+    // The display the output's size came from: the window opens there, centred, fitted to it.
+    if parent.is_null()
+        && let Some(area) = window_on()
+    {
+        let (w, h) = fit_with_limit(&area, width, height, window_limit());
+        return (
+            area.left + (area.right - area.left - w) / 2,
+            area.top + (area.bottom - area.top - h) / 2,
+            w,
+            h,
+        );
     }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
@@ -1047,7 +1143,11 @@ extern "system" fn window_proc(
             (0, 0)
         };
         let picture = proportions(remembered_content(), shown);
-        if let (Some((cw, ch)), Some(work)) = (fit_ratio(fit_asked(), picture), work_area_of(hwnd)) {
+        if let Some(work) = work_area_of(hwnd) {
+            let area = (work.right - work.left, work.bottom - work.top);
+            let Some((cw, ch)) = fit_ratio(fit_asked(), picture, area) else {
+                return 0;
+            };
             let site = fit_rect(work, cw, ch, false);
             let frame = with_frame(hwnd, site.right - site.left, site.bottom - site.top);
             let (x, y, width, height) = maximised_for(site, frame);
@@ -1897,7 +1997,7 @@ mod tests {
     #[test]
     fn a_smaller_fullscreen_res_is_centred_on_the_monitor() {
         let monitor = area(2560, -708, 5120, 1452);
-        let limited = centered_rect(monitor, 1920, 1080);
+        let limited = centred_rect(monitor, 1920, 1080);
         assert_eq!(corners(limited), (2880, -168, 4800, 912));
         // 16:9 content inside that limit is that limit.
         let site = fit_rect(limited, 1920, 1080, false);
@@ -1905,6 +2005,16 @@ mod tests {
             (site.left, site.top, site.right - site.left, site.bottom - site.top),
             (2880, -168, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn a_named_display_parses_and_centres_the_window() {
+        // SAFETY: the test owns these variables (no other test reads them here).
+        unsafe { std::env::set_var("VICTORY_WINDOW_ON", "2560,-707,5120,2160") };
+        let area = window_on().expect("the rectangle parses");
+        assert_eq!((area.left, area.top, area.right, area.bottom), (2560, -707, 7680, 1453));
+        unsafe { std::env::remove_var("VICTORY_WINDOW_ON") };
+        assert!(window_on().is_none());
     }
 
     #[test]
@@ -1931,9 +2041,15 @@ mod tests {
         assert_eq!(asked_fit("", Some("stretch")), Fit::Stretch);
         assert_eq!(asked_fit("banana", None), Fit::Picture);
         // `fit_ratio` gives 16:9 into a 21:9 area bars at the sides, and STRETCH nothing to keep.
-        assert_eq!(fit_ratio(Fit::Ratio(16, 9), (3840, 2160)), Some((16, 9)));
-        assert_eq!(fit_ratio(Fit::Picture, (3840, 2160)), Some((3840, 2160)));
-        assert_eq!(fit_ratio(Fit::Stretch, (3840, 2160)), None);
+        assert_eq!(fit_ratio(Fit::Ratio(16, 9), (3840, 2160), (5120, 2160)), Some((16, 9)));
+        assert_eq!(fit_ratio(Fit::Picture, (3840, 2160), (5120, 2160)), Some((3840, 2160)));
+        assert_eq!(fit_ratio(Fit::Stretch, (3840, 2160), (5120, 2160)), None);
+        // `native`: the whole monitor when its shape is the picture's, else the picture (bars,
+        // never a stretched picture).
+        assert_eq!(fit_ratio(Fit::Native, (5120, 2160), (5120, 2160)), Some((5120, 2160)));
+        assert_eq!(fit_ratio(Fit::Native, (2560, 1440), (5120, 2160)), Some((2560, 1440)));
+        assert_eq!(asked_fit("native", None), Fit::Native);
+        assert_eq!(asked_fit("native", None), Fit::Native);
     }
 
     #[test]
@@ -2093,6 +2209,9 @@ mod tests {
 fn keys_or_mouse(message: u32) -> bool {
     message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
 }
+
+
+
 
 
 

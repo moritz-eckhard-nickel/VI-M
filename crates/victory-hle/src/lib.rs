@@ -40,6 +40,9 @@ pub use victory_gpu::frames_begun;
 
 pub mod awake;
 pub mod modules;
+
+/// The displays of this desktop, as the app and F1 number them.
+pub use victory_gpu::displays;
 #[cfg(windows)]
 pub mod mousehook;
 mod registry;

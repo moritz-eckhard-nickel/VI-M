@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
-#[path = "native_1440p.rs"]
-mod native_1440p;
+#[path = "native_display.rs"]
+mod native_display;
 
 #[path = "heap_budget.rs"]
 mod heap_budget;
@@ -245,7 +245,7 @@ fn changed_copy(exe: &Path) -> String {
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with(&stem))
                 && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == len)
         })
-        .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
+        .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_display::RETAIL_BUILD));
     match stock {
         Some(stock) => format!(
             "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one. {WITHOUT_THE_1440P_PATCH} (For more than 30 fps, F1's FRAME RATE CAP needs no patch.)",
@@ -294,7 +294,7 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
 }
 
 /// The scene scale to patch the title's FidelityFX path in at
-/// (`native_1440p::prepare_upscaler`), if at all, and what to say of a
+/// (`native_display::prepare_upscaler`), if at all, and what to say of a
 /// change to what was asked.
 ///
 /// `wanted`: something needs that path (DLSS, either frame generation, or
@@ -345,6 +345,12 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    let console = if native_display::shapes() && matches!(console, Console::SeriesS) {
+        println!("display        21:9, 32:9 and NATIVE need the Series X profile: starting as Series X");
+        Console::SeriesX
+    } else {
+        console
+    };
     if execute {
         check_cpu_features()?;
     }
@@ -361,7 +367,7 @@ pub fn run(
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
-    // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
+    // FidelityFX path, which DLSS takes over (`native_display::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
     // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
@@ -471,45 +477,88 @@ pub fn run(
     // upscaler, which the known build's patches turn off.)
     apply_title_patches(&mut prepared, build, upscaler.is_none())?;
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
+    // A 1440p output instead of the Series X's 4K one (`native_display`): the
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
-    let images = if native_1440p {
+    let native_output = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    if native_display::shapes() && !native_output {
+        println!(
+            "display        ASPECT RATIO draws its shape through the 1440p output: set \
+             VICTORY_NATIVE_1440P=1 (F1's SERIES X PICTURE: 2560X1440), or the picture stays 16:9"
+        );
+    }
+    let images = if native_output {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+        let (w, h) = native_display::prepare(&mut prepared, render_1080p && upscaler.is_none())
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
+        // title's own settings (`native_display::prepare`).
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
-        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
+        // The mode DXGI reports to the title, which it makes its window from: the output's own
+        // shape, or a 64:27 picture would be presented into a 3840x2160 window and stretched.
+        if native_display::shapes() && std::env::var_os("VICTORY_DISPLAY_MODE").is_none() {
+            // SAFETY: set before the title's first thread starts.
+            unsafe {
+                std::env::set_var(
+                    "VICTORY_DISPLAY_MODE",
+                    format!("{}x{}", native_display::width(), native_display::height()),
+                );
+            }
+        }
+        // The line every start says, whichever upscaler path the title takes below.
+        if let Some(pool) = native_display::ui_pool() {
+            println!("display        UI pool {} MiB", pool / (1 << 20));
+        }
+        if native_display::shapes()
+            && let Some((index, (width, height), (own_width, own_height), why)) = native_display::display_note()
+        {
+            if (width, height) == (own_width, own_height) {
+                println!("display        {width}x{height} on display {index} ({why})");
+            } else {
+                println!(
+                    "display        {width}x{height} on display {index} ({why}; {own_width}x{own_height} is more than the console draws)"
+                );
+            }
+        }
+        // The window goes there, so a full screen lands on the display the size came from:
+        // otherwise Alt+Enter fills the window's own screen.
+        if native_display::shapes()
+            && let Some([left, top, width, height]) = native_display::window_on()
+            && std::env::var_os("VICTORY_WINDOW_ON").is_none()
+        {
+            // SAFETY: set before the title's first thread starts.
+            unsafe {
+                std::env::set_var("VICTORY_WINDOW_ON", format!("{left},{top},{width},{height}"));
+            }
+        }
+        match upscaler.map(|mode| (mode, native_display::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
+                let [rw, rh] = mode.render_size([native_display::width(), native_display::height()]);
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::width(),
-                    native_1440p::height(),
+                    native_display::width(),
+                    native_display::height(),
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_display::width(), native_display::height(), mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
-                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
+                println!("display        {}x{} SDR, scene {w}x{h}", native_display::width(), native_display::height());
+                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_display::width(), native_display::height()))?
             }
         }
     } else if let Some(mode) = upscaler {
-        match native_1440p::prepare_upscaler(&mut prepared, mode) {
+        match native_display::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
@@ -520,7 +569,7 @@ pub fn run(
             }
         }
     } else if std::env::var("VICTORY_RENDERER_TEMPORAL").as_deref() == Ok("1") {
-        match native_1440p::prepare_temporal(&mut prepared) {
+        match native_display::prepare_temporal(&mut prepared) {
             Ok(()) => {
                 println!("display        the title's own temporal pass (renderer 6), not its FidelityFX path (VICTORY_RENDERER_TEMPORAL=1)");
                 cfg.cache_subdir("images/renderer-temporal")?
@@ -534,7 +583,7 @@ pub fn run(
         // The scene at the output's size with no upscaler at all: the stock
         // path, its temporal pass at scale 1 (`prepare_native_scene`). With
         // DLSS on, `VICTORY_DLSS_MODE=dlaa` above is the full-size scene.
-        match native_1440p::prepare_native_scene(&mut prepared) {
+        match native_display::prepare_native_scene(&mut prepared) {
             Ok(()) => {
                 println!("display        the title's output, scene at its full size through the title's own temporal pass (no upscaler)");
                 cfg.cache_subdir("images/native-scene")?
