@@ -4574,12 +4574,18 @@ impl<'a> Lower<'a> {
 
     /// A float source with its abs/neg modifiers.
     fn fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let f = self.fsrc_bare(inst, k)?;
+        Ok(self.float_mods(inst, k, f))
+    }
+
+    /// Float source `k` before its `abs` and `neg` modifiers.
+    fn fsrc_bare(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
         let selected = Self::sdwa_src(inst, k);
-        let mut f = match op {
+        Ok(match op {
             _ if selected.is_some() => {
                 let (sel, sext) = selected.expect("checked");
                 let x = self.operand(inst, &op)?;
@@ -4611,6 +4617,13 @@ impl<'a> Lower<'a> {
                 let x = self.operand(inst, &op)?;
                 self.as_float(x)
             }
+        })
+    }
+
+    /// The `abs` and `neg` modifiers of float source `k` on `f`.
+    fn float_mods(&mut self, inst: &Inst, k: usize, mut f: V) -> V {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
         };
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
@@ -4619,7 +4632,65 @@ impl<'a> Lower<'a> {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
         }
-        Ok(f)
+        f
+    }
+
+    /// Float source `k`'s bits with its `abs` and `neg` modifiers put on the
+    /// sign bit, as the hardware does: a NaN's sign follows them too.
+    fn fsrc_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let (abs, neg) = (v.abs >> k & 1 != 0, v.neg >> k & 1 != 0);
+        let f = self.fsrc_bare(inst, k)?;
+        let c = self.cur;
+        let mut x = self.as_int(f);
+        if abs {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if neg {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
+    }
+
+    /// The parts of an f32's bits `x` that `v_ldexp_f32` and `v_frexp_*_f32`
+    /// work on: the bits with a denormal scaled by 2^64 into a normal (as a
+    /// multiply, so where host denormals flush it reads as zero, as with
+    /// the console's flushing MODE), the biased exponent field of those
+    /// (0: zero, 255: infinity or NaN) less 64 for a denormal, and `x` with
+    /// a NaN made quiet as the hardware returns one.
+    fn f32_parts(&mut self, x: V) -> (V, V, V, V) {
+        let c = self.cur;
+        let k = |l: &mut Self, n: u32| l.s.m.i32(n);
+        let (k23, ff) = (k(self, 23), k(self, 0xFF));
+        let e = self.s.m.bin(c, Bin::LShr, x, k23);
+        let e = self.s.m.bin(c, Bin::And, e, ff);
+        let z = k(self, 0);
+        let tiny = self.s.m.cmp(c, pred::EQ, e, z);
+        let f = self.as_float(x);
+        let big = self.s.m.f32(0x5F80_0000); // 2^64
+        let scaled = self.s.m.bin(c, Bin::Mul, f, big);
+        let scaled = self.as_int(scaled);
+        let b = self.s.m.select(c, tiny, scaled, x);
+        let eb = self.s.m.bin(c, Bin::LShr, b, k23);
+        let eb = self.s.m.bin(c, Bin::And, eb, ff);
+        let k64 = k(self, 64);
+        let less = self.s.m.bin(c, Bin::Sub, eb, k64);
+        let less = self.s.m.select(c, tiny, less, eb);
+        // A denormal that flushed is zero: field 0 again, not -64.
+        let flushed = self.s.m.cmp(c, pred::EQ, eb, z);
+        let exp = self.s.m.select(c, flushed, z, less);
+        let quiet = k(self, 0x0040_0000);
+        let quiet = self.s.m.bin(c, Bin::Or, x, quiet);
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let m = self.s.m.bin(c, Bin::And, x, magnitude);
+        let inf = k(self, 0x7F80_0000);
+        let nan = self.s.m.cmp(c, pred::IUGT, m, inf);
+        let special = self.s.m.select(c, nan, quiet, x);
+        (b, exp, e, special)
     }
 
     /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
@@ -4706,6 +4777,32 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// `x` in [0, 1] times 2^`n` - 1, rounded to the nearest integer as the
+    /// hardware's `v_cvt_pknorm` does: from the exact product, where an f32
+    /// multiply would round it first (gfx1036). x(2^n - 1) is A - x with
+    /// A = x 2^n exact; A's integer part plus the nearest of -1, 0, 1 to
+    /// its fraction minus x, found by two compares that each side's
+    /// rounding cannot flip. No product lies halfway, 2^n - 1 being odd.
+    fn unorm_round(&mut self, x: V, n: u32) -> V {
+        let c = self.cur;
+        let scale = self.s.m.f32((2.0f32).powi(n as i32).to_bits());
+        let a = self.s.m.bin(c, Bin::Mul, x, scale);
+        let whole = self.unary(27, a);
+        let part = self.s.m.bin(c, Bin::Sub, a, whole);
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let i32t = self.s.t.i32;
+        let mut r = self.s.m.cast(c, Cast::FpToSi, whole, i32t);
+        // part - x > 1/2: one up; part - x < -1/2: one down.
+        let lo = self.s.m.bin(c, Bin::Sub, part, half);
+        let up = self.s.m.cmp(c, pred::OGT, lo, x);
+        let up = self.s.m.cast(c, Cast::ZExt, up, i32t);
+        let hi = self.s.m.bin(c, Bin::Add, part, half);
+        let down = self.s.m.cmp(c, pred::OLT, hi, x);
+        let down = self.s.m.cast(c, Cast::ZExt, down, i32t);
+        r = self.s.m.bin(c, Bin::Add, r, up);
+        self.s.m.bin(c, Bin::Sub, r, down)
+    }
+
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -4750,39 +4847,76 @@ impl<'a> Lower<'a> {
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
     /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
     /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
-    /// `wave64_tests`). The conversion toward zero, or the next half away from zero where
-    /// that one is nearer, or as near and the first one odd. Past the largest half the next
-    /// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity.
-    /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
-    /// rounding of the exact result, 24 bits being more than twice 11 and two.)
+    /// `wave64_tests`). 65520 and up become infinity. (`f` is an f32 result of two halves
+    /// here; rounding it again to 16 bits gives the rounding of the exact result, 24 bits
+    /// being more than twice 11 and two.)
+    ///
+    /// Worked on the bits alone, without the host's `f32tof16`/`f16tof32`: built on
+    /// those, the AMD driver on an RDNA2 iGPU (gfx1036) left an f32 intermediate in
+    /// the high half of the result, past the mask that clears it (`v_add_f16` of 0 and
+    /// 0 gave `0x33800000`). The narrowing is upstream VIctory's `narrow16` (nearest
+    /// even): f32 denormals read as zero, a NaN keeps the top of its payload, quieted,
+    /// as the hardware converts.
     fn f16_nearest(&mut self, f: V) -> V {
         let c = self.cur;
-        let f32t = self.s.t.f32;
-        let lo = self.f16_toward_zero(f);
-        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
-        let hi = self.s.m.bin(c, Bin::Add, lo, one);
-        let size = |l: &mut Self, h: V| {
-            let w = l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-            l.unary(6, w)
-        };
-        let (below, above) = (size(self, lo), size(self, hi));
-        let (magnitude, infinity) = (self.s.m.i32(0x7FFF), self.s.m.i32(0x7C00));
-        let m = self.s.m.bin(c, Bin::And, hi, magnitude);
-        let top = self.s.m.cmp(c, pred::EQ, m, infinity);
-        let bound = self.s.m.f32(65536.0f32.to_bits());
-        let above = self.s.m.select(c, top, bound, above);
-        let fa = self.unary(6, f);
-        // (both differences are exact: the three values lie within one half's step)
-        let under = self.s.m.bin(c, Bin::Sub, fa, below);
-        let over = self.s.m.bin(c, Bin::Sub, above, fa);
-        // Ordered: never for NaN, which stays what the conversion made of it.
-        let nearer = self.s.m.cmp(c, pred::OLT, over, under);
-        let tie = self.s.m.cmp(c, pred::OEQ, over, under);
-        let odd = self.s.m.bin(c, Bin::And, lo, one);
-        let odd = self.s.m.cmp(c, pred::NE, odd, zero);
-        let tie = self.s.m.bin(c, Bin::And, tie, odd);
-        let up = self.s.m.bin(c, Bin::Or, nearer, tie);
-        self.s.m.select(c, up, hi, lo)
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (one, zero) = (k(self, 1), k(self, 0));
+        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        // Normal halves: the exponent rebased, the mantissa rounded to nearest even.
+        let bias = k(self, 0x3800_0000);
+        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
+        let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
+        let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+        let half = k(self, 0xFFF);
+        let up = self.s.m.bin(c, Bin::Add, rebased, half);
+        let up = self.s.m.bin(c, Bin::Add, up, lsb);
+        let normal = self.s.m.bin(c, Bin::LShr, up, k13);
+        let inf = k(self, 0x7C00);
+        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
+        let normal = self.s.m.select(c, over, inf, normal);
+        // Denormal halves: the mantissa shifted into units of 2^-24, rounded.
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::LShr, a, k23);
+        let k126 = k(self, 126);
+        let s = self.s.m.bin(c, Bin::Sub, k126, e);
+        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
+        let s = self.s.m.select(c, far, k31, s);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let mant = self.s.m.bin(c, Bin::And, a, frac);
+        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
+        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
+        let mant = self.s.m.select(c, f32_denormal, zero, mant);
+        let q = self.s.m.bin(c, Bin::LShr, mant, s);
+        let s1 = self.s.m.bin(c, Bin::Sub, s, one);
+        let halfway = self.s.m.bin(c, Bin::LShr, mant, s1);
+        let halfway = self.s.m.bin(c, Bin::And, halfway, one);
+        let below = self.s.m.bin(c, Bin::Shl, one, s1);
+        let below = self.s.m.bin(c, Bin::Sub, below, one);
+        let rest = self.s.m.bin(c, Bin::And, mant, below);
+        let rest = self.s.m.cmp(c, pred::NE, rest, zero);
+        let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
+        let qlsb = self.s.m.bin(c, Bin::And, q, one);
+        let tie = self.s.m.bin(c, Bin::Or, rest, qlsb);
+        let round = self.s.m.bin(c, Bin::And, halfway, tie);
+        let den = self.s.m.bin(c, Bin::Add, q, round);
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let r = self.s.m.select(c, small, den, normal);
+        // Infinity, and a NaN with the top of its payload, quieted.
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -10415,6 +10549,39 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
+            "v_add_nc_i32" | "v_sub_nc_i32" => {
+                // Wrapping, or with clamp saturated to the signed range: an
+                // overflow gives the end of src0's sign (gfx1036).
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let add = name == "v_add_nc_i32";
+                let op = if add { Bin::Add } else { Bin::Sub };
+                let mut r = self.s.m.bin(c, op, a, b);
+                if v.omod != 0 {
+                    return Err("integer output modifiers");
+                }
+                if v.clamp {
+                    // Overflow: the result's sign differs from src0's, and
+                    // from src1's (add) or src1's is src0's opposite (sub).
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let other = if add {
+                        self.s.m.bin(c, Bin::Xor, b, r)
+                    } else {
+                        self.s.m.bin(c, Bin::Xor, a, b)
+                    };
+                    let both = self.s.m.bin(c, Bin::And, ar, other);
+                    let z = self.s.m.i32(0);
+                    let over = self.s.m.cmp(c, pred::SLT, both, z);
+                    let neg = self.s.m.cmp(c, pred::SLT, a, z);
+                    let (min, max) = (self.s.m.i32(0x8000_0000), self.s.m.i32(0x7FFF_FFFF));
+                    let end = self.s.m.select(c, neg, min, max);
+                    r = self.s.m.select(c, over, end, r);
+                }
+                match v.dst {
+                    Some(Operand::Vector { reg, .. }) => self.write(inst, Reg::V(reg), r, guard),
+                    _ => return Err("a result without a register"),
+                }
+                Ok(())
+            }
             "v_ffbh_u32" | "v_ffbh_i32" => {
                 // Counted from the top bit, -1 when none (DXIL's too).
                 let a = s(self, 0)?;
@@ -10746,23 +10913,126 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
-            "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
-                let mut a = f(self, 0)?;
-                if name == "v_cvt_rpi_i32_f32" {
-                    // Floor the exact x + 0.5 (Marvisak/VIctory#605, gfx1036).
-                    // An f32 addition first rounds values just below 0.5 up
-                    // to 1, and changes odd integers from 2^23 to 2^24.
-                    let down = self.unary(27, a);
-                    let frac = self.s.m.bin(c, Bin::Sub, a, down);
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    let up = self.s.m.cmp(c, pred::OGE, frac, h);
-                    let one = self.s.m.f32(1.0f32.to_bits());
-                    let next = self.s.m.bin(c, Bin::Add, down, one);
-                    a = self.s.m.select(c, up, next, down);
-                } else if name == "v_cvt_flr_i32_f32" {
-                    a = self.unary(27, a);
+            "v_ldexp_f32" => {
+                // src0 times 2^src1 (signed, saturating), rounded once: the
+                // exponent field moved where the result is normal, else one
+                // multiply by 2^-126 from a normal (gfx1036). Infinities stay,
+                // NaNs come back quiet, zeros keep their sign.
+                let x = self.fsrc_bits(inst, 0)?;
+                let n = s(self, 1)?;
+                let (b, exp, field, special) = self.f32_parts(x);
+                let kk = |l: &mut Self, v: u32| l.s.m.i32(v);
+                let clamp = |l: &mut Self, v: V, lo: u32, hi: u32| {
+                    let (lo, hi) = (kk(l, lo), kk(l, hi));
+                    let t = l.s.m.cmp(c, pred::SLT, v, lo);
+                    let v = l.s.m.select(c, t, lo, v);
+                    let t = l.s.m.cmp(c, pred::SGT, v, hi);
+                    l.s.m.select(c, t, hi, v)
+                };
+                let n = clamp(self, n, (-1024i32) as u32, 1024);
+                let t = self.s.m.bin(c, Bin::Add, exp, n);
+                let keep = kk(self, 0x807F_FFFF);
+                let rest = self.s.m.bin(c, Bin::And, b, keep);
+                let k23 = kk(self, 23);
+                let at = self.s.m.bin(c, Bin::Shl, t, k23);
+                let normal = self.s.m.bin(c, Bin::Or, rest, at);
+                let sign = kk(self, 0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, b, sign);
+                let inf = kk(self, 0x7F80_0000);
+                let inf = self.s.m.bin(c, Bin::Or, sign, inf);
+                // Below the normals: the significand at exponent t + 126,
+                // then one rounding multiply by 2^-126.
+                let tc = clamp(self, t, (-125i32) as u32, 0);
+                let k126 = kk(self, 126);
+                let up = self.s.m.bin(c, Bin::Add, tc, k126);
+                let up = self.s.m.bin(c, Bin::Shl, up, k23);
+                let y = self.s.m.bin(c, Bin::Or, rest, up);
+                let y = self.as_float(y);
+                let down = self.s.m.f32(0x0080_0000); // 2^-126
+                let sub = self.s.m.bin(c, Bin::Mul, y, down);
+                let sub = self.as_int(sub);
+                let one = kk(self, 1);
+                let is_normal = self.s.m.cmp(c, pred::SGE, t, one);
+                let mut r = self.s.m.select(c, is_normal, normal, sub);
+                let k255 = kk(self, 255);
+                let over = self.s.m.cmp(c, pred::SGE, t, k255);
+                r = self.s.m.select(c, over, inf, r);
+                let z = kk(self, 0);
+                let zero = self.s.m.cmp(c, pred::EQ, exp, z);
+                r = self.s.m.select(c, zero, b, r);
+                let ninf = self.s.m.cmp(c, pred::EQ, field, k255);
+                r = self.s.m.select(c, ninf, special, r);
+                let r = self.as_float(r);
+                float(self, r)
+            }
+            "v_frexp_mant_f32" | "v_frexp_exp_i32_f32" => {
+                // The significand in [0.5, 1) with the sign, and the exponent
+                // that goes with it. Zeros give themselves and 0; an infinity
+                // itself (a NaN made quiet) and 0 (gfx1036).
+                let x = self.fsrc_bits(inst, 0)?;
+                let (b, exp, field, special) = self.f32_parts(x);
+                let kk = |l: &mut Self, v: u32| l.s.m.i32(v);
+                let z = kk(self, 0);
+                let zero = self.s.m.cmp(c, pred::EQ, exp, z);
+                let k255 = kk(self, 255);
+                let ninf = self.s.m.cmp(c, pred::EQ, field, k255);
+                if name == "v_frexp_mant_f32" {
+                    let keep = kk(self, 0x807F_FFFF);
+                    let rest = self.s.m.bin(c, Bin::And, b, keep);
+                    let half = kk(self, 0x3F00_0000);
+                    let mut r = self.s.m.bin(c, Bin::Or, rest, half);
+                    r = self.s.m.select(c, zero, b, r);
+                    r = self.s.m.select(c, ninf, special, r);
+                    let r = self.as_float(r);
+                    float(self, r)
+                } else {
+                    let k126 = kk(self, 126);
+                    let mut r = self.s.m.bin(c, Bin::Sub, exp, k126);
+                    r = self.s.m.select(c, zero, z, r);
+                    r = self.s.m.select(c, ninf, z, r);
+                    int(self, r)
                 }
-                // Retain the D3D conversion's saturation and NaN handling.
+            }
+            "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+                // floor(x), or floor(x + 0.5) with the sum taken exactly: the
+                // hardware does not round x + 0.5 first (0.49999997 gives 0,
+                // 8388609 stays 8388609). x - floor(x) is exact, so the half
+                // goes onto the integer part as a carry. Saturated to i32 as
+                // D3D's conversion is; a NaN saturates by its sign as an
+                // infinity does, where v_cvt_i32_f32 gives 0 (gfx1036). That
+                // sign is the source's after abs and neg, taken from its bits:
+                // neg is a subtraction here, which may leave a NaN's sign.
+                let bare = self.fsrc_bare(inst, 0)?;
+                let a = self.float_mods(inst, 0, bare);
+                let whole = self.unary(27, a);
+                let i32t = self.s.t.i32;
+                let mut r = self.s.m.cast(c, Cast::FpToSi, whole, i32t);
+                if name == "v_cvt_rpi_i32_f32" {
+                    let part = self.s.m.bin(c, Bin::Sub, a, whole);
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    // Ordered: never for an infinity, whose part is NaN.
+                    let up = self.s.m.cmp(c, pred::OGE, part, half);
+                    let up = self.s.m.cast(c, Cast::ZExt, up, i32t);
+                    r = self.s.m.bin(c, Bin::Add, r, up);
+                }
+                let nan = self.s.m.cmp(c, pred::UNO, a, a);
+                let (min, max) = (self.s.m.i32(0x8000_0000), self.s.m.i32(0x7FFF_FFFF));
+                let saturated = if v.abs & 1 != 0 {
+                    max
+                } else {
+                    let bits = self.as_int(bare);
+                    let zero = self.s.m.i32(0);
+                    let pred = if v.neg & 1 != 0 { pred::SGE } else { pred::SLT };
+                    let negative = self.s.m.cmp(c, pred, bits, zero);
+                    self.s.m.select(c, negative, min, max)
+                };
+                let r = self.s.m.select(c, nan, saturated, r);
+                int(self, r)
+            }
+            "v_cvt_i32_f32" | "v_cvt_u32_f32" => {
+                let a = f(self, 0)?;
+                // D3D's conversions saturate and give 0 for NaN, as the
+                // hardware does (checked on the RX 6700 XT and WARP).
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
@@ -10806,38 +11076,6 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
-                float(self, r)
-            }
-            "v_ldexp_f32" => {
-                // a times 2^n. DXIL has no ldexp, so n (clamped to +-300,
-                // past which every finite a saturates to 0 or infinity
-                // anyway) is applied as three exact power-of-two factors,
-                // n/3, n/3 and the rest (at most 101 in size), each built
-                // from its exponent bits, so every factor is a normal f32.
-                // The running product moves monotonically from a towards
-                // the result, so it overflows or underflows only where the
-                // result itself does.
-                let (a, n) = (f(self, 0)?, s(self, 1)?);
-                let (lo, hi) = (self.s.m.i32(-300i32 as u32), self.s.m.i32(300));
-                let i32t = self.s.t.i32;
-                let n = self
-                    .s
-                    .op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[n, lo]);
-                let n = self
-                    .s
-                    .op(c, "binary.i32", Attr::ReadNone, i32t, 38, &[n, hi]);
-                let three = self.s.m.i32(3);
-                let third = self.s.m.bin(c, Bin::SDiv, n, three);
-                let two_thirds = self.s.m.bin(c, Bin::Add, third, third);
-                let rest = self.s.m.bin(c, Bin::Sub, n, two_thirds);
-                let (bias, shift) = (self.s.m.i32(127), self.s.m.i32(23));
-                let mut r = a;
-                for e in [third, third, rest] {
-                    let e = self.s.m.bin(c, Bin::Add, e, bias);
-                    let bits = self.s.m.bin(c, Bin::Shl, e, shift);
-                    let factor = self.s.m.cast(c, Cast::Bitcast, bits, self.s.t.f32);
-                    r = self.s.m.bin(c, Bin::Mul, r, factor);
-                }
                 float(self, r)
             }
             "v_cvt_off_f32_i4" => {
@@ -11728,6 +11966,16 @@ impl<'a> Lower<'a> {
             "v_cvt_i16_f16",
             "v_cvt_norm_i16_f16",
             "v_cvt_norm_u16_f16",
+            "v_add_nc_i16",
+            "v_sub_nc_i16",
+            "v_mad_u16",
+            "v_mad_i16",
+            "v_min3_i16",
+            "v_min3_u16",
+            "v_max3_i16",
+            "v_max3_u16",
+            "v_med3_i16",
+            "v_med3_u16",
         ];
         let all = [FLOAT1, FLOAT2, FLOAT3, INT];
         if !all.iter().any(|l| l.contains(&name))
@@ -11906,11 +12154,19 @@ impl<'a> Lower<'a> {
             return self.write_half(inst, r, guard);
         }
         // 16-bit integers: computed on the low halves, the low 16 bits kept.
-        if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 {
+        // Clamp saturates the signed add and subtract (gfx1036).
+        let saturating = matches!(name, "v_add_nc_i16" | "v_sub_nc_i16");
+        if v.clamp && !saturating || v.omod != 0 || v.abs != 0 || v.neg != 0 {
             return Err("modifiers on a 16-bit integer operation");
         }
+        let three = matches!(&name[2..6], "mad_" | "min3" | "max3" | "med3");
         let r = {
             let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let mut d = if three {
+                Some(self.half_src(inst, 2)?)
+            } else {
+                None
+            };
             let k16 = self.s.m.i32(16);
             let sext = |l: &mut Self, x: V| {
                 let t = l.s.m.bin(c, Bin::Shl, x, k16);
@@ -11919,9 +12175,61 @@ impl<'a> Lower<'a> {
             if name.ends_with("_i16") {
                 a = sext(self, a);
                 b = sext(self, b);
+                d = d.map(|x| sext(self, x));
             }
             let k15 = self.s.m.i32(15);
             match name {
+                "v_add_nc_i16" | "v_sub_nc_i16" => {
+                    // Exact on the sign-extended halves; clamp keeps it
+                    // in [-32768, 32767].
+                    let op = if name == "v_add_nc_i16" {
+                        Bin::Add
+                    } else {
+                        Bin::Sub
+                    };
+                    let mut r = self.s.m.bin(c, op, a, b);
+                    if v.clamp {
+                        let (lo, hi) = (self.s.m.i32(0xFFFF_8000), self.s.m.i32(0x7FFF));
+                        let t = self.s.m.cmp(c, pred::SLT, r, lo);
+                        r = self.s.m.select(c, t, lo, r);
+                        let t = self.s.m.cmp(c, pred::SGT, r, hi);
+                        r = self.s.m.select(c, t, hi, r);
+                    }
+                    r
+                }
+                "v_mad_u16" | "v_mad_i16" => {
+                    let p = self.s.m.bin(c, Bin::Mul, a, b);
+                    self.s.m.bin(c, Bin::Add, p, d.expect("three sources"))
+                }
+                "v_min3_i16" | "v_min3_u16" | "v_max3_i16" | "v_max3_u16" | "v_med3_i16"
+                | "v_med3_u16" => {
+                    let d = d.expect("three sources");
+                    let (lt, gt) = if name.ends_with("_i16") {
+                        (pred::SLT, pred::SGT)
+                    } else {
+                        (pred::IULT, pred::IUGT)
+                    };
+                    let pick = |l: &mut Self, p, x, y| {
+                        let t = l.s.m.cmp(c, p, x, y);
+                        l.s.m.select(c, t, x, y)
+                    };
+                    match &name[2..6] {
+                        "min3" => {
+                            let t = pick(self, lt, a, b);
+                            pick(self, lt, t, d)
+                        }
+                        "max3" => {
+                            let t = pick(self, gt, a, b);
+                            pick(self, gt, t, d)
+                        }
+                        _ => {
+                            let lo = pick(self, lt, a, b);
+                            let hi = pick(self, gt, a, b);
+                            let t = pick(self, lt, hi, d);
+                            pick(self, gt, lo, t)
+                        }
+                    }
+                }
                 "v_add_nc_u16" => self.s.m.bin(c, Bin::Add, a, b),
                 "v_sub_nc_u16" => self.s.m.bin(c, Bin::Sub, a, b),
                 "v_subrev_nc_u16" => self.s.m.bin(c, Bin::Sub, b, a),
@@ -12324,6 +12632,49 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 self.mul_hi(a, b, name == "v_mul_hi_i32")
             }
+            "v_lerp_u8" => {
+                // Each byte the rounded average of src0's and src1's, rounded
+                // up where bit 0 of src2's byte is set.
+                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let mut r = k(self, 0);
+                for i in 0..4 {
+                    let (sh, ff, one) = (k(self, 8 * i), k(self, 0xFF), k(self, 1));
+                    let x = self.s.m.bin(c, Bin::LShr, a, sh);
+                    let x = self.s.m.bin(c, Bin::And, x, ff);
+                    let y = self.s.m.bin(c, Bin::LShr, b, sh);
+                    let y = self.s.m.bin(c, Bin::And, y, ff);
+                    let z = self.s.m.bin(c, Bin::LShr, d, sh);
+                    let z = self.s.m.bin(c, Bin::And, z, one);
+                    let t = self.s.m.bin(c, Bin::Add, x, y);
+                    let t = self.s.m.bin(c, Bin::Add, t, z);
+                    let t = self.s.m.bin(c, Bin::LShr, t, one);
+                    let t = self.s.m.bin(c, Bin::Shl, t, sh);
+                    r = self.s.m.bin(c, Bin::Or, r, t);
+                }
+                r
+            }
+            "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                // The low (op_sel: high) halves of src0 and src1, unsigned or
+                // sign-extended, multiplied, plus src2.
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                let signed = name == "v_mad_i32_i16";
+                let mut xs = Vec::new();
+                for i in 0..2 {
+                    let mut x = s(self, i)?;
+                    let k16 = k(self, 16);
+                    if v.opsel >> i & 1 != 0 {
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    x = self.s.m.bin(c, Bin::Shl, x, k16);
+                    let op = if signed { Bin::AShr } else { Bin::LShr };
+                    xs.push(self.s.m.bin(c, op, x, k16));
+                }
+                let d = s(self, 2)?;
+                let p = self.s.m.bin(c, Bin::Mul, xs[0], xs[1]);
+                self.s.m.bin(c, Bin::Add, p, d)
+            }
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 // The low dword of {a, b} >> shift.
                 let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -12371,23 +12722,6 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, op, a, sh);
                 let b = self.s.m.bin(c, Bin::Shl, b, sh);
                 let b = self.s.m.bin(c, op, b, sh);
-                let m = self.s.m.bin(c, Bin::Mul, a, b);
-                self.s.m.bin(c, Bin::Add, m, d)
-            }
-            "v_mad_u32_u16" | "v_mad_i32_i16" => {
-                // 16-bit multiplicands (op_sel picks their halves), a 32-bit
-                // addend.
-                let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
-                let d = s(self, 2)?;
-                let (a, b) = if name == "v_mad_i32_i16" {
-                    let k16 = k(self, 16);
-                    let a = self.s.m.bin(c, Bin::Shl, a, k16);
-                    let a = self.s.m.bin(c, Bin::AShr, a, k16);
-                    let b = self.s.m.bin(c, Bin::Shl, b, k16);
-                    (a, self.s.m.bin(c, Bin::AShr, b, k16))
-                } else {
-                    (a, b)
-                };
                 let m = self.s.m.bin(c, Bin::Mul, a, b);
                 self.s.m.bin(c, Bin::Add, m, d)
             }
@@ -12574,6 +12908,59 @@ impl<'a> Lower<'a> {
                 let hole = self.s.m.bin(c, Bin::Xor, hole, ones);
                 let d = self.s.m.bin(c, Bin::And, d, hole);
                 self.s.m.bin(c, Bin::Or, d, x)
+            }
+            "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+                // Each source clamped to [-1, 1] ([0, 1]), times 32767
+                // (65535), rounded to nearest into the low (high) half; a
+                // NaN gives 0 (gfx1036). The signed one is symmetric: the
+                // magnitude rounded, then the sign put back.
+                let signed = name == "v_cvt_pknorm_i16_f32";
+                let mut halves = Vec::new();
+                for i in 0..2 {
+                    let x = self.fsrc(inst, i)?;
+                    let nan = self.s.m.cmp(c, pred::UNO, x, x);
+                    let (zero, one) = (self.s.m.f32(0), self.s.m.f32(1.0f32.to_bits()));
+                    let m = if signed { self.unary(6, x) } else { x };
+                    let m = self.binary(35, m, zero);
+                    let m = self.binary(36, m, one);
+                    let mut q = self.unorm_round(m, if signed { 15 } else { 16 });
+                    if signed {
+                        let neg = self.s.m.cmp(c, pred::OLT, x, zero);
+                        let z = k(self, 0);
+                        let minus = self.s.m.bin(c, Bin::Sub, z, q);
+                        q = self.s.m.select(c, neg, minus, q);
+                    }
+                    let z = k(self, 0);
+                    let q = self.s.m.select(c, nan, z, q);
+                    let ffff = k(self, 0xFFFF);
+                    halves.push(self.s.m.bin(c, Bin::And, q, ffff));
+                }
+                let k16 = k(self, 16);
+                let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+                self.s.m.bin(c, Bin::Or, halves[0], hi)
+            }
+            "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
+                // Each source saturated to 16 bits (unsigned, signed) into the
+                // low (high) half.
+                let (lo, hi, lt, gt) = if name == "v_cvt_pk_u16_u32" {
+                    (0, 0xFFFF, pred::IULT, pred::IUGT)
+                } else {
+                    (0xFFFF_8000, 0x7FFF, pred::SLT, pred::SGT)
+                };
+                let mut halves = Vec::new();
+                for i in 0..2 {
+                    let x = s(self, i)?;
+                    let (kl, kh) = (k(self, lo), k(self, hi));
+                    let t = self.s.m.cmp(c, lt, x, kl);
+                    let x = self.s.m.select(c, t, kl, x);
+                    let t = self.s.m.cmp(c, gt, x, kh);
+                    let x = self.s.m.select(c, t, kh, x);
+                    let ffff = k(self, 0xFFFF);
+                    halves.push(self.s.m.bin(c, Bin::And, x, ffff));
+                }
+                let k16 = k(self, 16);
+                let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+                self.s.m.bin(c, Bin::Or, halves[0], hi)
             }
             "v_ffbl_b32" => {
                 // -1 for zero, as DXIL's first-bit-low.
