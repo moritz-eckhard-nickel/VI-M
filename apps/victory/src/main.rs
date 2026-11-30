@@ -830,6 +830,7 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    println!("physical_pages_dir: {}", status(&cfg.physical_pages_dir));
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
@@ -837,7 +838,8 @@ fn show_config() -> Result<()> {
         cfg.game_dir
             .iter()
             .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
+            .chain([&cfg.cache_dir, &cfg.data_dir])
+            .chain(&cfg.physical_pages_dir),
         |line| println!("{line}"),
     )
 }
