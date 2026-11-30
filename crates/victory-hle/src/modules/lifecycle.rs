@@ -348,6 +348,39 @@ fn taskbars(monitor: isize, show: bool) {
     tracing::info!(show, "full screen: the taskbar on this monitor");
 }
 
+/// Shows every taskbar once per start. A run that crashes does not get to its restore (an abort
+/// takes the watchdog with it), so the next start, or the first after the machine comes back,
+/// brings back what that run hid.
+fn heal_taskbars() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_FULLSCREEN_TASKBAR").is_some_and(|v| v == "0") {
+            return;
+        }
+        // SAFETY: plain queries and the shell's own windows; nothing of the title's is touched.
+        unsafe {
+            let primary = wm::FindWindowW(w!("Shell_TrayWnd"), std::ptr::null());
+            if !primary.is_null() {
+                ShowWindow(primary, SW_SHOW);
+            }
+            let mut secondary = std::ptr::null_mut();
+            loop {
+                secondary = wm::FindWindowExW(
+                    std::ptr::null_mut(),
+                    secondary,
+                    w!("Shell_SecondaryTrayWnd"),
+                    std::ptr::null(),
+                );
+                if secondary.is_null() {
+                    break;
+                }
+                ShowWindow(secondary, SW_SHOW);
+            }
+        }
+    });
+}
+
 /// The window whose full screen hid the taskbar (0: it is the shell's again) and the monitor it
 /// was hidden on. Only that window leaving full screen brings it back: the title makes and
 /// destroys other top-level windows while it loads, and their `WM_NCDESTROY` must not show the
@@ -470,6 +503,7 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
         return;
     }
     ensure_dpi_aware();
+    heal_taskbars();
     let fit = fit_asked();
     // SAFETY: this thread owns the newly created top-level window.
     unsafe {
@@ -861,6 +895,8 @@ fn window_on() -> Option<RECT> {
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    // Before anything of the title's: a taskbar a crashed run left hidden comes back at once.
+    heal_taskbars();
     if parent.is_null() && width >= 320 && height >= 200 {
         ensure_dpi_aware();
     }
