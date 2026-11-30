@@ -2063,7 +2063,7 @@ pub(crate) mod tests {
                 let adapter = factory.EnumAdapters1(0).ok()?;
                 let desc = adapter.GetDesc1().ok()?;
                 let name = String::from_utf16_lossy(&desc.Description);
-                eprintln!("in place tests on the card: {} ({} MB of its own)", name.trim_end_matches(' '), desc.DedicatedVideoMemory >> 20);
+                eprintln!("in place tests on the card: {} ({} MB of its own)", name.trim_end_matches('\0'), desc.DedicatedVideoMemory >> 20);
                 let mut device: Option<ID3D12Device> = None;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 return device;

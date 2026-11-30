@@ -1875,12 +1875,12 @@ fn a_join_fed_by_a_scalar_load_is_data_on_the_retry() {
         0x7E00_021F, // v_mov_b32 v0, s31                (read as a number, not every lane runs)
         0xBEFE_0306, // end: s_mov_b32 exec_lo, s6
     ];
+    // Upstream's control (refused as a mask read elsewhere without the retry)
+    // does not hold in the fork: its own retry after MASK_ELSEWHERE on 32-lane
+    // compute programs (7dacdef3e, `scalar_mask_words`) keeps the packed word
+    // of the s_and_b32 and already takes this program.
     let plain = lower_valu(&body).map(|_| ());
-    assert!(
-        matches!(&plain, Err(crate::ShaderError::Unsupported { what, .. }) if *what == super::MASK_ELSEWHERE),
-        "control: without the retry this is refused as a mask read elsewhere, got {:?}",
-        plain.err().map(|e| e.to_string())
-    );
+    assert!(plain.is_ok(), "the fork's packed-word retry refuses: {}", plain.err().map(|e| e.to_string()).unwrap_or_default());
     let retried = crate::structure::with_loaded_joins_data(|| lower_valu(&body).map(|_| ()));
     assert!(retried.is_ok(), "the retry still refuses: {}", retried.err().map(|e| e.to_string()).unwrap_or_default());
 }

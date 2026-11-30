@@ -1178,6 +1178,12 @@ impl RemapQueue {
             let mut burst: Vec<_> = self.ranges.drain(first..).map(|(_, range)| range).collect();
             join(&mut burst);
             self.indexed = burst.into_iter().collect();
+            // Upstream's tests count compactions of the unpublished burst; here
+            // that is the one join that moves it into the index.
+            #[cfg(test)]
+            {
+                self.compactions += 1;
+            }
         }
 
         if let Some((&left, &right)) = self.indexed.range(..=start).next_back()
@@ -10151,7 +10157,8 @@ void main() {
             evicted_prev = history.evicted;
         }
         let elapsed = started.elapsed();
-        assert_eq!(history.ranges.len(), REMAP_LIMIT);
+        // The fork's queue keeps the unpublished burst in `indexed` until a snapshot.
+        assert_eq!(history.ranges.len() + history.indexed.len(), REMAP_LIMIT);
         // Without cooldown backoff this ran ~100,000 O(N log N) compactions;
         // geometric backoff bounds it to O(log N + M / (N/2)).
         assert!(
@@ -10284,7 +10291,7 @@ void main() {
         let snapshots = reader.join().expect("reader thread must not panic");
         let total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
         let q = queue.lock().unwrap();
-        assert_eq!(q.ranges.len(), REMAP_LIMIT);
+        assert_eq!(q.ranges.len() + q.indexed.len(), REMAP_LIMIT);
         assert!(q.evicted > 0);
         // 4 threads * 25,000 disjoint records = 100,000 records with periodic snapshots.
         // Each snapshot resets cooldown so a fresh burst can compact; geometric doubling
@@ -11283,13 +11290,16 @@ void main() {
 
         let mut due = Due::default();
         let _ = q.collect_due_and_census_with(10, &mut due, |_| false);
-        let (order, known) = due.ordered_with(3, |slot| slot == 11 || slot == 12);
+        let (order, known) = due.ordered_with(4, |slot| slot == 11 || slot == 12);
         let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
         // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
-        assert_eq!(slots, vec![12, 11, 10]);
+        // In the fork rechecks have their own bucket and take only what is left
+        // after the cold fresh slot (13).
+        assert_eq!(slots, vec![12, 11, 13, 10]);
         assert_eq!(known[0], None);
         assert_eq!(known[1], None);
-        assert_eq!(known[2], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+        assert_eq!(known[2], None);
+        assert_eq!(known[3], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
     }
 
     #[test]

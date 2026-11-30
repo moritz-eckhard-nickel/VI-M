@@ -44,6 +44,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "tools/native-dstorage-bridge/bridge.cpp",
         "C++ source of the opt-in DirectStorage bridge DLL from PR #2157 (nawnie), merged by the owner: our own code, no title bytes; only its .cpp type is off the allowlist",
     ),
+    (
+        "tools/keymap-overlay/overlay.cs",
+        "C# source of the fork's on-screen keymap card (tools/keymap-overlay): our own code, no title bytes; only its .cs type is off the allowlist",
+    ),
+    (
+        "tools/keymap-overlay/app.manifest",
+        "Windows application manifest (XML) of the fork's keymap card: our own text, no title bytes; only its .manifest type is off the allowlist",
+    ),
 ];
 
 /// Paths whose long runs of `0x` literals are names, not data, with the reason.
