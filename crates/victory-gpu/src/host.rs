@@ -10550,6 +10550,8 @@ impl Host {
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
+        // (`self::timing`, the switch: `timing` here is the submission's
+        // `SubmissionTiming`.)
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
             firsts
