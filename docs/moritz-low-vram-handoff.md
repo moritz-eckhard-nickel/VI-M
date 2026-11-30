@@ -627,6 +627,16 @@ p95 130,4 / 126,6 ms, p99 144,9 / 144,0 ms, längster Frame 3.103 / 2.476 ms, 4.
 3.163 / 3.211 ms, 3.275 / 3.591 Draws). Mehr Draws, Median etwas tiefer, Einbrüche und längster
 Frame besser: für "stabile Framerate zuerst" behalten.
 
+## Runde 11
+
+- Basis Runde 10 plus Runde 11a (Fork-Commits blacksonlight, breathnature, stasadance, Ahmedx360).
+- Upstream: alle 180 sauber mergebaren offenen PRs aus dem Vollscan (785 PRs) per merge-clean.ps1, ohne Linux/Proton/Wine und AMD/FSR: 149 sauber, 16 Konflikte.
+- Von Hand eingearbeitet: #3063 (RT: BVH-Schleifenlimit 32, Speicher koharent nur wo gefragt; +15 % fps mit RT), #2246 (VICTORY_AHEAD_GAP_KB), #1853 (VICTORY_GUARD_PARTS), #2785.
+- Eigene Merge-Fixes: library.rs USED_CHANGED -> SLOW_CHANGED (fd1732f56), host.rs Test ohne RecordedSteps::extend.
+- Wieder heraus (Tests rot): #3472 (Menue es unvollstaendig), #2330 (eigener Test rot), #1581 (Cache-Test rot).
+- Autotest performance: Log-Median 11,8 / 12,0 FPS (R10: 10,3 / 10,0), p95 103 ms (R10: 130). Laengster Frame 4,7 / 4,0 s (R10: 3,1 / 2,5): Startfreeze wieder laenger, offen.
+- Runde 12: Belobug-Kandidaten in moritz-build/RUNDE12-KANDIDATEN.md (Regel 1 geprueft: Offset-Patches ausgeschlossen).
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
