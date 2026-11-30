@@ -189,7 +189,7 @@ const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const DLSS_NOTE: &str = "VICTORY_MENU_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
-const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
+pub(crate) const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
