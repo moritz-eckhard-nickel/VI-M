@@ -5458,6 +5458,38 @@ pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
 
+/// With stage 3, settle flights and run the present copy synchronously
+/// (`VICTORY_PRESENT_DRAIN=1`; off by default). The submission worker stays on.
+pub(crate) fn present_drain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var_os("VICTORY_PRESENT_DRAIN");
+        let on = present_drain_for(late_free_present(), value.as_deref());
+        if on {
+            tracing::info!("VICTORY_PRESENT_DRAIN=1: settling flights at each displayed present");
+        } else if value.as_deref().is_some_and(|v| v == "1") {
+            tracing::warn!("VICTORY_PRESENT_DRAIN=1 requires stage-3 late waits; leaving it off");
+        }
+        on
+    })
+}
+
+fn present_drain_for(free_present: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    free_present && value.is_some_and(|v| v == "1")
+}
+
+#[test]
+fn present_drain_requires_an_explicit_stage_three_opt_in() {
+    use std::ffi::OsStr;
+
+    for value in [None, Some("0"), Some("2"), Some("true"), Some(" 1")] {
+        assert!(!present_drain_for(true, value.map(OsStr::new)), "{value:?}");
+    }
+    let one = Some(OsStr::new("1"));
+    assert!(!present_drain_for(false, one));
+    assert!(present_drain_for(true, one));
+}
+
 /// The sweep of [`late_free_present`] goes on with flights in the air
 /// (`VICTORY_SWEEP_AHEAD=1`; off by default): no settle every second and a
 /// half to make a moment with nothing in the air for it.
@@ -18095,9 +18127,9 @@ impl Host {
                     back
                 }
             };
-            // Sent ahead ([`late_free_present`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
-            // its own, one whose last flight has finished or a new one.
+            // Sent ahead ([`late_free_present`]) on a finished list of its
+            // own or a new one. Immediate readback and [`present_drain`]
+            // use the synchronous copy list instead.
             #[cfg(feature = "diagnostics")]
             let read_now = (crate::capture::wanted(frame) && !crate::capture::ahead()) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
@@ -18108,7 +18140,8 @@ impl Host {
             // back at once too.
             let shot = crate::screenshot::take();
             let read_now = read_now || shot.is_some();
-            let slot = if late_free_present() && !read_now {
+            let drain = present_drain();
+            let slot = if late_free_present() && !read_now && !drain {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
