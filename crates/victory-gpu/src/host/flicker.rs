@@ -19,7 +19,17 @@
 //! - FLICKER: at least `VICTORY_FLICKER_TILES` (3) tiles change by more than
 //!   `VICTORY_FLICKER_DELTA` (24) at N and come back at N+1 to within
 //!   `VICTORY_FLICKER_REVERT` (8) of N-1: A-B-A, which motion does not do
-//!   (a moving edge goes on; a camera cut does not come back).
+//!   (a moving edge goes on; a camera cut does not come back). And N+1
+//!   must match N-1 within each such tile pixel by pixel, a mean
+//!   |difference| of at most `VICTORY_FLICKER_MATCH` (8) levels: a tile's
+//!   mean alone came back by chance under a turning camera. Of 166 kept
+//!   A-B-A frames of 2026-11-30 (Series S, DLSS performance, 15-20 fps,
+//!   walking and the opening scenes), 154 fail it: mostly a camera turning
+//!   between slow frames (N-1 and N+1 some 15 to 40 levels apart over the
+//!   whole screen), their flagged tiles' pixels 10 to 110 apart; a tile that
+//!   truly comes back (a one-present wedge of shadow over a window, a
+//!   wrong image of the opening's logo) differed by 1 to 6. Tiles that pass
+//!   the mean test and fail this one are counted (`moving=`), not events.
 //! - BLACK: at least `VICTORY_FLICKER_BLACK_TILES` (2) tiles at or under
 //!   `VICTORY_FLICKER_BLACK` (10) for one or two presents, with the presents
 //!   on either side at least DELTA brighter than that. Such tiles are not
@@ -81,10 +91,11 @@ pub(crate) struct Limits {
     pub black: f32,
     pub black_tiles: u32,
     pub still: f32,
+    pub matched: f32,
 }
 
 impl Limits {
-    pub(crate) const DEFAULT: Limits = Limits { delta: 24.0, revert: 8.0, tiles: 3, black: 10.0, black_tiles: 2, still: 0.25 };
+    pub(crate) const DEFAULT: Limits = Limits { delta: 24.0, revert: 8.0, tiles: 3, black: 10.0, black_tiles: 2, still: 0.25, matched: 8.0 };
 
     fn from_env() -> Self {
         fn read<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -98,6 +109,7 @@ impl Limits {
             black: read("VICTORY_FLICKER_BLACK", d.black),
             black_tiles: read("VICTORY_FLICKER_BLACK_TILES", d.black_tiles).max(1),
             still: read("VICTORY_FLICKER_STILL", d.still),
+            matched: read("VICTORY_FLICKER_MATCH", d.matched),
         }
     }
 }
@@ -129,6 +141,17 @@ impl Frame {
         let tiles = sums.map(|s| s as f32 / (TILE * TILE) as f32);
         Self { y, tiles, frame, seq, at, change: None }
     }
+}
+
+/// The mean |difference| of two frames' pixels within tile `t` (levels).
+fn tile_difference(a: &[u8], b: &[u8], t: usize) -> f32 {
+    let (down, across) = (t / ACROSS, t % ACROSS);
+    let mut sum = 0u32;
+    for row in down * TILE..(down + 1) * TILE {
+        let at = row * WIDTH + across * TILE;
+        sum += a[at..at + TILE].iter().zip(&b[at..at + TILE]).map(|(&x, &y)| u32::from(x.abs_diff(y))).sum::<u32>();
+    }
+    sum as f32 / (TILE * TILE) as f32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,11 +210,14 @@ pub(crate) struct Event {
 pub(crate) struct Classifier {
     limits: Limits,
     recent: VecDeque<Frame>,
+    /// Tiles whose mean came back but whose pixels did not (motion), since
+    /// last taken.
+    moving: u64,
 }
 
 impl Classifier {
     pub(crate) fn new(limits: Limits) -> Self {
-        Self { limits, recent: VecDeque::with_capacity(5) }
+        Self { limits, recent: VecDeque::with_capacity(5), moving: 0 }
     }
 
     /// Adds the next frame read; the events it settles (each about a
@@ -229,7 +255,11 @@ impl Classifier {
                 if yb <= l.black && ya >= bright && yc >= bright {
                     black.set(t);
                 } else if (yb - ya).abs() > l.delta && (yc - ya).abs() <= l.revert && (yc - yb).abs() > l.delta {
-                    flicker.set(t);
+                    if tile_difference(&a.y, &c.y, t) <= l.matched {
+                        flicker.set(t);
+                    } else {
+                        self.moving += 1;
+                    }
                 }
             }
             if black.count() >= l.black_tiles {
@@ -280,13 +310,15 @@ struct Tally {
     frames: u64,
     judged: u64,
     counts: [u64; 3],
+    moving: u64,
     most_tiles: u32,
     events: Vec<String>,
 }
 
 impl Tally {
-    fn add(&mut self, at: f64, judged: bool, events: &[Event]) {
+    fn add(&mut self, at: f64, judged: bool, moving: u64, events: &[Event]) {
         self.since.get_or_insert(at);
+        self.moving += moving;
         self.frames += 1;
         self.judged += u64::from(judged);
         for e in events {
@@ -308,12 +340,13 @@ impl Tally {
         }
         let t = std::mem::take(self);
         Some(format!(
-            "flicker: t={at:.3} frames={} judged={} flicker={} black={} frozen={} skipped={skipped} most_tiles={} events={}",
+            "flicker: t={at:.3} frames={} judged={} flicker={} black={} frozen={} moving={} skipped={skipped} most_tiles={} events={}",
             t.frames,
             t.judged,
             t.counts[Kind::Flicker as usize],
             t.counts[Kind::Black as usize],
             t.counts[Kind::Frozen as usize],
+            t.moving,
             t.most_tiles,
             if t.events.is_empty() { "-".to_owned() } else { t.events.join(",") }
         ))
@@ -332,7 +365,7 @@ fn work(frames: mpsc::Receiver<Frame>) {
         let at = f.at;
         let events = classifier.push(f);
         let judged = classifier.recent.len() >= 3;
-        tally.add(at, judged, &events);
+        tally.add(at, judged, std::mem::take(&mut classifier.moving), &events);
         for e in &events {
             if kept(seen)
                 && let Some(folder) = &folder
@@ -785,6 +818,39 @@ mod tests {
         assert!(kinds(&[a, b, c]).is_empty());
     }
 
+    /// Under a pan, a tile's mean can come back while its pixels do not:
+    /// three tiles whose texture moved by half a tile and back to the same
+    /// mean, but not to the same picture, are motion, not flicker.
+    #[test]
+    fn a_mean_that_comes_back_with_other_pixels_is_motion() {
+        let a = all(100);
+        let b = with(100, &[5, 6, 7], 160);
+        // Stripes of 60 and 140 across those tiles: their mean is 100 again.
+        let mut c = flat(&a, 2);
+        for row in 0..TILE {
+            for x in 5 * TILE..8 * TILE {
+                c.y[row * WIDTH + x] = if x % 2 == 0 { 60 } else { 140 };
+            }
+        }
+        let c = Frame::new(c.y, 2, 2, 2.0 / 60.0);
+        assert_eq!(c.tiles[5], 100.0);
+        let mut classifier = Classifier::new(Limits::DEFAULT);
+        let mut events = classifier.push(flat(&a, 0));
+        events.extend(classifier.push(flat(&b, 1)));
+        events.extend(classifier.push(c));
+        assert!(events.is_empty());
+        assert_eq!(classifier.moving, 3);
+    }
+
+    #[test]
+    fn tile_difference_is_the_mean_over_its_pixels() {
+        let a = flat(&all(100), 0);
+        let b = flat(&with(100, &[17], 130), 1);
+        assert_eq!(tile_difference(&a.y, &b.y, 17), 30.0);
+        assert_eq!(tile_difference(&a.y, &b.y, 16), 0.0);
+        assert_eq!(tile_difference(&a.y, &b.y, 18), 0.0);
+    }
+
     #[test]
     fn a_small_change_back_and_forth_is_not_flicker() {
         let a = all(100);
@@ -883,12 +949,12 @@ mod tests {
     fn a_second_makes_a_line() {
         let mut t = Tally::default();
         let e = Event { kind: Kind::Flicker, frame: 7, at: 0.5, mask: Mask([0b111, 0, 0]), index: 1 };
-        t.add(0.0, false, &[]);
-        t.add(0.5, true, &[e]);
+        t.add(0.0, false, 0, &[]);
+        t.add(0.5, true, 4, &[e]);
         assert_eq!(t.line(0.5, 0), None);
-        t.add(1.0, true, &[]);
+        t.add(1.0, true, 1, &[]);
         let line = t.line(1.0, 2).unwrap();
-        assert_eq!(line, "flicker: t=1.000 frames=3 judged=2 flicker=1 black=0 frozen=0 skipped=2 most_tiles=3 events=0.500:f:3");
+        assert_eq!(line, "flicker: t=1.000 frames=3 judged=2 flicker=1 black=0 frozen=0 moving=5 skipped=2 most_tiles=3 events=0.500:f:3");
     }
 
     #[test]
