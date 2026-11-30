@@ -278,3 +278,88 @@ Before any switch becomes a default, a run on the target NVIDIA driver must esta
   `GetHeapProperties` reports the API's answer, not physical placement.
  everything in section 9. WARP is not equivalent hardware, and
   `GetHeapProperties` reports the API's answer, not physical placement.
+
+## 11. On a card: an RTX 5080 (2026-11-30)
+
+Part of what section 9 asks of a hardware run, on one PC: Ryzen 9 9950X3D, NVIDIA GeForce RTX
+5080 (15,977 MB), driver 621.24, Windows 11. No title was run: this is the probe and the placement
+tests on memory of their own, made the way `xmem` makes the title's, and two benches. The tests of
+`inplace` and `port` whose names begin with `warp_` take the first adapter with
+`VICTORY_INPLACE_TEST_CARD=1` (it is named on stderr) and the size of the probe's cost measurement
+from `VICTORY_INPLACE_TEST_MB`:
+
+```
+VICTORY_INPLACE_TEST_CARD=1 VICTORY_INPLACE_TEST_MB=256 cargo test -p victory-gpu --release --lib -- --nocapture --test-threads=1 inplace::tests::warp_ port::tests::warp_
+```
+
+### 11.1 What the driver takes
+
+All four pass on the card as on the software adapter: the probe, a title buffer in place at its
+offset, a page-pool window placed over our view of its run, and a stretch of a reserved section
+used in place through a view of ours. The probe's own lines:
+
+- `OpenExistingHeapFromAddress` (a whole allocation) and `OpenExistingHeapFromAddress1` (a part)
+  are both taken for private, write-watched memory. The heap is a custom one, write-back pages,
+  pool L0, 64 KiB aligned, flags `0x421` (shared, cross-adapter, shader atomics); a cross-adapter
+  buffer with unordered access is placed in it.
+- The card reads the memory's bytes, and those the CPU wrote afterwards with no call in between.
+  The CPU reads at the memory's address what the card wrote, by a copy and by a shader through
+  unordered access. Write watching saw 0 of the 16 pages the card's copy wrote.
+- A section made reserved is refused (`0x80070057`); one made committed is opened, a buffer placed
+  at the section's offset of a view's pages reads and writes it, also with the view made read-only
+  and with it unmapped.
+- With a heap standing on a part of private memory the title's own calls inside the part fail:
+  read-only false, decommit false (outside the part: true). See 11.4.
+
+### 11.2 What opening costs
+
+| Never touched before | Opened in | Working set | The card copies all of it out in |
+|---|---|---|---|
+| 4 MB private | 0.8 ms | +4 MB | 0.1 ms |
+| 256 MB private | 43.3 ms | +256 MB | 4.7 ms |
+| 1,024 MB private | 209.0 ms | +1,023 MB | 18.7 ms |
+| 256 MB of a committed section | 11.1 ms | +256 MB | 4.8 ms |
+| 1,024 MB of a committed section | 48.3 ms | +1,024 MB | 18.7 ms |
+
+So opening pins every page, touched or not (0.2 ms a MiB for private memory, 0.05 for a section),
+and "shared with the card" as DXGI counts it stays 0 for both. The card copies out of memory in
+place as fast as out of a shared buffer of today's kind (18.7 ms for 1,024 MB either way).
+
+### 11.3 What access over the bus costs
+
+`host::bus::shader_reads_and_stores_by_where_a_buffer_lies` (256 MiB, 64 bytes a thread, the median
+of seven):
+
+| Where the buffer lies | Shaders read | Shaders store |
+|---|---|---|
+| The PC's memory (a host copy, pool L0; what memory in place is) | 31.6 GB/s | 2.0 GB/s |
+| The card's memory | 933.0 GB/s | 300.3 GB/s |
+| Card memory the CPU maps (`GPU_UPLOAD`) | 938.0 GB/s | 300.0 GB/s |
+
+Thirty times for reads and 150 for stores. A copy that is refused a device-local side is in the
+PC's memory already, so placing it changes nothing of this; it is the size of the downgrade
+section 7 will not make without a measurement, for a copy that has one.
+
+What placing saves such a copy is its preparing. In `host::placement` (pull request 3401), with
+16 MiB written by the title before each submission to a buffer of 64 MiB kept off the card: 0.79 ms
+of preparing for the copy in the PC's memory and 0.04 ms in place, with the card's run 2.0 to
+2.1 ms either way.
+
+### 11.4 What is not as section 6.4 has it
+
+Letting go of what is in place before the title's `VirtualProtect` or `VirtualFree` does not make
+that call succeed on this card, because letting go is not the heap's end: the copy leaves the
+tables, and its heap closes when the last list and slot holding it are reset and dropped, which
+`VICTORY_BURY_LAG` puts 64 submissions later (and the thread that drops them later still). Until
+then the pages are pinned and the call fails with error 87, as the probe's line in 11.1 says it
+must. `host::placement` shows it on the card: the title's change of protection is refused while
+the memory is open in place, and still refused straight after the let-go. For a section opened
+through a view of ours this does not arise (the title's views may change under the heap). For
+private memory (`VICTORY_INPLACE=3`) it does, wherever the title frees, decommits or guards memory
+a draw used within the last two frames.
+
+### 11.5 Still not established
+
+The title's own allocations (the census of `VICTORY_INPLACE_PROBE=1`), the ordering of a placed
+copy's shader writes under a live relay, residency and paging under WDDM, and what a device loss
+looks like on these paths: all need the title.

@@ -2047,13 +2047,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// The device these tests run on: the software adapter's. With
+    /// `VICTORY_INPLACE_TEST_CARD=1` the first adapter's instead, named on
+    /// stderr: what the card's driver makes of the same calls (the opening
+    /// of memory in place is the driver's to take or refuse, and the
+    /// software adapter says nothing of that).
     pub(crate) fn warp() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::*;
         // SAFETY: plain DXGI queries and device creation on the software
-        // adapter; a card is never opened.
+        // adapter; a card is opened only when asked for.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            if std::env::var_os("VICTORY_INPLACE_TEST_CARD").is_some_and(|v| v == "1") {
+                let adapter = factory.EnumAdapters1(0).ok()?;
+                let desc = adapter.GetDesc1().ok()?;
+                let name = String::from_utf16_lossy(&desc.Description);
+                eprintln!("in place tests on the card: {} ({} MB of its own)", name.trim_end_matches(' '), desc.DedicatedVideoMemory >> 20);
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                return device;
+            }
             let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
             let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
             if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
@@ -2076,7 +2090,9 @@ pub(crate) mod tests {
             eprintln!("no ID3D12Device13 here: parts of an allocation cannot be opened");
             return;
         }
-        let probe = probe(&device, &|| None, 4);
+        // (`VICTORY_INPLACE_TEST_MB`: the size of the cost measurement, 4.)
+        let mb = std::env::var("VICTORY_INPLACE_TEST_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4);
+        let probe = probe(&device, &|| None, mb);
         for line in &probe.lines {
             eprintln!("in place probe: {line}");
         }
