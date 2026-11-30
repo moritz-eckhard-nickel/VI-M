@@ -943,6 +943,7 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
 /// `dxil.dll`, and make cross-wave global stores and atomics visible after `s_barrier` on both
 /// hardware and WARP.
 #[test]
+#[ignore = "needs both hardware and WARP SM 6.6 devices for GPU dispatch"]
 fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
     let build_flat_cs = |words: &[u32]| -> HostShader {
         let mut code_words = words.to_vec();

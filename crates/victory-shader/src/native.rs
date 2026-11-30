@@ -1759,7 +1759,12 @@ mod tests {
     fn loose_compute_parts_make_a_container() {
         let mut code = vec![0u8; 0x40];
         code[0x3c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
-        let c = loose_compute(&packet([8, 8, 1], 0x8c), &code, &loose_v3()).unwrap();
+        let packet_bytes = packet([8, 8, 1], 0x8c);
+        let mut metadata = loose_v3();
+        let c = loose_compute(&packet_bytes, &code, &metadata).unwrap();
+        metadata[..4].copy_from_slice(&0x0403u32.to_le_bytes());
+        let tagged = loose_compute(&packet_bytes, &code, &metadata).unwrap();
+        assert_eq!(tagged, c);
         let c = crate::Container::parse(&c).unwrap();
         let p = native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap().remove(0);
         assert_eq!(p.stage, HwStage::Cs);
