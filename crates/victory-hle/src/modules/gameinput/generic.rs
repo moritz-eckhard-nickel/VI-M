@@ -465,6 +465,7 @@ mod host {
     };
 
     use super::super::playstation::{Sony, hid_paths};
+    use super::super::stadia;
     use super::{
         AXES, AXIS_NAMES, BUTTON_PAGE, GENERIC_DESKTOP, ID, Layout, PAD_USAGES, PadState, Range,
         Raw, Shape, USAGE_HAT, USAGE_X, layout, line, off_centre, rumble_report, speeds, state,
@@ -538,7 +539,7 @@ mod host {
     /// The open pads' latest states with their connection ids, oldest
     /// connection first, without the pads yet to report; the first call
     /// starts looking for them.
-    pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
+    pub(in super::super) fn pads(stadia: &mut Option<stadia::Sample>) -> Vec<(u64, PadState)> {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             let started = std::thread::Builder::new()
                 .name("generic pad scan".into())
@@ -555,7 +556,10 @@ mod host {
         LazyLock::force(&STARTED);
         lock()
             .iter()
-            .filter_map(|pad| Some((pad.id, pad.state?)))
+            .filter_map(|pad| {
+                let state = stadia::generic_reading(stadia, &pad.path, pad.state)?;
+                Some((pad.id, state))
+            })
             .collect()
     }
 
@@ -1061,7 +1065,7 @@ mod host {
     /// prints what each one sends whenever it changes.
     pub(in super::super) fn monitor(seconds: u64) {
         let found = Instant::now();
-        pads();
+        pads(&mut None);
         while lock().is_empty() && found.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(100));
         }
