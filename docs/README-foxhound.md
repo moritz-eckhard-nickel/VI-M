@@ -133,6 +133,12 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
 | `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
 | `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
+| `VICTORY_ASPECT_RATIO` | `16:9` | F1's ASPECT RATIO: `21:9`, `32:9` and `native` make the title draw that shape (output size, SDR mode and UI pool patched), so the world is wider rather than stretched; `stretch`, `16:10` and `4:3` change the window only. Needs a restart |
+| `VICTORY_NATIVE_SIZE` | unset | `WxH` names the output size directly (multiples of 8), over the row above; `3408x1440` is a 5120x2160 display's shape at 1440 lines |
+| `VICTORY_NATIVE_DISPLAY` | `AUTO` | the display `native` takes the size of, as the start's log numbers them (0 is the first Windows reports); `AUTO` takes the largest, or the shape's closest one for 21:9 and 32:9 |
+| `VICTORY_UI_POOL_MB` | computed | the UI pool's size in MiB (2 x 3840x2160 + 2 x the output's + 32, rounded): for trying an output size whose pool has not been worked out yet, when a start stops in the title's allocator (`int3` at `0x56A2AFD`) |
+| `VICTORY_FULLSCREEN_BARS` | on | `0` leaves the bars beside a fitted picture unpainted |
+| `VICTORY_FULLSCREEN_TASKBAR` | on | `0` leaves the taskbar of the monitor the game is on alone |
 | `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
 | `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
 | `VICTORY_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
@@ -144,6 +150,10 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SPARE_SCALE` | off | `--set VICTORY_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
 | `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+
+`VICTORY_WINDOW_RECT=left,top,width,height` is internal: `victory run` fills it from the display
+`native` took its size from, and the window opens there. F1's DISPLAY row and
+`VICTORY_NATIVE_DISPLAY` are how it is chosen.
 
 ## How it works, and the findings
 
