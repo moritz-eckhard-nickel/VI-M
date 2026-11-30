@@ -1364,10 +1364,10 @@ mod tests {
     fn connected_generic_pads_rumble() {
         use std::time::{Duration, Instant};
         let found = Instant::now();
-        while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
+        while pads(&mut None).is_empty() && found.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let ids: Vec<u64> = pads().iter().map(|&(id, _)| id).collect();
+        let ids: Vec<u64> = pads(&mut None).iter().map(|&(id, _)| id).collect();
         eprintln!("generic pads: {ids:?}");
         for (low, high) in [(0xFFFF, 0), (0, 0xFFFF), (0, 0)] {
             for &id in &ids {

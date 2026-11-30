@@ -11926,21 +11926,6 @@ impl HostList {
         self.has_ambient_gathered.store(key.is_some(), Ordering::Relaxed);
     }
 
-    /// Whether `ambient::after` already ran `place` + `gather` for `key` on
-    /// this command list with no intervening reset, radiance update, or depth write.
-    pub(crate) fn ambient_gathered(&self, key: (u64, [u32; 2])) -> bool {
-        self.has_ambient_gathered.load(Ordering::Relaxed)
-            && *self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner()) == Some(key)
-    }
-
-    pub(crate) fn set_ambient_gathered(&self, key: Option<(u64, [u32; 2])>) {
-        if key.is_none() && !self.has_ambient_gathered.load(Ordering::Relaxed) {
-            return;
-        }
-        *self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner()) = key;
-        self.has_ambient_gathered.store(key.is_some(), Ordering::Relaxed);
-    }
-
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {

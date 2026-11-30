@@ -856,7 +856,7 @@ fn compute_room(frame: u64) -> bool {
 /// What is left of [`compute_waits_most`] for `frame`.
 fn compute_left(frame: u64) -> Duration {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    compute_time_for_frame(&mut spent, frame).map_or(Duration::ZERO, |time| compute_waits_most().saturating_sub(*time))
+    time_for_frame(&mut spent, frame).map_or(Duration::ZERO, |time| compute_waits_most().saturating_sub(*time))
 }
 
 /// Waits until `p` is made, at most `most`.
@@ -1282,16 +1282,19 @@ fn wait_within(p: &Pending, frame: u64, screen_budget: Duration, draw_budget: Du
         }
         screen_before.map(Duration::from_micros)
     };
-    if let Some(before) = screen_before {
-        if p.made.get().is_none() && before < screen_budget && before + waited >= screen_budget && !every_frame {
-            tracing::info!(
-                ms = (before + waited).as_millis() as u64,
-                frame,
-                formats = ?target_formats(p),
-                shaders = ?p.shaders,
-                "a pass over the screen waited for its whole budget in all, its pipeline not made: later frames wait for it as for other draws until it is made (VICTORY_SCREEN_WAIT_EVERY_FRAME=1: the whole budget every frame)"
-            );
-        }
+    if let Some(before) = screen_before
+        && p.made.get().is_none()
+        && before < screen_budget
+        && before + waited >= screen_budget
+        && !every_frame
+    {
+        tracing::info!(
+            ms = (before + waited).as_millis() as u64,
+            frame,
+            formats = ?target_formats(p),
+            shaders = ?p.shaders,
+            "a pass over the screen waited for its whole budget in all, its pipeline not made: later frames wait for it as for other draws until it is made (VICTORY_SCREEN_WAIT_EVERY_FRAME=1: the whole budget every frame)"
+        );
     }
     if screen
         && timed_out
