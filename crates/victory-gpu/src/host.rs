@@ -16974,25 +16974,66 @@ pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::at
 /// and 99th percentile and the longest interval between presents, and how
 /// many took over 50 and over 100 ms (a frame rate of 30 with every frame
 /// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
+/// Near 60 frames a second, also how often that pace was missed ([`dips`]).
 fn frame_times_line(intervals: &mut Vec<f32>) {
     if intervals.is_empty() {
         return;
     }
+    // (In the order the frames came: before the sort.)
+    let [over_16_7, over_20, over_25, pairs] = dips(intervals.as_slice());
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
     tracing::info!(
         target: "victory_gpu::frame_times",
-        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms; \
+         {} over 16.7 ms, {} over 20 ms, {} over 25 ms, {} pairs in a row over 33.4 ms",
         intervals.len(),
         at(0.5),
         at(0.95),
         at(0.99),
         intervals[intervals.len() - 1],
         over(50.0),
-        over(100.0)
+        over(100.0),
+        over_16_7,
+        over_20,
+        over_25,
+        pairs
     );
     intervals.clear();
+}
+
+/// What a pace of 60 frames a second misses among `intervals`, in the order
+/// the frames came: the frames over 16.7, 20 and 25 ms, and the two frames in
+/// a row that together took over 33.4 ms, two refreshes of a 60 Hz screen (a
+/// late frame that the short one beside it does not make up for). A frame is
+/// in a pair with the one before it and with the one after it; a pair across
+/// two lines is not counted.
+fn dips(intervals: &[f32]) -> [usize; 4] {
+    let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    let pairs = intervals.windows(2).filter(|w| w[0] + w[1] > 33.4).count();
+    [over(16.7), over(20.0), over(25.0), pairs]
+}
+
+#[cfg(test)]
+mod dips_tests {
+    use super::dips;
+
+    /// An even 60 a second misses nothing; a pace that swings between short
+    /// and long frames misses in every pair, even with no frame over 20 ms.
+    #[test]
+    fn the_misses_of_a_60_a_second_pace_are_counted() {
+        assert_eq!(dips(&[]), [0, 0, 0, 0]);
+        assert_eq!(dips(&[16.6; 10]), [0, 0, 0, 0]);
+        // 12 and 24 ms in turn (18 on average).
+        assert_eq!(dips(&[12.0, 24.0, 12.0, 24.0]), [2, 2, 0, 3]);
+        // 15 and 19 ms in turn: none over 20, every pair over 33.4.
+        assert_eq!(dips(&[15.0, 19.0, 15.0, 19.0]), [2, 0, 0, 3]);
+        // One 30 ms frame among 16 ms ones: in two pairs.
+        assert_eq!(dips(&[16.0, 30.0, 16.0]), [1, 1, 1, 2]);
+        // A frame alone is in no pair.
+        assert_eq!(dips(&[40.0]), [1, 1, 1, 0]);
+    }
 }
 
 struct Meter {
