@@ -3949,7 +3949,7 @@ fn send_changed() -> bool {
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
-static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]

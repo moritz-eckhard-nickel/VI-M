@@ -518,6 +518,13 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
     }
 }
 
+/// The words of copies in the card's memory that differ from their CPU
+/// sides, nothing in the air (the card bench's check, `prepbench`).
+#[cfg(test)]
+pub(super) fn differs_now(host: &Host) -> Option<u64> {
+    look(host)
+}
+
 /// The words that differ.
 fn look(host: &Host) -> Option<u64> {
     let copies = crate::shadow::carded_copies();
