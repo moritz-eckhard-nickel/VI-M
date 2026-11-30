@@ -1291,11 +1291,8 @@ impl Menu {
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                std::process::exit(0);
+                // (`ending` bounds that unloading by a reaper and lets the driver finish its cache.)
+                crate::ending::end_process(0, true);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
@@ -1545,10 +1542,8 @@ impl Menu {
                             // Ended at once, as a restart ends it (`restart_as` says why).
                             // SAFETY: this process, with nothing of its own left to save.
                             #[cfg(windows)]
-                            unsafe {
-                                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                                TerminateProcess(GetCurrentProcess(), 0);
-                            }
+                            crate::ending::end_process(0, true);
+                            #[cfg(not(windows))]
                             std::process::exit(0);
                         }
                     }

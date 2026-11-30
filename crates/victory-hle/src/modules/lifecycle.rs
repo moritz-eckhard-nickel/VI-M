@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -975,11 +975,10 @@ pub fn wait_for_previous() {
 fn end() {
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
-    // Compiled host pipelines kept for the next run.
+    // Compiled host pipelines kept for the next run, and the driver's own
+    // shader cache finished (`ending`), as the console ends a suspended title.
     #[cfg(windows)]
-    victory_gpu::pipeline::save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    victory_gpu::ending::end_process(0, true);
 }
 
 pub(crate) fn module() -> HleModule {
