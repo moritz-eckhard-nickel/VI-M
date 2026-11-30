@@ -749,6 +749,8 @@ fn fps_line() -> Option<String> {
 fn display_values() -> &'static [(&'static str, &'static str)] {
     static LIST: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
+        // Built once: the menu keeps its values as `&'static str`, so these are leaked (a few
+        // bytes each, once per process).
         let mut list: Vec<(&'static str, &'static str)> = vec![("", "AUTO")];
         for (index, display) in crate::displays::displays().iter().enumerate() {
             let key: &'static str = Box::leak(index.to_string().into_boxed_str());

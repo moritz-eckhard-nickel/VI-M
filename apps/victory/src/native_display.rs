@@ -216,7 +216,7 @@ fn chosen() -> Option<(usize, Display, &'static str)> {
 ///
 /// A display bigger than the console's own 3840x2160 is taken at that size, keeping its shape:
 /// the title's own UI arrays are sized for the console (its capacity check breaks at
-/// `0x2473E88` with a 5120x2160 output), so a 5120x2160 one draws 3840x1620 instead. A display
+/// `0x2473E88` with a 5120x2160 output), so a 5120x2160 one draws 3840x1616 instead. A display
 /// whose shape at that size would be shorter than 1440 lines is taken as it is.
 fn display_size() -> Option<(u32, u32)> {
     let (_, display, _) = chosen()?;
@@ -231,6 +231,8 @@ fn display_size() -> Option<(u32, u32)> {
     }
     // Which side runs out first, in whole numbers: the shape is kept, the size is not.
     let width_limited = u64::from(width) * u64::from(CONSOLE_HEIGHT) >= u64::from(height) * u64::from(CONSOLE_WIDTH);
+    // Width limited: the shape's height at that width (`width_at` takes the lines of the other
+    // side, which is the width here). Height limited: the shape's width at that height.
     let fitted = if width_limited {
         (CONSOLE_WIDTH, width_at(CONSOLE_WIDTH, height, width))
     } else {

@@ -511,7 +511,9 @@ pub fn run(
         if let Some(pool) = native_display::ui_pool() {
             println!("display        UI pool {} MiB", pool / (1 << 20));
         }
-        if let Some((index, (width, height), (own_width, own_height), why)) = native_display::display_note() {
+        if native_display::shapes()
+            && let Some((index, (width, height), (own_width, own_height), why)) = native_display::display_note()
+        {
             if (width, height) == (own_width, own_height) {
                 println!("display        {width}x{height} on display {index} ({why})");
             } else {
@@ -522,7 +524,8 @@ pub fn run(
         }
         // The window goes there, so a full screen lands on the display the size came from:
         // otherwise Alt+Enter fills the window's own screen.
-        if let Some([left, top, width, height]) = native_display::window_on()
+        if native_display::shapes()
+            && let Some([left, top, width, height]) = native_display::window_on()
             && std::env::var_os("VICTORY_WINDOW_ON").is_none()
         {
             // SAFETY: set before the title's first thread starts.
