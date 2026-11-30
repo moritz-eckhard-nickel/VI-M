@@ -4427,12 +4427,21 @@ fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize)
     (part, next)
 }
 
-/// Begins [`slot_evict`]'s look on a thread of its own, unless one runs or
-/// an earlier choice is still waiting to be applied.
+/// Begins [`slot_evict`]'s look on a thread of its own, unless one runs,
+/// an earlier choice is still waiting to be applied, or backoff is active.
 #[cfg(windows)]
 fn slot_look_aside(job: SlotJob) {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-    if SLOT_HAS_READY.load(Acquire) || SLOT_LOOKING.swap(true, AcqRel) {
+    if SLOT_LOOKING.swap(true, AcqRel) {
+        return;
+    }
+    // Claim `SLOT_LOOKING` before checking `SLOT_HAS_READY` and `NEXT_SLOT_MS`:
+    // a finishing look releases `SLOT_HAS_READY` / `NEXT_SLOT_MS` before
+    // clearing `SLOT_LOOKING`, and `slot_evict_ready` releases `NEXT_SLOT_MS`
+    // before clearing `SLOT_HAS_READY`, so checking afterward cannot race into
+    // an overlapping look.
+    if SLOT_HAS_READY.load(Acquire) || crate::host::now_ms() < NEXT_SLOT_MS.load(Acquire) {
+        SLOT_LOOKING.store(false, Release);
         return;
     }
     let look = move || {
@@ -4499,13 +4508,23 @@ fn slot_look_aside(job: SlotJob) {
 /// if one is waiting ([`slot_evict_aside`]).
 #[cfg(windows)]
 pub(crate) fn slot_evict_ready() {
-    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
-    if !SLOT_HAS_READY.load(Acquire) || !SLOT_HAS_READY.swap(false, AcqRel) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if !SLOT_HAS_READY.load(Acquire) {
         return;
     }
     let Some((job, victims)) = SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
+    // Keep `SLOT_HAS_READY` set across `slot_apply` and backoff scheduling
+    // (clearing it on panic too) so a concurrent `slot_evict` cannot start
+    // another look before `NEXT_SLOT_MS` is updated.
+    struct ReadyDone;
+    impl Drop for ReadyDone {
+        fn drop(&mut self) {
+            SLOT_HAS_READY.store(false, Release);
+        }
+    }
+    let _done = ReadyDone;
     let began = std::time::Instant::now();
     let (n, _) = slot_apply(victims, &job, true);
     schedule_slot_backoff(crate::host::now_ms(), n, job.over_budget);
@@ -9163,9 +9182,16 @@ float4 lit() : SV_Target { return 1.0; }
         SLOT_HAS_READY.store(true, Release);
         slot_look_aside(job);
         assert!(!SLOT_LOOKING.load(Acquire), "must not start a second look while ready batch waits");
+        let before_ms = crate::host::now_ms();
         slot_evict_ready();
         assert!(!SLOT_HAS_READY.load(Acquire));
-        assert!(NEXT_SLOT_MS.load(Acquire) >= crate::host::now_ms());
+        assert!(
+            NEXT_SLOT_MS.load(Acquire) >= before_ms.saturating_add(slot_evict_backoff_ms(0, false)),
+            "empty applied batch must schedule the 15 s empty-pass backoff"
+        );
+        // Backoff also prevents `slot_look_aside` from starting a new look.
+        slot_look_aside(job);
+        assert!(!SLOT_LOOKING.load(Acquire), "must not start a look during backoff");
         NEXT_SLOT_MS.store(saved, Release);
     }
 
