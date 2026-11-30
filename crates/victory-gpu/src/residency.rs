@@ -387,8 +387,9 @@ fn trim_sleep_ms(free: u64, line: u64) -> u64 {
 /// by the page file) whose texture pages are cold once uploaded; until now
 /// the working set was given back only on a hard flush (F7). With this, 3–13
 /// trims a run kept 2.3–3.4 GB free at the lowest and every run of the 375 s
-/// route finished. Pages still used come back by soft faults. On its own
-/// thread, so the call never stalls a frame; D3D12 heaps are not touched.
+/// route finished. The call runs off the submitting thread, but touching
+/// trimmed pages again may fault on that thread. D3D12 heaps are not touched.
+/// A hard minimum working set (such as `VICTORY_KEEP_RAM_GB`) takes priority.
 pub(crate) fn start_trimmer() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if cfg!(test) || trim_line() == 0 {
@@ -402,15 +403,40 @@ pub(crate) fn start_trimmer() {
     });
 }
 
+/// An explicit trim can remove pages below a hard minimum even while Windows
+/// still reports that limit as enabled. Respect the effective OS setting, so
+/// a request Windows refused does not disable the trimmer.
+fn hard_working_set_minimum() -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MIN_ENABLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let (mut minimum, mut maximum, mut flags) = (0, 0, 0);
+    // SAFETY: our own process and out-pointers to appropriately sized locals.
+    let ok = unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut minimum, &mut maximum, &mut flags) } != 0;
+    (ok && flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE != 0).then_some(minimum)
+}
+
 fn trimmer() {
     use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let (line, every) = (trim_line(), trim_every_ms());
     let mut last: Option<u64> = None;
+    let mut reported_minimum = None;
     loop {
         let free = memory_status().map_or(u64::MAX, |s| s.ullAvailPhys);
         let now = crate::host::now_ms();
-        if trim_due(free, line, now, last, every) {
+        let due = trim_due(free, line, now, last, every);
+        // The hard minimum can be released while the process is running.
+        let minimum = due.then(hard_working_set_minimum).flatten();
+        if let Some(minimum) = minimum {
+            if reported_minimum != Some(minimum) {
+                tracing::info!(
+                    minimum_mib = minimum >> 20,
+                    "skipped working set trim because Windows has a hard working set minimum"
+                );
+                reported_minimum = Some(minimum);
+            }
+        } else if due {
+            reported_minimum = None;
             last = Some(now);
             let before = working_set();
             // SAFETY: our own process's pseudo handle.
