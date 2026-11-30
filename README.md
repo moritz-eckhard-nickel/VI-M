@@ -64,6 +64,10 @@ bindings file keeps the gamepad pictures.
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
   and are not part of this program; say no and the game still runs, with its
   own upscaling and no frame generation.
+- Each start asks GitHub whether a newer release is out and, if one is,
+  says so in the console with the link; the game starts meanwhile. Nothing
+  is downloaded or replaced: get the new `victory.exe` from the releases
+  page as before. `VICTORY_UPDATE_CHECK=0` turns the check off.
 - Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
   `%LOCALAPPDATA%\victory`. The one exception is on Windows 10. Its own Direct3D 12
   stops at shader model 6.5, and the game's translated shaders need 6.6. Without
