@@ -133,6 +133,9 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// Bounded diagnostic metadata, registered lazily on its first event.
+    #[cfg(feature = "diagnostics")]
+    work: std::sync::OnceLock<Option<Arc<crate::copywork::Record>>>,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -3347,7 +3350,15 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
     let mut same = Vec::new();
     let mut looks = Vec::new();
     let mut at = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let mut census = crate::copywork::Batch::new();
     for (shadow, from, to) in spans {
+        #[cfg(feature = "diagnostics")]
+        if let Some(census) = &mut census
+            && let Some(record) = shadow.work_record()
+        {
+            census.record(same.len(), record, from as u64, to.saturating_sub(from) as u64);
+        }
         match shadow.new_look(from, to) {
             Ok(look) => {
                 at.push(same.len());
@@ -3368,6 +3379,8 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
         #[cfg(not(feature = "diagnostics"))]
         let _ = look;
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(census) = census { census.finish(&same); }
     same
 }
 
@@ -5586,6 +5599,10 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(Some(record)) = self.work.get() {
+            record.retire();
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`); counted as directly backed.
             crate::inplace::gone(self.window, self.len);
@@ -6820,6 +6837,10 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
         #[cfg(feature = "diagnostics")]
+        if let Some(record) = self.work_record() {
+            record.note(crate::copywork::Event::Refresh, address, len);
+        }
+        #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
         list.defer_refresh(self, address as usize, len as usize);
         self.forward(address, len, |before, address, len| before.refresh(list, address, len));
@@ -6870,6 +6891,17 @@ impl Shadow {
         }
     }
 
+    /// No allocation or registry lock while disabled. Once registered, hot
+    /// events use the cached metadata only, which owns no Shadow or resource.
+    #[cfg(feature = "diagnostics")]
+    fn work_record(&self) -> Option<&crate::copywork::Record> {
+        if !crate::copywork::on() { return None; }
+        self.work.get_or_init(|| crate::copywork::register(crate::copywork::Identity {
+            id: self.id, start: self.start, len: self.len, window: self.window,
+            card: self.card.is_some(), mapped: self.mapped, in_place: self.place.is_some(),
+        })).as_deref()
+    }
+
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
@@ -6916,6 +6948,8 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            #[cfg(feature = "diagnostics")]
+            work: Default::default(),
             card: None,
             window: false,
             changes_only: Default::default(),
@@ -8028,6 +8062,10 @@ impl Shadow {
             scope.at(address);
         }
         #[cfg(feature = "diagnostics")]
+        if let Some(record) = self.work_record() {
+            record.amount(crate::copywork::Event::Update, n as u64);
+        }
+        #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
     }
@@ -8082,6 +8120,15 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        let clean = self.nothing_new_unobserved(address, len);
+        #[cfg(feature = "diagnostics")]
+        if let Some(record) = self.work_record() {
+            record.check(address as u64, len as u64, clean);
+        }
+        clean
+    }
+
+    fn nothing_new_unobserved(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -8151,6 +8198,16 @@ impl Shadow {
     /// common (no pending shader writes) path.
     #[allow(dead_code)] // the lock-free ask, not wired into the sweep yet
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
+        let clean = self.nothing_new_with_unobserved(ahead, address, len);
+        #[cfg(feature = "diagnostics")]
+        if let Some(record) = self.work_record() {
+            record.check(address as u64, len as u64, clean);
+        }
+        clean
+    }
+
+    #[allow(dead_code)]
+    fn nothing_new_with_unobserved(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -9057,6 +9114,10 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        #[cfg(feature = "diagnostics")]
+        if let Some(record) = self.work_record() {
+            record.note(crate::copywork::Event::MirrorCopy, from as u64, to.saturating_sub(from) as u64);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -13072,6 +13133,12 @@ mod buffer_lookup_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod copy_work_tests;
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod copy_work_bench;
 
 #[cfg(test)]
 mod window_mapped_tests {
