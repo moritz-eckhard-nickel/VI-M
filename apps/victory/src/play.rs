@@ -1369,8 +1369,10 @@ fn keep_ram() {
 /// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
 /// `preload` run on their own: several of these switches are part of the shader cache
 /// key, so translations and pipelines made without them are not the ones a start looks for.
-/// A variable already set stays as it is, and a start's `--set` is not known here (as a
-/// `preload` that `play` runs gets those through the environment it already has).
+/// Only for a command typed in a plain shell: when any of play's settings is already in
+/// the environment, `play`, the F1 restart or a launcher started it with its own switch
+/// table, and adding the ones it left out would key a cache that its game does not use
+/// (a launcher that starts the game with `victory run` may leave some out on purpose).
 pub(crate) fn apply_defaults() {
     #[derive(clap::Parser)]
     struct Plain {
@@ -1381,9 +1383,12 @@ pub(crate) fn apply_defaults() {
     let Ok(home) = home() else { return };
     let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
     let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
+    if s.keys().any(|k| std::env::var_os(k).is_some()) {
+        return;
+    }
     // SAFETY: before anything else is set up: no other thread of ours runs yet.
     unsafe {
-        for (k, v) in s.iter().filter(|(k, _)| std::env::var_os(k).is_none()) {
+        for (k, v) in s.iter() {
             std::env::set_var(k, v);
         }
     }
