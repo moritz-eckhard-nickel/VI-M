@@ -1864,7 +1864,12 @@ fn workers() -> bool {
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            // `VICTORY_THREADS_BY_CORES=1`: of the physical cores, not the logical processors.
+            if crate::cores::by_cores() {
+                crate::cores::pool_cores()
+            } else {
+                std::thread::available_parallelism().map_or(2, |n| n.get())
+            },
             crate::residency::limited_host_ram(),
             crate::residency::tight_host_ram(),
         );
