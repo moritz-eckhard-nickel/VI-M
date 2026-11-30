@@ -1392,6 +1392,38 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.ahead = ahead;
 }
 
+/// `VICTORY_GUARD_FIRST` (on unless `0`): before a flush's updates are
+/// spread over the threads, the view memory of its spans that only guarding
+/// can answer is guarded here, on one thread, once per run of touching
+/// spans. What it finds is noted and published, as [`writes`] does, so each
+/// span's own `writes` after it is answered by the bits ([`published`]) and
+/// does not call [`guard`] again.
+///
+/// Why: each such span called `guard` on its own worker, under the guards'
+/// one lock. In a gameplay session on an RTX 4070 (30/11/2026) that was
+/// 130-230 calls and 34-81 ms over the threads a frame, about half of it
+/// waiting for that lock; with this, 9-31 ms.
+///
+/// What changes: nothing a span is told. Only touching spans are joined, so
+/// the same blocks are guarded; a block the title writes between this and its
+/// span's `writes` faults, is no longer published, and that span guards it
+/// itself, as before.
+pub(crate) fn guard_first(ranges: &mut Vec<(usize, usize)>) {
+    if !crate::toggled!("VICTORY_GUARD_FIRST") || !light() {
+        return;
+    }
+    let ahead = journal().ahead.clone();
+    ranges.retain(|&(start, end)| {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        start < end && guarded(start, end) && !published(start, end) && !ahead_contains(&ahead, first, last) && !owned(first, last)
+    });
+    // Whole blocks, those that touch made one.
+    let runs = merged(ranges.iter().map(|&(start, end)| (start / BLOCK * BLOCK, end.div_ceil(BLOCK) * BLOCK)).collect());
+    for (start, end) in runs {
+        let _ = writes(start, end, true);
+    }
+}
+
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
