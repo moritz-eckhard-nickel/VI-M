@@ -647,6 +647,12 @@ Frame besser: für "stabile Framerate zuerst" behalten.
 - Autotest: 11,4 / 11,6 FPS (R11 11,8 / 12,0, Rauschen).
 - Spur fuer Runde 13: 4,1 GB Fenster auf Titelspeicher und 572 MB Pufferkopien im geteilten PC-Speicher, die Karte liest ueber PCIe; Commit-Limit 41 GB bei 0,3 GB frei waehrend des Tests.
 
+## Runde 13
+
+- Upstream aus dem stuendlichen Scan: #2240, #2234 (Reclaim unter VRAM-/RAM-Druck), #3818 (Kopien merken sich ganz geholte Bereiche).
+- Autotest: 12,0 / 11,4 FPS (R12 11,4 / 11,6), gleich.
+- Naechstes: eigene Untersuchung des geteilten PC-Speichers (4,1 GB Titelfenster, 572 MB Pufferkopien) mit dem Diagnose-Build.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
