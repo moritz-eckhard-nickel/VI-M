@@ -145,12 +145,14 @@ fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource
     }
 }
 
-/// Pressure for device-local detiling spares, from the existing local DXGI sample.
+/// Pressure for device-local detiling spares, with a fresh DXGI query if the
+/// original sample would make this pool reclaim cold buffers.
 /// Live staging buffers, including ones held by lists, are outside this pool.
 pub(crate) fn linear_spare_room(video: Option<[u64; 4]>, now: u64) {
-    if let Some([budget, used, ..]) = video {
-        let retired = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner()).room(budget, used, now);
-        drop(retired);
+    if let Some(video) = video {
+        drop(linear_spare::sweep(&SPARE_LINEAR, video, now, || {
+            crate::host::host().and_then(|h| h.video_memory())
+        }));
     }
 }
 
