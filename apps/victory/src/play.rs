@@ -707,12 +707,17 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if let Some(x) = framegen_x {
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
-            set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
         }
+    }
+    // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills
+    // with textures: on from the start it is left a fifth of the budget; ready but off, a little
+    // less is held back. Asked for whether or not an upscaler is on: `--dlss off` (what
+    // `docs/linux-proton.md` tells Linux users to run) left both switches unset, and the texture
+    // line stayed at `line_for` — the widest the code has — with the card ending over its budget.
+    if !dlss_on && !pc_fsr {
+        // No upscaler: nothing above asked for this, and without it the line stays `line_for`.
+        set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+        set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
@@ -2161,6 +2166,24 @@ mod tests {
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
     }
 
+    /// With no upscaler (`--dlss off`, what `docs/linux-proton.md` tells Linux users to run) the
+    /// cap is still asked for: nothing else would ask, and the line stayed at `line_for`.
+    #[test]
+    fn no_upscaler_still_holds_memory_back_for_the_texture_line() {
+        let mut o = options();
+        o.dlss = "off".to_owned();
+        o.no_framegen_ready = true;
+        let (s, _) = settings(&o, &[], None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_FRAMEGEN_ROOM_RESERVE"), Some("1"));
+        // No swap chain of Streamline's and no frames made ahead: only the line is asked for.
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+        // With an upscaler on, the plain start is unchanged: it is the launcher's.
+        let (with, _) = settings(&options(), &[], Some(Path::new(r"C:\nvidia")));
+        assert!(!with.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+    }
+
     #[test]
     fn sampled_eviction_uses_the_adapter_unless_overridden() {
         let key = "VICTORY_SAMPLED_EVICT";
@@ -2182,7 +2205,11 @@ mod tests {
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
-        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        // No upscaler and no frame generation, which is this test's subject: the line is still
+        // asked for. Not part of the Streamline path — it is the memory the texture queue holds
+        // back on its own, and with no upscaler it used to stay at `line_for`.
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_FRAMEGEN_ROOM_RESERVE"), Some("1"));
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
         // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
         // game (#331, #459)
