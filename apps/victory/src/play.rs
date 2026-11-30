@@ -140,6 +140,13 @@ const SETTINGS: &[(&str, &str)] = &[
     // 8 GB run ended two minutes in with "a host command list did not close" (0x80070057)
     // after 19,294 small copies of which none grew; `--set VICTORY_SMALL_WHEN_FULL=1` again.
     ("VICTORY_SMALL_WHEN_FULL", "0"),
+    // Off (moritz-low-vram, round 5): the process memory census walks every region with
+    // VirtualQuery every five seconds; gabrielsouza250g/VIctory-NVIDIA c50745df measured
+    // 1,360 ms of kernel time a walk on a six-core PC. `--set VICTORY_PROCESS_MEMORY=1`.
+    ("VICTORY_PROCESS_MEMORY", "0"),
+    // On (round 5): aliased textures keep being rechecked, so faces whose pages are
+    // mapped twice are not left black (KingDariusStim/VIctory-NVIDIA 659cb2f6, picked).
+    ("VICTORY_RECHECK_ALIASED", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
