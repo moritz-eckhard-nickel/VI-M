@@ -376,7 +376,12 @@ const TRANSLATOR_MARK: &str = "translator.txt";
 /// At a start: a cache whose shaders were made by another translator (an
 /// update that changed how shaders are translated, or a cache from before
 /// this check) holds nothing this build reads, only disk space; its
-/// `SHADER_FOLDERS` are deleted, and the mark names this build's translator.
+/// translated shaders are deleted, and the mark names this build's translator.
+/// The `pipelines` folder stays: the title's pipelines (`known-pipelines.bin`),
+/// the used list and the warm-up's marks are named by what a pipeline holds,
+/// not by the translator, so the next preload knows every pipeline and makes
+/// again only those whose translation changed (the driver's cache has the
+/// rest); deleted with it, the first start of a new build had none to warm.
 /// A cache from a build with the same translator is kept. Not done for a
 /// cache folder the caller named (`VICTORY_CACHE_DIR`: benches and A/B runs
 /// share one between builds), nor with `VICTORY_KEEP_OLD_SHADERS=1`.
@@ -404,8 +409,8 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
-    let had = SHADER_FOLDERS.iter().any(|f| cache.join(f).is_dir());
-    let freed = if had { Some(clear_shaders_in(cache)?) } else { None };
+    let had = cache.join(SHADER_FOLDERS[0]).is_dir();
+    let freed = if had { Some(clear_folders_in(cache, &SHADER_FOLDERS[..1])?) } else { None };
     std::fs::create_dir_all(cache)?;
     std::fs::write(&mark, id)?;
     Ok(freed)
@@ -414,6 +419,11 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
 /// Deletes `SHADER_FOLDERS` in `cache` and returns how many bytes their files
 /// held. A folder that is not there is not an error.
 fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
+    clear_folders_in(cache, &SHADER_FOLDERS)
+}
+
+/// Deletes `folders` in `cache` and returns how many bytes their files held.
+fn clear_folders_in(cache: &Path, folders: &[&str]) -> std::io::Result<u64> {
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
         entries
@@ -426,7 +436,7 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
             .sum()
     }
     let mut freed = 0;
-    for folder in SHADER_FOLDERS {
+    for folder in folders {
         let dir = cache.join(folder);
         if !dir.is_dir() {
             continue;
@@ -1939,9 +1949,12 @@ mod tests {
         // A cache from before the mark: deleted, the translated title kept.
         put("shaders/00/a.bin");
         put("images/title.dll");
+        put("pipelines/known-pipelines.bin");
         assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(4));
         assert!(!cache.join("shaders").exists());
         assert!(cache.join("images/title.dll").is_file());
+        // The pipelines a preload warms are named by what they hold: kept.
+        assert!(cache.join("pipelines/known-pipelines.bin").is_file());
         // The same translator: what it made is kept.
         put("shaders/00/b.bin");
         assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
