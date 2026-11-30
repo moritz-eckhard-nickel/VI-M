@@ -675,6 +675,7 @@ pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R 
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod water_light_writers;
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -693,7 +694,15 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
-        water_tile_append::rewrite(&mut native)?;
+        if water_tile_append::on() {
+            water_tile_append::rewrite(&mut native)?;
+        }
+        if water_tile_append::local_plain() {
+            water_tile_append::local_to_plain(&mut native)?;
+        }
+    }
+    if lower::host_max_wave() == 32 && water_light_writers::on() {
+        water_light_writers::rewrite(&c.digest, &mut native);
     }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
