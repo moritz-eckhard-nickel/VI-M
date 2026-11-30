@@ -176,6 +176,8 @@ pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
 #[cfg(windows)]
+pub mod mods;
+#[cfg(windows)]
 pub mod upscale_fallback;
 #[cfg(windows)]
 mod sharpen;
