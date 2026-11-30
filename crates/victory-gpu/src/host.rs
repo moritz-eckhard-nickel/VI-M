@@ -772,6 +772,7 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    crate::residency::start_trimmer();
     crate::residency::refresh();
     if crate::residency::pressured() {
         if idle_reclaim() {
@@ -803,11 +804,13 @@ fn memory_now(video: Option<[u64; 4]>) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let [budget, used, _, shared] = video.unwrap_or_default();
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use; \
+         working-set trims {}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
-        shared >> 20
+        shared >> 20,
+        crate::residency::TRIMS.load(Ordering::Relaxed)
     );
 }
 
