@@ -150,16 +150,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
-    // Off (2026-11-30): the marks are a read of their buffer, a branch and an atomic write
-    // at every texture a shader picks from the heap, in 839 of a frame's 1231 shaders. On an
-    // RTX 3090 at native 1440p a recorded frame took 62.8 ms on the card with them and 52.1
-    // without (the same picture), and the opening's two steady stretches 47.6 -> 40.4 and
-    // 42.3 -> 37.0 ms a frame (one run each). Without them every slot picked by index
-    // counts as sampled lately (the order of uploads, first uploads over the room line);
-    // slot eviction by them was off already. `VICTORY_SAMPLED_MARKS=1` has them again.
-    // Without marks, slot eviction by them (on by the adapter on cards of 8 GB, moritz-low-vram)
-    // is off too: a texture it let go showed the gray stand-in until it was queued again.
-    ("VICTORY_SAMPLED_MARKS", "0"),
+    // On (moritz-low-vram, round 18b): upstream #4506 turned the marks off for 5-7 ms of GPU a
+    // frame. Without them the sampled eviction (on by the adapter on cards of 8 GB) is off too, and
+    // on an RTX 2080 SUPER slot eviction then let go of nothing: in the R18 play test 21,492 of
+    // 27,304 idle-looking textures were shown by slots shaders pick by index, the card stayed at
+    // 6,679 of 6,928 MB, and new textures and models stayed white or coarse.
+    ("VICTORY_SAMPLED_MARKS", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // Off (2026-11-29, moritz-low-vram): with small copies of #2493 on, an RTX 2080 SUPER
@@ -2335,7 +2331,7 @@ mod tests {
         let key = "VICTORY_SAMPLED_EVICT";
         let mut o = options();
         let (plain, _) = settings(&o, &[], None);
-        assert_eq!(plain.get("VICTORY_SAMPLED_MARKS").map(String::as_str), Some("0"));
+        assert_eq!(plain.get("VICTORY_SAMPLED_MARKS").map(String::as_str), Some("1"));
         assert!(!plain.contains_key(key));
         let menu = [(key.to_owned(), "0".to_owned())];
         assert_eq!(settings(&o, &menu, None).0[key], "0");
