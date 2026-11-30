@@ -600,6 +600,12 @@ fn picked_subword_loads_respect_the_guest_descriptor_class() {
         View::Buffer { data, stride: Stride::Raw }
     }
     let slot_words = [1, 1, 1 | super::VIEW_UNORDERED, 1 | super::VIEW_PRIVATE, super::VIEW_CONSTANT, 0];
+    // With a host limit the program asks for the title's slots (#3686): all
+    // of them here, none held to the null slot but past the heap.
+    let mut user_data = vec![0u32; shader.user_data_dwords() as usize];
+    if let Some(u) = shader.user_data.iter().find(|u| u.root == RootType::Other(super::shader::USER_TITLE_VIEWS)) {
+        user_data[u.index as usize] = u32::MAX;
+    }
     let _serial = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for (label, warp) in [("hardware", false), ("WARP", true)] {
         let Ok(host) = Host::new(warp) else { continue };
@@ -609,7 +615,7 @@ fn picked_subword_loads_respect_the_guest_descriptor_class() {
             let views = [raw(&input), raw(&data), View::RawUav(2), raw(&data), View::Cbv(&data), raw(&data)];
             let dispatch = Dispatch {
                 roots: vec![
-                    (0, Root::Constants(vec![0; shader.user_data_dwords() as usize])),
+                    (0, Root::Constants(user_data.clone())),
                     (1, Root::View { srv: true, data: slot_words.to_vec() }),
                 ],
                 views: &views,
@@ -690,8 +696,11 @@ fn a_picked_view_past_the_titles_slots_reads_the_null_slot() {
             let (root, pso) = host.compute_pipeline(shader).expect("create compute pipeline");
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             ud[title_word(shader).unwrap() as usize] = titles;
+            // The class of each slot (our base reads a picked view's class
+            // from the stride table: a buffer, the table's UAV, textures).
+            let slot_words = vec![0, 1, 1 | super::VIEW_UNORDERED, 1, 0, 1];
             let dispatch = Dispatch {
-                roots: vec![(0, Root::Constants(ud))],
+                roots: vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: slot_words })],
                 views: &views,
                 samplers: &[],
                 groups: [1, 1, 1],
