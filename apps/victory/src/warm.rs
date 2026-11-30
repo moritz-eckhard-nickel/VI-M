@@ -132,7 +132,7 @@ pub fn used_pipelines_recorded() -> Result<bool> {
     }
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, waited: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
@@ -189,14 +189,26 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         );
     }
     let early: HashSet<&str> = early.lines().collect();
+    // `--waited`: compute pipelines and passes over the screen, which a run
+    // waits for, and no earlier run drew with (those load from the library).
+    let waiting = if waited { known::waited(&dir) } else { HashSet::new() };
     // Those earlier runs drew with first, the others in no order (by key).
     let mut candidates: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (!used || early.contains(key))
+            !bad.contains(key)
+                && (!used || early.contains(key))
+                && (!waited || (waiting.contains(key) && !early.contains(key)))
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if waited {
+        println!(
+            "--waited: {} compute pipelines and passes over the screen known, {} of them no run drew with",
+            waiting.len(),
+            candidates.len()
+        );
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let naming = Instant::now();
