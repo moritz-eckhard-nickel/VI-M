@@ -17,6 +17,12 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! A pixel shader's masked twin (`Shader::masked`, drawn under the console's
+//! sample mask) shares its plain shader's container, so the shaders file has
+//! it once under the plain stage; a pipeline entry marks it with `MASKED`
+//! in its stage byte (#3860). A build from before that bit skips such an
+//! entry alone, by the stage table's bounds, and reads the rest.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -36,6 +42,8 @@ const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+/// Set in a pipeline entry's stage byte for a pixel shader's masked twin.
+const MASKED: u8 = 0x80;
 
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
@@ -88,7 +96,7 @@ impl Book {
         for s in shaders {
             let hash = *blake3::hash(&s.container).as_bytes();
             let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-            entry.push(stage);
+            entry.push(stage | if s.masked { MASKED } else { 0 });
             entry.extend(hash);
             if self.shaders.insert(hash) {
                 let new = &mut self.new[0];
@@ -385,7 +393,13 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        let (stage, masked) = (*STAGES.get(usize::from(head[0] & !MASKED))?, head[0] & MASKED != 0);
+        // Only a pixel shader has a masked twin: the bit elsewhere is not this build's.
+        if masked && stage != "pixel" {
+            return None;
+        }
+        let shader = super::shader(stage, &read(&hash)?);
+        shaders.push(if masked { shader.masked() } else { shader });
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -687,5 +701,87 @@ mod tests {
         assert_eq!(keys(&dir)[1], "09".repeat(16));
         assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The key a run gives these shaders (`graphics`: under the default state).
+    fn key_of(shaders: &[Arc<Shader>], graphics: bool) -> String {
+        let g = graphics.then(|| Box::new(GraphicsState::default()));
+        super::super::make::Pending::new(shaders.to_vec(), g).key().to_owned()
+    }
+
+    /// The keys of what `recipes` reads back for every key in `dir`, in order.
+    fn read_back(dir: &Path) -> Vec<String> {
+        let wanted: HashSet<String> = keys(dir).into_iter().collect();
+        recipes(dir, &wanted)
+            .into_iter()
+            .map(|(shaders, g)| super::super::make::Pending::new(shaders, g).key().to_owned())
+            .collect()
+    }
+
+    fn id(key: &str) -> [u8; 16] {
+        std::array::from_fn(|at| u8::from_str_radix(&key[2 * at..2 * at + 2], 16).unwrap())
+    }
+
+    /// A pipeline drawn under the console's sample mask (its pixel shader's
+    /// twin) noted next to its plain pipeline comes back from the files as
+    /// itself, in either order, with the container written once under the
+    /// plain stage (#3860).
+    #[test]
+    fn a_masked_twin_comes_back_masked() {
+        let sh = super::super::shader;
+        let pixel = sh("pixel", b"known test masked pixel");
+        let plain = vec![sh("vertex", b"known test masked vertex"), pixel.clone()];
+        let twin = vec![plain[0].clone(), pixel.masked()];
+        let (plain_key, twin_key) = (key_of(&plain, true), key_of(&twin, true));
+        assert_ne!(plain_key, twin_key, "the twin is a pipeline of its own");
+        let mut state = Vec::new();
+        GraphicsState::default().put(&mut state);
+        for (name, order) in [("twin-first", [(&twin_key, &twin), (&plain_key, &plain)]), ("plain-first", [(&plain_key, &plain), (&twin_key, &twin)])] {
+            let dir = scratch(name);
+            let mut book = Book::new(dir.clone());
+            book.read(HashSet::new(), HashSet::new());
+            for (key, shaders) in order {
+                book.note(id(key), shaders, Some(&state));
+            }
+            flush(&Mutex::new(book));
+            let mut stages = Vec::new();
+            walk_shaders(&dir, |stage, _, _, _| stages.push(stage));
+            assert_eq!(stages, [0, 1], "{name}: each container once, plain stage");
+            assert_eq!(read_back(&dir), order.map(|(key, _)| key.clone()), "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Only a pixel shader has a masked twin: the bit on another stage is not
+    /// this build's, and its entry alone is skipped.
+    #[test]
+    fn a_mask_bit_on_a_stage_other_than_pixel_is_not_read() {
+        let dir = scratch("not-pixel");
+        let (v, p): (&[u8], &[u8]) = (b"known test not-pixel vertex", b"known test not-pixel pixel");
+        let mut shaders = Vec::new();
+        for (stage, c) in [(0u8, v), (1, p)] {
+            shaders.push(stage);
+            shaders.extend(blake3::hash(c).as_bytes());
+            shaders.extend((c.len() as u32).to_le_bytes());
+            shaders.extend(c);
+        }
+        let mut pipelines = Vec::new();
+        for (n, stages) in [(1u8, [0x80, 1]), (2, [0, 0x81])] {
+            let mut entry = vec![n; 16];
+            entry.push(2);
+            for (stage, c) in stages.into_iter().zip([v, p]) {
+                entry.push(stage);
+                entry.extend(blake3::hash(c).as_bytes());
+            }
+            entry.push(0);
+            pipelines.extend((entry.len() as u32).to_le_bytes());
+            pipelines.extend(entry);
+        }
+        std::fs::write(dir.join(SHADERS), shaders).unwrap();
+        std::fs::write(dir.join(PIPELINES), pipelines).unwrap();
+        let sh = super::super::shader;
+        let back = read_back(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back, [key_of(&[sh("vertex", v), sh("pixel", p).masked()], false)]);
     }
 }

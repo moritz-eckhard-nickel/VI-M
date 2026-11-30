@@ -584,7 +584,11 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
+            let masked = make::Pending::new(shaders.clone(), graphics);
+            // Booked like the plain pipeline, so `warm --used` and the
+            // prefetch can make the twin too (#3860).
+            known::note(masked.key(), &shaders, masked.graphics.as_deref());
+            Some(Arc::new(masked))
         })
         .as_ref()?;
     make::made_or_start(masked)
