@@ -1673,6 +1673,10 @@ struct Hosted {
     /// taken so again for [`HOST_PROTECT_MS`] (issue #3512).
     host_evicted: std::sync::atomic::AtomicU64,
     host_returned: std::sync::atomic::AtomicU64,
+    /// When a list or a slot was last seen holding its host copy, or a title
+    /// slot was last written with or away from a view of it
+    /// (`crate::host::moment`; 0: never): [`held_grace_ms`].
+    held: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
     /// For want of the card's room its host copy is made from this level on
@@ -3901,8 +3905,7 @@ fn let_go_idle_at(aside: bool) {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 let free = made.as_ref().is_some_and(|(host, _)| {
                     crate::host::long_ago(r.host.used.load(Relaxed), STREAMED_OUT_IDLE_MS, IDLE_FRAMES)
-                        && std::sync::Arc::strong_count(host) == 1
-                        && crate::host::references(&host.texture) == 1
+                        && !held_now_or_lately(r, host)
                 });
                 if free {
                     let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
@@ -4025,9 +4028,7 @@ fn let_go_idle_at(aside: bool) {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES) && !held_now_or_lately(r, host)
             });
             if idle {
                 let pressure_gone = if unmapped_only {
@@ -4689,6 +4690,91 @@ const HOST_PROTECT_MS: u64 = 120_000;
 /// Whether a copy that came back at `returned` (0: never) is still kept
 /// from the host-pressure sweep. `VICTORY_HOST_SWEEP_PROTECT=0` turns it off.
 #[cfg(windows)]
+/// `VICTORY_SWEEP_HELD_GRACE_S` (10; 0: off; up to 120), ms: a copy seen
+/// held by a list or a slot, or named by a title slot's write (one written
+/// with a view of it, or away from one), within that time (and
+/// `IDLE_FRAMES` frames) is in use, whatever its use stamp says. Draws pick
+/// textures by index through slots made long before: nothing stamps those
+/// uses, only the slot's reference keeps the copy. When the title moved a
+/// view to another slot, the old slot let go of it at once, the new one was
+/// made later (a placed view waits for a draw or the texture pass), and a
+/// sweep in between found the copy idle since the first slot was made,
+/// held by nothing, and let it go: the texture showed the grey stand-in
+/// until it was made and uploaded again (flicker). The core of #3475
+/// (nyxctura), fitted to this sweep.
+#[cfg(windows)]
+fn held_grace_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_HELD_GRACE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(10, |s| s.min(120))
+            * 1000
+    })
+}
+
+/// Tenths of a second from `then` to `now` (both `crate::host::moment`).
+#[cfg(any(windows, test))]
+fn tenths_between(then: u64, now: u64) -> u64 {
+    (now & 0xffff_ffff).saturating_sub(then & 0xffff_ffff)
+}
+
+/// Whether `held` (a `crate::host::moment`, 0: never) lies within
+/// `grace_ms` and `frames` of `now`: a copy held that lately stays.
+#[cfg(any(windows, test))]
+fn held_lately(held: u64, now: u64, grace_ms: u64, frames: u64) -> bool {
+    grace_ms != 0
+        && held != 0
+        && ((now >> 32).saturating_sub(held >> 32) < frames || tenths_between(held, now) * 100 < grace_ms)
+}
+
+/// Whether the host copy `host` of `r` is in use: held now by a list or a
+/// slot (then noted), or held or named within [`held_grace_ms`].
+#[cfg(windows)]
+fn held_now_or_lately(r: &Resource, host: &std::sync::Arc<HostTexture>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let grace = held_grace_ms();
+    let now = std::sync::Arc::strong_count(host) != 1 || crate::host::references(&host.texture) != 1;
+    if now && grace != 0 {
+        r.host.held.store(crate::host::moment().max(1), Relaxed);
+    }
+    // (Four frames, as the sweep's own `IDLE_FRAMES`.)
+    now || held_lately(r.host.held.load(Relaxed), crate::host::moment(), grace, 4)
+}
+
+/// Title texture `this` is held, or named by a slot's write, now
+/// ([`held_grace_ms`]).
+#[cfg(windows)]
+fn note_held(this: This) {
+    resource(this).host.held.store(crate::host::moment().max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A title slot was written with a view of the memory at `address` laid out
+/// as `desc`, or away from one: the texture made for such views, if there
+/// is one, is in use now ([`held_grace_ms`]). Never made here.
+#[cfg(windows)]
+pub(crate) fn placed_named(address: u64, desc: &[u32; 14]) {
+    if let Some(texture) = placed_known(address, desc) {
+        note_held(texture);
+    }
+}
+
+/// A title slot was just written with a view of title resource `this` (a
+/// live one): in use now ([`held_grace_ms`]).
+#[cfg(windows)]
+pub(crate) fn texture_named(this: This) {
+    if !this.is_null() {
+        note_held(this);
+    }
+}
+
+/// Whether slot writes note the textures they name ([`held_grace_ms`]).
+#[cfg(windows)]
+pub(crate) fn held_noting() -> bool {
+    held_grace_ms() != 0
+}
+
 fn host_protected(returned: u64, long_ago: impl Fn(u64, u64) -> bool) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_SWEEP_PROTECT").is_none_or(|v| v != "0"))
@@ -5549,6 +5635,7 @@ fn hand_out_resource(
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             host_evicted: std::sync::atomic::AtomicU64::new(0),
             host_returned: std::sync::atomic::AtomicU64::new(0),
+            held: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             small: std::sync::atomic::AtomicU32::new(0),
         },
@@ -8947,6 +9034,20 @@ float4 lit() : SV_Target { return 1.0; }
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"
         );
+    }
+
+    #[test]
+    fn a_copy_held_lately_stays() {
+        // moment: frame << 32 | tenths of a second.
+        let at = |frame: u64, tenths: u64| frame << 32 | tenths;
+        let now = at(1000, 10_000);
+        assert!(!held_lately(0, now, 10_000, 4));
+        assert!(!held_lately(at(999, 9_990), now, 0, 4));
+        // Within the frames, or within the 10 s.
+        assert!(held_lately(at(998, 9_990), now, 10_000, 4));
+        assert!(held_lately(at(800, 9_901), now, 10_000, 4));
+        // Past both.
+        assert!(!held_lately(at(800, 9_900), now, 10_000, 4));
     }
 
     #[test]

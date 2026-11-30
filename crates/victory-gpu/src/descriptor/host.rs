@@ -6242,6 +6242,20 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            // The texture the slot showed and the one it is written with are
+            // in use now: a title moving a view to another slot let go of it
+            // here, and the slot it went to is made later; a sweep in
+            // between found its copy idle since this slot was made (uses by
+            // index stamp nothing) and let it go (`VICTORY_SWEEP_HELD_GRACE_S`,
+            // #3475).
+            if !self.sampler && crate::resource::held_noting() {
+                if shown != 0
+                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                {
+                    note_named(&old, false);
+                }
+                note_named(&view, true);
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -8021,6 +8035,24 @@ mod changed_records_tests {
 /// Whether both are shader views of one texture the title placed in
 /// memory: the same address and the same resource description, whatever
 /// part of it each shows.
+/// A title slot was written with `view` (`live`: the record just read, its
+/// resource alive), or away from it: the texture it shows is noted as in
+/// use (`crate::resource::placed_named`, `texture_named`). A placed view's
+/// texture is looked up only, never made; a resource object is named only
+/// from a live record.
+fn note_named(view: &View, live: bool) {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::placed_named(address, resource);
+        }
+        View::Shader(resource, _) | View::Unordered(resource, _, _) if live => {
+            crate::resource::texture_named(*resource as crate::object::This);
+        }
+        _ => {}
+    }
+}
+
 fn same_placed_texture(a: &View, b: &View) -> bool {
     match (a, b) {
         (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
