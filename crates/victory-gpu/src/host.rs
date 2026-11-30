@@ -13719,10 +13719,9 @@ struct Meter {
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
-    /// Every presented frame's length since the last long `frame times` line (diagnostics: for
-    /// the percentiles of `scripts\bench.ps1`), taken from [`Meter::intervals`].
-    #[cfg(feature = "diagnostics")]
-    each: FrameTimes,
+    /// Makes the once-a-second report on this thread (`VICTORY_METER_OFF_THREAD=0`, or no
+    /// thread for it).
+    reporter: Reporter,
     drawn: u64,
     logged: std::time::Instant,
     /// Presents counted over the same reporting window as failed table binds.
@@ -13811,8 +13810,7 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            #[cfg(feature = "diagnostics")]
-            each: FrameTimes::default(),
+            reporter: Reporter::default(),
             drawn: crate::draw::drawn(),
             logged: now,
             table_slot_frames: 0,
@@ -13827,18 +13825,40 @@ impl Meter {
     }
 
     fn report_budget(&mut self) {
+        if let Some(budget) = self.take_budget() {
+            budget.log();
+        }
+    }
+
+    /// The present budget's window and samples since the last line, if there were attempts.
+    fn take_budget(&mut self) -> Option<BudgetLine> {
         let w = std::mem::take(&mut self.budget);
-        if w.attempts == 0 { return; }
+        if w.attempts == 0 { return None; }
         self.window += 1;
-        let window = self.window;
+        Some(BudgetLine { window: self.window, w, samples: self.samples.as_mut().map(std::mem::take) })
+    }
+}
+
+/// The present budget's line ([`Meter::take_budget`]).
+struct BudgetLine {
+    window: u64,
+    w: pacing::Window,
+    samples: Option<Vec<u128>>,
+}
+
+impl BudgetLine {
+    fn log(self) {
+        let BudgetLine { window, w, samples } = self;
         tracing::info!("present budget: window={window} intervals={} elapsed_ns={} over_60hz={} over_30hz={} attempts={} refused_attempts={} retried={} accepted={} status={} failed={}",
             w.intervals, w.elapsed_ns, w.over_60hz, w.over_30hz, w.attempts, w.refused_attempts,
             w.retried, w.accepted, w.status, w.failed);
-        if let Some(samples) = &mut self.samples {
+        if let Some(samples) = &samples {
             tracing::info!("present intervals ns: window={window} {samples:?}");
-            samples.clear();
         }
     }
+}
+
+impl Meter {
 
     /// Whether the next frame counted makes the frame-rate line.
     fn line_due(&self) -> bool {
@@ -13900,10 +13920,161 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        let drawn = crate::draw::drawn();
+        let frames = f64::from(self.frames);
+        let fps = frames / elapsed.as_secs_f64();
+        let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+        METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+        let draws = (drawn - self.drawn) as f64 / frames;
+        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        // The 5-second lines are due: what they count over is taken here.
+        let five = (self.logged.elapsed() >= std::time::Duration::from_secs(5)).then(|| {
+            self.logged = std::time::Instant::now();
+            Five {
+                table_slot_frames: std::mem::take(&mut self.table_slot_frames),
+                #[cfg(feature = "diagnostics")]
+                copy_stats_frames: std::mem::take(&mut self.copy_stats_frames),
+            }
+        });
+        let report = MeterReport {
+            intervals: std::mem::replace(&mut self.intervals, Vec::with_capacity(512)),
+            budget: self.take_budget(),
+            frames,
+            fps,
+            ms,
+            draws,
+            five,
+        };
+        // `VICTORY_METER_OFF_THREAD` (on unless `0`): the report's lines are
+        // made and logged by a thread of its own; this thread only took the
+        // meter's figures. A capture had this thread stand 33 ms in them.
+        let report = if meter_off_thread() { report_off_thread(report) } else { Some(report) };
+        if let Some(report) = report {
+            self.reporter.report(report);
+        }
+        self.set_caption(hwnd, fps, ms, draws);
+    }
+
+    /// The frame rate in the window's caption (this thread: the window and
+    /// the caption read are the meter's).
+    fn set_caption(&mut self, hwnd: HWND, fps: f64, ms: f64, draws: f64) {
+        if self.caption.is_none() {
+            // The window's own text, read without a message.
+            let mut buffer = vec![0u16; 512];
+            // SAFETY: a window handle and a buffer of that length.
+            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+            buffer.truncate(n.max(0) as usize);
+            self.caption = Some(buffer);
+        }
+        let Some(caption) = &self.caption else { return };
+        // With frame generation showing more frames than are rendered, both rates.
+        let text = match crate::streamline::shown_per_frame() {
+            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+        };
+        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        text.push(0);
+        // Setting the text waits for the window's thread (a title thread,
+        // which may not pump for a while), so a thread of ours does it and
+        // presenting never waits; it takes the newest text when free.
+        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
+        static SETTER: std::sync::Once = std::sync::Once::new();
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
+        SETTER.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-caption".into())
+                .spawn(|| {
+                    loop {
+                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        match next {
+                            // SAFETY: a window handle and a NUL-terminated text.
+                            Some((hwnd, text)) => unsafe {
+                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                            },
+                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+                        }
+                    }
+                });
+        });
+    }
+}
+
+/// The meter's own figures for its once-a-second report, taken on the
+/// thread that presents ([`Meter::frame`]).
+struct MeterReport {
+    /// The intervals between presents since the last report (ms).
+    intervals: Vec<f32>,
+    budget: Option<BudgetLine>,
+    frames: f64,
+    fps: f64,
+    ms: f64,
+    draws: f64,
+    /// The 5-second lines are due.
+    five: Option<Five>,
+}
+
+/// What the 5-second lines count over: the presents since the last.
+struct Five {
+    table_slot_frames: u64,
+    #[cfg(feature = "diagnostics")]
+    copy_stats_frames: u64,
+}
+
+/// Makes and logs the once-a-second report: the other modules' counters are
+/// taken here (atomics and locks, none of them the presenting thread's own),
+/// so off the presenting thread a few of them count a moment longer into this
+/// report and as much shorter into the next.
+#[derive(Default)]
+struct Reporter {
+    /// Every presented frame's length since the last long `frame times` line (diagnostics: for
+    /// the percentiles of `scripts\bench.ps1`), taken from [`MeterReport::intervals`].
+    #[cfg(feature = "diagnostics")]
+    each: FrameTimes,
+}
+
+/// Whether the once-a-second report is made off the presenting thread
+/// (`VICTORY_METER_OFF_THREAD`, on unless `0`).
+fn meter_off_thread() -> bool {
+    crate::toggled!("VICTORY_METER_OFF_THREAD")
+}
+
+/// Hands `report` to the thread that makes the reports (`victory-meter`,
+/// started at the first); back if there is none.
+fn report_off_thread(report: MeterReport) -> Option<MeterReport> {
+    static LINE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<MeterReport>>> = std::sync::OnceLock::new();
+    let line = LINE.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::channel::<MeterReport>();
+        let spawned = std::thread::Builder::new().name("victory-meter".into()).spawn(move || {
+            let mut reporter = Reporter::default();
+            for report in take {
+                reporter.report(report);
+            }
+        });
+        match spawned {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread for the frame-rate report: the presenting thread makes it (VICTORY_METER_OFF_THREAD)");
+                None
+            }
+        }
+    });
+    match line {
+        // (A thread that ended gives the report back.)
+        Some(line) => line.send(report).err().map(|back| back.0),
+        None => Some(report),
+    }
+}
+
+impl Reporter {
+    /// The once-a-second report of [`Meter::frame`].
+    fn report(&mut self, report: MeterReport) {
+        let MeterReport { mut intervals, budget, frames, fps, ms, draws, five } = report;
         #[cfg(feature = "diagnostics")]
-        self.each.add(&self.intervals);
-        frame_times_line(&mut self.intervals);
-        self.report_budget();
+        self.each.add(&intervals);
+        frame_times_line(&mut intervals);
+        if let Some(budget) = budget {
+            budget.log();
+        }
         static TRACE_MEMORY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("VICTORY_MEMORY_TRACE").is_some_and(|v| v == "1")
         });
@@ -13919,13 +14090,6 @@ impl Meter {
                 host.log_video_memory("with the frame memory sample");
             }
         }
-        let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
-        let fps = frames / elapsed.as_secs_f64();
-        let ms = elapsed.as_secs_f64() * 1000.0 / frames;
-        METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
-        let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -14063,14 +14227,13 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
-            self.logged = std::time::Instant::now();
+        if let Some(five) = five {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
             crate::pacer::line();
             let table_slot_drops = crate::draw::take_table_slot_drops();
-            let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
+            let table_slot_frames = five.table_slot_frames;
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
@@ -14398,8 +14561,8 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                traffic::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                traffic::line(five.copy_stats_frames as f64);
+                crate::copystat::log(five.copy_stats_frames as f64);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
@@ -14408,44 +14571,6 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        // With frame generation showing more frames than are rendered, both rates.
-        let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
-        };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("victory-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
     }
 }
 
