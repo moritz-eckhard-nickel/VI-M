@@ -2704,6 +2704,8 @@ fn held_levels(
             any = true;
         } else {
             missing += texels[tail.max(base)..].iter().sum::<u64>();
+            // A copy whose largest level is in the tail.
+            largest_missing |= base >= tail;
         }
     }
     HeldLevels { missing, all, any, largest_missing }
@@ -5218,6 +5220,12 @@ mod tests {
         // is held to its last level.
         let held = held_levels(&texels, 9, 4, |_| None, || true);
         assert_eq!(held, HeldLevels { missing: 0, all: 1, any: false, largest_missing: false });
+        // A base in the tail (from level 2), the tail not mapped: its
+        // largest level is missing; mapped, it is not.
+        let held = held_levels(&texels, 3, 2, |_| Some(true), || false);
+        assert_eq!(held, HeldLevels { missing: 1, all: 1, any: false, largest_missing: true });
+        let held = held_levels(&texels, 3, 2, |_| Some(true), || true);
+        assert_eq!(held, HeldLevels { missing: 0, all: 1, any: true, largest_missing: false });
     }
 
     #[test]
