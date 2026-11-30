@@ -522,6 +522,44 @@ Autotest 05:04 (gleiche Aufnahme `rec-20261130-022550`, ein Lauf): Log-Median 10
 45,2 ms, 3.754 Draws; 2-s-Median 11 (Runde 6: 10,3 / 7,5 / 0,9 / 122,2 / 140,6 ms, längster
 4.942 ms, 4.464 Draws, 2-s-Median 10). Im Rauschen eines Laufs, eher etwas besser.
 
+## Runde 8, 2026-11-30 früh: stündlicher Scan, 11 Upstream-PRs
+
+Basis Runde 7 (`52c083a4`), Merge `00a0aa62`.
+
+- Gemergt: #3695 (gefaltete Code-Tabellen enden vor dem VGPR-Basen-Anhang: Xid 13 beim
+  Betreten der Welt), #3694 (edge2labs: weniger Write-Tracking und Overhead beim parallelen
+  Refresh), #3681 (Host-Textur-Sweep behält Kopien, die das Spiel bald wieder will), #2102
+  (ein Slot behält eine andere Textur derselben Beschreibung nur bei gleichen Bytes: keine
+  falschen Texturen), #3675 (gepackte Ziele nur mit typisierten UAV-Stores), #3690 (Frame
+  Generation: Tiefe und Bewegung beim Upscaling kopiert, Grieseln an der Minimap), #3689
+  (NIS-Schärfen nach DLSS, `VICTORY_SHARPEN`, aus; NVIDIAs NIS-Shaderquelle, MIT),
+  #3673, #3670, #3671, #3668 (die zwei `card_steps`-"late"-Tests vergessen, was ein früherer
+  über ihre Seiten lernte: der bekannte Flake ist weg).
+- Nicht: #128 (Fat LTO: viel längere Builds, und der Engpass ist jetzt die Karte), Konflikte
+  #3524 #3686 #3103 #1561 #3411 #3604 #2927 #3677 #2600, dazu Wine/CI/Doku.
+
+Tests: `victory-gpu --lib` 1.082 grün, 0 rot; `victory-hle` 461, `victory-loader` 76,
+`victory-shader` 561 grün.
+
+A/B CPU-Worker 6/4/4 (iclytiktok, per `moritz-autotest.ps1 -Set`): Paar 1 10,9 gegen 10,7,
+Paar 2 10,8 gegen 11,3 FPS Median. Kein Gewinn, nicht übernommen; Lauf-zu-Lauf-Rauschen etwa
+±0,5 FPS.
+
+Befund: im spielbaren Teil ist die Karte 90–100 % beschäftigt (Log "the card's clock per
+frame", ab etwa 04:01 im Runde-7-Lauf), der Submit-Thread wartet bis über 20 ms pro Frame auf
+sie. Der Engpass ist jetzt die GPU. Nächster Schritt: `VICTORY_GPU_TIMES=1` im Diagnose-Build
+(GPU-Zeit pro Pipeline), dann die teuersten Passes angehen.
+
+Autotest: der erste Start nach dem neuen Build stürzte um 05:47 im Menü im NVIDIA-Treiber ab
+(`nvwgf2umx.dll` 32.0.16.2101, `0xc0000409`), mitten im Übersetzen und Pipeline-Bauen; das
+Log endet ohne Fehlerzeile. Der zweite Start lief durch: Log-Median 10,9 FPS, 10-%-Wert 6,8,
+min 4,0, p95 116,6 ms, p99 141,1 ms, längster 4.906 ms, 3.957 Draws (Runde 7: 10,7 / 6,6 / 1,9 /
+126,7 / 142,8 ms). Der Absturz sieht nach dem Treiber unter vielen gleichzeitigen Pipeline-Bauten
+aus (nur beim ersten Start, wieder nicht aufgetreten); Verdacht, falls er wiederkommt: #3670
+(Interpolation in `victory-shader/src/io.rs`). Der Autotest hat jetzt einen Wächter: ist das
+Spiel 20 s weg ohne Ergebnis, endet der Lauf mit Code 2 und einer ABSTURZ-Zeile in
+`results.txt` (mit Modul und Exception-Code aus dem Windows-Ereignisprotokoll).
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
