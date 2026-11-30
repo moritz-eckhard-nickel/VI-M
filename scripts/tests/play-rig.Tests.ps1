@@ -115,6 +115,13 @@ try {
             $out | Should Match 'of it 3 s in the game'
             $out | Should Match 'median 30\.0 fps'
         }
+        It 'counts a memory-pressure warning once, not again when it clears' {
+            $log = New-Log 'victory-nvidia-play-20261128-120000-78.log' @(33.3, 33.3, 33.3) @(
+                '2026-11-28T12:00:05.0Z  WARN victory_gpu::residency: host memory pressure: limiting texture prefetch and idle upload storage physical_free_mib=21217 available_commit_mib=4033',
+                '2026-11-28T12:00:25.0Z  INFO victory_gpu::residency: host memory pressure cleared physical_free_mib=23058 available_commit_mib=6282')
+            $out = Invoke-Launcher @('-Summary', '-Log', $log)
+            $out | Should Match ' 1 memory-pressure warnings'
+        }
     }
 
     Describe '-Compare' {
