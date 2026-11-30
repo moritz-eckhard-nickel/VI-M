@@ -88,6 +88,11 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// How long draws have waited for it as a pass over the screen, over all
+    /// frames (microseconds; [`wait`]).
+    screen_waited_us: AtomicU64,
+    /// Screen time booked by callers still waiting (microseconds).
+    screen_reserved_us: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -392,6 +397,8 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            screen_waited_us: AtomicU64::new(0),
+            screen_reserved_us: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -601,7 +608,9 @@ fn wait_budget() -> Duration {
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
+/// 10 s; 0: like the others). Below the title's 30 s watchdog. It is also
+/// what any one pass is waited for in all, over every frame that draws it
+/// ([`wait`]).
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -1152,13 +1161,55 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
     left
 }
 
+/// `VICTORY_SCREEN_WAIT_EVERY_FRAME=1`: a pass over the screen is waited for
+/// up to the screen's budget in every frame that draws it, for as long as it
+/// is not made, as before. Off by default ([`wait`]).
+fn screen_wait_every_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_EVERY_FRAME").is_some_and(|v| v == "1"))
+}
+
+struct ScreenTimeReservation<'a>(&'a AtomicU64, u64);
+
+impl Drop for ScreenTimeReservation<'_> {
+    fn drop(&mut self) {
+        if self.1 != 0 {
+            self.0.fetch_sub(self.1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
+///
+/// A pass over the screen is waited for up to the screen's budget in all,
+/// not in every frame: one still not made after that waits as other draws
+/// do, within the frame's budget for them (`VICTORY_SCREEN_WAIT_EVERY_FRAME=1`:
+/// the screen's budget every frame, as before). A pass the title draws every
+/// frame (the pause menu's map) whose pipeline is not made within the budget
+/// held each frame for the budget again, for as long as it was not made:
+/// 9 to 10 s a frame on the map, the game seen as frozen (#3059, #3467). The
+/// wait also ends when the memory guard puts the build off: nothing makes it
+/// until its pause is over.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.waits_as_screen();
-    if screen && p.ran_out.load(Ordering::Relaxed) {
+    wait_within(p, frame, screen_budget(), wait_budget());
+}
+
+/// [`wait`], with the budgets of passes over the screen and of other draws.
+fn wait_within(p: &Pending, frame: u64, screen_budget: Duration, draw_budget: Duration) {
+    let as_screen = p.waits_as_screen();
+    if as_screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    // What is left of this pass's own allowance (none: it waits as others do).
+    let every_frame = screen_wait_every_frame();
+    let allowance = if every_frame {
+        Duration::MAX
+    } else {
+        screen_budget.saturating_sub(Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed)))
+    };
+    let screen = as_screen && !allowance.is_zero();
+    let capped_screen = screen && !every_frame;
+    let budget = if screen { screen_budget } else { draw_budget };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
@@ -1175,9 +1226,33 @@ fn wait(p: &Pending, frame: u64) {
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
-    let left = {
+    let (left, reservation) = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        reserve_wait(&mut spent, frame, budget, room, shared)
+        // A pass over the screen: no more than what is left of its allowance,
+        // less what draws of it still waiting have booked. Both the charge and
+        // the unused part come back under this same lock, so a second draw
+        // cannot book the first draw's screen time.
+        let unspent = capped_screen.then(|| {
+            let limit = u64::try_from(screen_budget.as_micros()).unwrap_or(u64::MAX);
+            Duration::from_micros(
+                limit
+                    .saturating_sub(p.screen_waited_us.load(Ordering::Relaxed))
+                    .saturating_sub(p.screen_reserved_us.load(Ordering::Relaxed)),
+            )
+        });
+        let room = match unspent {
+            Some(unspent) => Some(room.map_or(unspent, |r| r.min(unspent))),
+            None => room,
+        };
+        let left = reserve_wait(&mut spent, frame, budget, room, shared);
+        let reserved = if capped_screen {
+            let granted = left.as_micros() as u64;
+            p.screen_reserved_us.fetch_add(granted, Ordering::Relaxed);
+            granted
+        } else {
+            0
+        };
+        (left, ScreenTimeReservation(&p.screen_reserved_us, reserved))
     };
     if left.is_zero() {
         return;
@@ -1193,6 +1268,31 @@ fn wait(p: &Pending, frame: u64) {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
+    let screen_before = {
+        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        let screen_before = screen.then(|| p.screen_waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed));
+        drop(reservation);
+        // A frame that began meanwhile has its own budget.
+        if spent.0 == frame {
+            if shared {
+                spent.1 = spent.1.saturating_sub(left - waited);
+            } else {
+                spent.1 += waited;
+            }
+        }
+        screen_before.map(Duration::from_micros)
+    };
+    if let Some(before) = screen_before {
+        if p.made.get().is_none() && before < screen_budget && before + waited >= screen_budget && !every_frame {
+            tracing::info!(
+                ms = (before + waited).as_millis() as u64,
+                frame,
+                formats = ?target_formats(p),
+                shaders = ?p.shaders,
+                "a pass over the screen waited for its whole budget in all, its pipeline not made: later frames wait for it as for other draws until it is made (VICTORY_SCREEN_WAIT_EVERY_FRAME=1: the whole budget every frame)"
+            );
+        }
+    }
     if screen
         && timed_out
         && screen_wait_once()
@@ -1218,17 +1318,6 @@ fn wait(p: &Pending, frame: u64) {
     }
     if screen && p.made.get().is_none() {
         let _ = p.screen_dropped.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
-    }
-    {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
-            }
-        }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
@@ -2101,6 +2190,112 @@ mod tests {
             assert!(!finished.recv_timeout(Duration::from_secs(2)).expect("waiter left on deferral"));
             assert!(p.made.get().is_none());
         });
+    }
+
+    /// The tests that wait ([`wait_within`]) take turns, each with frames
+    /// later than every frame one of them used before: the frame budgets are
+    /// shared, and a frame older than a budget's own gets no wait there
+    /// ([`time_for_frame`]), so one test's frames could otherwise leave
+    /// another's draws with nothing to wait for.
+    fn wait_turn(frames: u64) -> (std::sync::MutexGuard<'static, ()>, u64) {
+        static TURN: Mutex<()> = Mutex::new(());
+        static NEXT: AtomicU64 = AtomicU64::new(u64::MAX - (1 << 32));
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        (turn, NEXT.fetch_add(frames, Ordering::Relaxed))
+    }
+
+    /// A pass over the screen that is not made is waited for its budget once
+    /// in all, not in every frame that draws it: then as other draws are.
+    /// (Budgets of 300 ms and 20 ms stand for 10 s and 500 ms.)
+    #[test]
+    fn a_pass_over_the_screen_holds_frames_for_its_budget_once_in_all() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(p.waits_as_screen());
+        let (screen, draw) = (Duration::from_millis(300), Duration::from_millis(20));
+        let (_turn, frame) = wait_turn(5);
+        let began = Instant::now();
+        wait_within(&p, frame, screen, draw);
+        let first = began.elapsed();
+        assert!(first >= Duration::from_millis(290), "the first frame waits the whole budget: {first:?}");
+        // Then each frame waits as other draws do.
+        for i in 1..5 {
+            let began = Instant::now();
+            wait_within(&p, frame + i, screen, draw);
+            let took = began.elapsed();
+            assert!(took < Duration::from_millis(150), "frame {i} held {took:?}");
+        }
+        assert!(p.made.get().is_none());
+    }
+
+    #[test]
+    fn concurrent_screen_draws_do_not_book_the_same_allowance() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(p.waits_as_screen());
+        let (screen, draw) = (Duration::from_millis(500), Duration::from_millis(20));
+        p.screen_waited_us.store(400_000, Ordering::Relaxed);
+        let (_turn, frame) = wait_turn(1);
+        let second_done = AtomicBool::new(false);
+        let await_thread = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready() {
+                assert!(Instant::now() < deadline, "a test thread did not reach its wait");
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|scope| {
+            // The first thread books the remaining 100 ms, then stands at DONE
+            // while the second decides how much screen time it can book.
+            let gate = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let first = scope.spawn(|| wait_within(&p, frame, screen, draw));
+            await_thread(&|| p.waiters.load(Ordering::SeqCst) == 1);
+            let second = scope.spawn(|| {
+                wait_within(&p, frame, screen, draw);
+                second_done.store(true, Ordering::SeqCst);
+            });
+            await_thread(&|| p.waiters.load(Ordering::SeqCst) == 2 || second_done.load(Ordering::SeqCst));
+            let double_booked = p.waiters.load(Ordering::SeqCst) == 2;
+            drop(gate);
+            first.join().unwrap();
+            second.join().unwrap();
+            assert!(!double_booked, "two waits booked the same remaining time");
+        });
+        assert_eq!(p.screen_waited_us.load(Ordering::Relaxed), 500_000);
+    }
+
+    /// A draw waiting for a pipeline whose build the memory guard puts off
+    /// meanwhile stops waiting then, not at the end of its budget, and keeps
+    /// what is left of its allowance.
+    #[test]
+    fn a_wait_ends_when_its_build_is_put_off() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+        let (_turn, frame) = wait_turn(1);
+        let waiter = {
+            let p = Arc::clone(&p);
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                wait_within(&p, frame, Duration::from_secs(5), Duration::from_millis(20));
+                began.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        p.make_with(|_| {
+            crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        let waited = waiter.join().unwrap();
+        assert!(p.made.get().is_none() && p.retry_waits(), "put off, not refused");
+        assert!(waited < Duration::from_secs(2), "ended with the put-off: {waited:?}");
+        assert!(waited >= Duration::from_millis(30), "it waited for the build until then: {waited:?}");
+        let charged = Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed));
+        assert!(charged < Duration::from_secs(2), "only what was waited is charged: {charged:?}");
+        assert_eq!(p.screen_reserved_us.load(Ordering::Relaxed), 0, "the unused reservation was released");
     }
 
     /// The same through [`Pending::make_with`]: the first build is put off for
