@@ -841,3 +841,38 @@ jede live (im Schnitt ~1 s, Haenger bis 3 s, 2.300 in 8 min). Danach waermt der 
 sie landen im Shader-Cache des Treibers, dessen Groesse in der NVIDIA-Systemsteuerung 10 GB oder unbegrenzt sein
 sollte). Frame Generation 2x lief (MFG Unlocker, 10 echte -> 20 gezeigte Bilder/s), verdoppelte aber das
 Verdraengen sichtbarer Texturen (Texturplatz 80 statt 86 %, Karte 6,4 von 7,0 GB): mehr Platzhalter-Texturen.
+
+### Runde 18: weiße Texturen und CPU-Zeit (2026-11-30)
+
+Nach R17 drei Fork-Commits: die acht roten Tests passend gemacht (952780208); bei neuem Übersetzer bleibt der
+`pipelines`-Ordner (a50a71cdb, inzwischen von Upstream #4231 ersetzt); Slot-Eviction ohne Schalter wieder an der
+Linie der Textur-Queue (#3918) statt fest 85 % (c394183f3, der R17-Merge hatte Upstreams 85 % genommen).
+
+Dazu upstream/main e1251c319 (#4231, #4176: Pipeline-Buch bleibt über Übersetzer-Updates, Preload auch ohne Frame
+Generation, wenn keine Pipelines gebaut sind) und diese offenen PRs:
+- #4441 Render-Target-XOR-Texturen werden hochgeladen (vorher nie).
+- #4509 neue Texturen starten kalt; #4493 Hash-Runde jedes 64. Bild (zusammen ~3 ms CPU pro Bild weniger).
+- #4506 `VICTORY_SAMPLED_MARKS=0` (5-7 ms GPU pro Bild auf einer 3090). Damit ist auch die Sampled-Eviction aus,
+  die der Fork auf 8-GB-Karten automatisch anschaltete: sie ließ per Index gelesene Texturen los, die dann bis
+  zum Neuladen den grauen Platzhalter zeigten (ein Kandidat für die weißen Flächen).
+- #4432 Backoff der Slot-Eviction auch auf dem Aside-Pfad (vorher lief die Suche jede Sekunde).
+- #4348 Prefetch nur bei knappem Commit gebremst, nicht bei wenig freiem RAM (32-GB-PC war dauernd gebremst).
+- #4339 Idle-Sweep hält die dynamische VRAM-Reserve; #4242 Kartenkopien von Titel-Puffern hören an der Linie der
+  Textur-Queue auf (vorher bis 97 %: R17 hatte 486 MB solcher Kopien, die Texturen verdrängten).
+- #4319 neuer Speicher wird abseits der List-Threads vorbereitet (Residency-Wartezeiten).
+- Ausgelassen: #4454 (kollidiert mit der 8-GB-Aufnahmelogik des Forks).
+
+Startprofil `moritz-start-performance` (nur lokal) bekommt den Satz aus Upstream-Issue #3199 (RTX 2070 SUPER
+8 GB, PCIe 3: 15,9 -> 17,4 fps, p95 90 -> 73 ms): `VICTORY_WAVE_FOLDED=1`, `VICTORY_WATER_LIGHT=0`,
+`VICTORY_TEXBACK_SAME=1`, `VICTORY_TEXTURE_TURN_SPREAD=1`, `VICTORY_CLOSE_LEAN=2`, dazu `VICTORY_STORE_BESIDE=1`
+(#4491: +6 % fps, halb so viele 100-ms-Hänger). `LEVELS_ON_DEMAND=0` und `POOL_SMALL=0` aus #3199 sind im Fork
+schon Standard.
+
+Gescheitert: alle Puffer im RAM (`VICTORY_CARD_ALL=0`, `CARD_BUFFERS=0`, `CARD_WINDOWS_MB=0`, `WC_BAR=0`):
+4,5 fps, 144 ms Rückkopieren, danach hing der ganze PC (Neustart). Nie wieder alle zusammen.
+
+CPU-Bild aus R17 (schwere Szene, 6-8 fps): der Submit-Thread brauchte ~108 ms pro Bild, davon 60 ms in den
+List-Schritten (35 ms Puffer-Refreshes, 6.300 pro Bild, 5.100 davon kopieren nichts), 14,5 ms Write-Watch,
+11 ms Titel-Bytes; die Karte war zu ~82 % beschäftigt. 20 fps heißt: diese Zeit halbieren.
+
+Tests R18 (d68007402): 2.936 bestanden, 0 rot; clippy `-D warnings` mit und ohne `--all-features` grün.
