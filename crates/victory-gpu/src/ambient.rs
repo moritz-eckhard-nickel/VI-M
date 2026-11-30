@@ -357,6 +357,57 @@ fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
     env.is_some_and(|v| v == "1")
 }
 
+/// The share of the way the room's slow mean of the light around goes at a
+/// keeping. Was 0.04 a frame: 25 frames, 0.8 s at the console's 30 fps but
+/// 2-3 s at the 10-12 fps of an 8 GB card, so rooms stayed too bright or too
+/// dark for seconds after walking in. Now by the clock: the same time
+/// constant whatever the frame rate (`VICTORY_AMBIENT_SETTLE=<ms>`, default
+/// 250; `0`: 0.04 a frame, as before). After Belobug's 9576c45f1/b4ba4bbb3
+/// (that part alone, without the shader's jump and fresh bound).
+fn follow(role: Role) -> f32 {
+    static MS: OnceLock<f32> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_AMBIENT_SETTLE")
+            .ok()
+            .and_then(|v| v.split(',').next()?.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(250.0);
+        tracing::info!(ms, "the stand-in's slow mean of the light around settles by the clock (VICTORY_AMBIENT_SETTLE, 0: 0.04 a frame)");
+        ms
+    });
+    if ms == 0.0 {
+        return 0.04;
+    }
+    follow_after(ms, frame_ms(role))
+}
+
+/// `1 - e^(-dt / ms)`, held within what one keeping of a frame at 120 fps and
+/// one of a second can ask.
+fn follow_after(ms: f32, dt: f32) -> f32 {
+    (1.0 - (-dt / ms).exp()).clamp(0.01, 1.0)
+}
+
+/// Milliseconds since the last keeping of the radiance role (the one whose
+/// passes move the slow mean, once a frame); the first one, and one after a
+/// pause of over a second, as a frame of 30. Other roles: the last answer.
+fn frame_ms(role: Role) -> f32 {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static DT: AtomicU32 = AtomicU32::new(0x4204_0000); // 33.0
+    if role != Role::Radiance {
+        return f32::from_bits(DT.load(Relaxed));
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.swap(now, Relaxed);
+    let dt = match now.saturating_sub(last) {
+        0 => 1.0,
+        dt if last == 0 || dt > 1000 => 33.0,
+        dt => dt as f32,
+    };
+    DT.store(dt.to_bits(), Relaxed);
+    dt
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -1252,7 +1303,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (least, most) = bounds();
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
+    words[8] = follow(role).to_bits();
     words[MOST] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
@@ -1326,6 +1377,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_slow_mean_follows_by_the_clock_not_the_frame() {
+        // At 10 fps (100 ms) a keeping goes a third of the way; at 30 fps a
+        // tenth: about the same share of the way a second either way.
+        let at10 = super::follow_after(250.0, 100.0);
+        let at30 = super::follow_after(250.0, 33.3);
+        assert!((at10 - 0.33).abs() < 0.01, "{at10}");
+        assert!((at30 - 0.125).abs() < 0.01, "{at30}");
+        let left10 = (1.0 - at10).powi(10);
+        let left30 = (1.0 - at30).powi(30);
+        assert!((left10 - left30).abs() < 0.01, "{left10} {left30}");
+        assert_eq!(super::follow_after(250.0, 5000.0), 1.0);
+        assert_eq!(super::follow_after(250.0, 0.0), 0.01);
+    }
     /// The scans of [`role`] and `crate::mirror::part` as they were: every
     /// name compared at every byte.
     fn role_before(container: &[u8]) -> Option<Role> {
