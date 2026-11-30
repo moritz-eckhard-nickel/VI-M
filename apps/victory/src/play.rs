@@ -1776,9 +1776,15 @@ fn watch_ram_disarm(min: usize) {
 /// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
 /// `preload` run on their own: several of these switches are part of the shader cache
 /// key, so translations and pipelines made without them are not the ones a start looks for.
-/// A variable already set stays as it is, and a start's `--set` is not known here (as a
-/// `preload` that `play` runs gets those through the environment it already has).
+/// Only for a command typed in a plain shell, and there only the variables it did not set
+/// itself: `play`, the F1 restart and the script launchers mark their prepared environment
+/// with `VICTORY_MENU_PLAY`, and adding the switches such a table left out would key a cache
+/// that its game does not use (a launcher that starts the game with `victory run` may leave
+/// some out on purpose).
 pub(crate) fn apply_defaults() {
+    if std::env::var_os("VICTORY_MENU_PLAY").is_some() {
+        return;
+    }
     #[derive(clap::Parser)]
     struct Plain {
         #[command(flatten)]
