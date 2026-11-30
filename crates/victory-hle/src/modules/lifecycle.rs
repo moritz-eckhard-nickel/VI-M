@@ -966,11 +966,12 @@ fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i
     (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, OFFSCREEN, OFFSCREEN)
 }
 
-/// `VICTORY_WINDOW_ON=left,top,width,height`: the display the picture's size was taken from, so
-/// that the title's window opens there — the DISPLAY row's choice, or the one the app picked —
-/// instead of on the primary monitor every time.
+/// `VICTORY_WINDOW_RECT=left,top,width,height`: where the title's window goes. `victory run` fills
+/// it from the display the picture's size was taken from (F1's DISPLAY row, or the one AUTO
+/// picked), so a full screen lands on that display rather than on the primary every time. Not a
+/// switch to set by hand.
 fn window_on() -> Option<RECT> {
-    let value = std::env::var("VICTORY_WINDOW_ON").ok()?;
+    let value = std::env::var("VICTORY_WINDOW_RECT").ok()?;
     let mut parts = value.split(',');
     let mut next = || parts.next()?.trim().parse::<i32>().ok();
     let (left, top, width, height) = (next()?, next()?, next()?, next()?);
@@ -2010,10 +2011,10 @@ mod tests {
     #[test]
     fn a_named_display_parses_and_centres_the_window() {
         // SAFETY: the test owns these variables (no other test reads them here).
-        unsafe { std::env::set_var("VICTORY_WINDOW_ON", "2560,-707,5120,2160") };
+        unsafe { std::env::set_var("VICTORY_WINDOW_RECT", "2560,-707,5120,2160") };
         let area = window_on().expect("the rectangle parses");
         assert_eq!((area.left, area.top, area.right, area.bottom), (2560, -707, 7680, 1453));
-        unsafe { std::env::remove_var("VICTORY_WINDOW_ON") };
+        unsafe { std::env::remove_var("VICTORY_WINDOW_RECT") };
         assert!(window_on().is_none());
     }
 

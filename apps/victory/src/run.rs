@@ -531,11 +531,11 @@ pub fn run(
         // otherwise Alt+Enter fills the window's own screen.
         if native_display::shapes()
             && let Some([left, top, width, height]) = native_display::window_on()
-            && std::env::var_os("VICTORY_WINDOW_ON").is_none()
+            && std::env::var_os("VICTORY_WINDOW_RECT").is_none()
         {
             // SAFETY: set before the title's first thread starts.
             unsafe {
-                std::env::set_var("VICTORY_WINDOW_ON", format!("{left},{top},{width},{height}"));
+                std::env::set_var("VICTORY_WINDOW_RECT", format!("{left},{top},{width},{height}"));
             }
         }
         match upscaler.map(|mode| (mode, native_display::prepare_upscaler(&mut prepared, mode))) {
