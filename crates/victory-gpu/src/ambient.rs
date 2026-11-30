@@ -293,6 +293,21 @@ fn once() -> bool {
 
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+/// `VICTORY_AMBIENT_FLOOR=<level>` (with `VICTORY_AMBIENT` a number): holds
+/// the diffuse indirect-light estimate at least at a warm fill shaded in
+/// creases, fixing pitch-black interiors lit only by bounced light (unset or
+/// 0: no floor). Ported from `DoubleGhosty/cool_fox@98c3333`.
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -331,7 +346,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -343,6 +358,8 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    // The floor of the resolve's estimate, VICTORY_AMBIENT_FLOOR (0 for none)
+    float fill;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -638,6 +655,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+    // At least the warm floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases.
+    found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -683,10 +702,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
 "#;
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
-/// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+/// places in them of the band's top and floor (`most`, `least`) and of the
+/// estimate's floor (`fill`, [`floor`]).
+const WORDS: usize = 15;
 const MOST: usize = 9;
 const LEAST: usize = 13;
+const FILL: usize = 14;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
@@ -965,7 +986,7 @@ fn bound_asked() -> bool {
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The scene's depth, for [`Role::Resolve`].
+    /// The scene's depth, for the roles whose passes read it ([`reads_depth`]).
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
@@ -1131,6 +1152,19 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     true
 }
 
+/// Whether the passes that follow `role` read the scene's depth (`t0`, root
+/// table 1) and so are given its view there: the resolve's place, gather and
+/// raise and the miss program's place, gather and reflect all call `seen`.
+/// The radiance's keep and mean and the air's clear read none, and are given
+/// nothing there: the one view they have is an image UAV, not a valid
+/// descriptor for that SRV range. A pass that reads depth and is given no
+/// view there reads an undefined table (setting the root signature leaves
+/// every root argument unset): the miss program's three were, while only the
+/// resolve was given it.
+fn reads_depth(role: Role) -> bool {
+    matches!(role, Role::Resolve | Role::Miss)
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -1184,6 +1218,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    // A level of its own (cool_fox's `fill`), not a multiple of the estimate
+    // as `least` is: the port that put it in `least` read a `fill` the
+    // shader did not have, and the passes did not compile.
+    words[FILL] = if role == Role::Resolve { floor() } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1192,10 +1230,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-        // Only the resolve reads depth. The radiance and air roles have
-        // only an image UAV, which is not a valid descriptor for this SRV
-        // range even when their shaders leave the range unused.
-        if role == Role::Resolve {
+        // Only the resolve's and the miss program's passes read depth. The
+        // radiance and air roles have only an image UAV, which is not a valid
+        // descriptor for this SRV range even when their shaders leave the
+        // range unused.
+        if reads_depth(role) {
             l.SetComputeRootDescriptorTable(1, views.depth);
         }
         l.SetComputeRootDescriptorTable(2, views.image);
@@ -1473,7 +1512,33 @@ mod tests {
         let names: Vec<&str> =
             block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
-        assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+        assert_eq!((names[MOST], names[LEAST], names[FILL]), ("most", "least", "fill"), "{names:?}");
+    }
+
+    /// The roles given the depth's view are those whose passes read it
+    /// (`seen`), as [`after`] runs them: the miss program's place, gather
+    /// and reflect read it as the resolve's do, and were once left with no
+    /// view there; the radiance's and the air's read none.
+    #[test]
+    fn the_roles_given_depth_are_those_whose_passes_read_it() {
+        let part = |name: &str| {
+            let start = SOURCE.find(&format!("#ifdef {name}")).unwrap_or_else(|| panic!("no part {name}"));
+            let rest = &SOURCE[start..];
+            &rest[..rest.find("#endif").unwrap_or_else(|| panic!("no end of {name}"))]
+        };
+        let passes: [(Role, &[&str]); 4] = [
+            (Role::Resolve, &["PLACE", "GATHER", "RAISE"]),
+            (Role::Radiance, &["KEEP"]),
+            (Role::Air, &["AIR"]),
+            (Role::Miss, &["PLACE", "GATHER", "REFLECT"]),
+        ];
+        for (role, parts) in passes {
+            let reads = parts.iter().any(|name| part(name).contains("seen("));
+            assert_eq!(reads_depth(role), reads, "{role:?} ({parts:?})");
+        }
+        assert!(reads_depth(Role::Resolve) && reads_depth(Role::Miss));
+        // The one without a depth reads none either (it is given the image's view).
+        assert!(!part("BOUND").contains("seen("));
     }
 
     #[test]

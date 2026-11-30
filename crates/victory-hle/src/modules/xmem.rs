@@ -3403,6 +3403,43 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     (true, n)
 }
 
+/// For DirectStorage reads into an address ([`super::dstorage`]): if a view
+/// in our books alone holds `at`, the bytes at `from`, to the view's end or
+/// `len` at most, go into its pages through the section's view:
+/// `(true, bytes written)`. Else `(false, n)`: the next `n` bytes, `len` at
+/// most, are in no such view. The view stays in the books.
+pub(super) fn soft_write(at: usize, from: *const u8, len: usize) -> (bool, usize) {
+    if len == 0 || !maybe_lazy(at, len) {
+        return (false, len);
+    }
+    let found = {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
+            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let (base, size, slice) = match found {
+        Ok(view) => view,
+        Err(n) => return (false, n),
+    };
+    let n = (base + size - at).min(len);
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+        materialize_for(at, n, Touch::Asked);
+        return (false, n);
+    };
+    // SAFETY: `n` committed bytes of the section's view; the caller's `from`
+    // holds as many. The section is held while the bytes are copied.
+    unsafe { std::ptr::copy_nonoverlapping(from, (window + within) as *mut u8, n) };
+    (true, n)
+}
+
+/// Whether a view in our books alone shows any of `[at, at + len)`.
+pub(super) fn soft_in(at: usize, len: usize) -> bool {
+    soft_views() != 0 && !soft_runs(at, len).is_empty()
+}
+
 /// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of
 /// `[at, at + len)` that views in our books alone show, in order, those
 /// that touch as one: (address, bytes).
@@ -4650,6 +4687,28 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
+    /// A DirectStorage read into a view in the books alone: its bytes go
+    /// into the pages through the section's view, to the view's end, and the
+    /// view stays in the books. Memory in no such view is the caller's.
+    #[test]
+    fn soft_writes_go_into_the_pages_and_leave_the_view_in_the_books() {
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (a, b) = (reserve(), reserve());
+        assert_eq!(map_pages(a, 2, pages.as_ptr(), false), a);
+        assert_eq!(map_pages(b, 2, pages.as_ptr(), true), b);
+        let bytes: Vec<u8> = (0..PAGE + 16).map(|i| (i % 251) as u8).collect();
+        let at = b as usize + PAGE - 8;
+        assert_eq!(soft_write(at, bytes.as_ptr(), bytes.len()), (true, PAGE + 8));
+        assert!(LAZY.read().unwrap().contains_key(&(b as usize)));
+        // SAFETY: mapped read-write at once, the same pages.
+        let shown = unsafe { std::slice::from_raw_parts((a as *const u8).add(PAGE - 8), PAGE + 8) };
+        assert_eq!(shown, &bytes[..PAGE + 8]);
+        assert_eq!(soft_write(a as usize, bytes.as_ptr(), 16), (false, 16));
+    }
+
     /// Lazy views (`VICTORY_LAZY_VIEWS`): mapped in the books, told of, a
     /// placeholder of their own on the host until touched; a touch (a read
     /// that faults, the GPU side's or the title's own questions) maps them,
@@ -5163,8 +5222,31 @@ mod tests {
     /// `VICTORY_RANGE_LOCK`: a read in place of one view never waits for
     /// the remapping of another, and a read of the view being remapped
     /// never meets its gap.
+    ///
+    /// Runs alone in a child process of the test binary: other tests here
+    /// change mappings with the whole of title memory locked
+    /// (`title_memory_remapping`), and a read refused for one of those is
+    /// not this remapping's doing (CI, 2026-11-29: 1,717 refusals beside the
+    /// other tests). Turning the range lock on also stays out of their way.
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
+        const CHILD: &str = "VICTORY_RANGE_READ_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "modules::xmem::tests::a_read_by_range_waits_only_for_a_remapping_that_meets_it",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            assert!(stdout.contains("1 passed"), "the child ran no test:\n{stdout}");
+            return;
+        }
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];

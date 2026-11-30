@@ -3566,8 +3566,22 @@ pub(crate) fn soft_budget() -> Option<u64> {
     })
 }
 
-/// Idle time of a copy that may go past the soft budget.
+/// Idle time of a copy that may go past the soft budget (the default).
 const SOFT_IDLE_MS: u64 = 5_000;
+
+/// The idle time of [`SOFT_IDLE_MS`] as the switch sets it
+/// (`VICTORY_TEXTURE_SOFT_IDLE_MS`, 100 to 60,000 ms): a shorter one frees
+/// more memory at the cost of re-uploading textures the title uses again
+/// sooner. Unset: [`SOFT_IDLE_MS`], as before.
+fn soft_idle_ms() -> u64 {
+    static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_SOFT_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(SOFT_IDLE_MS, |ms| ms.clamp(100, 60_000))
+    })
+}
 
 /// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
 pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3582,7 +3596,8 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
         return kept;
     }
     let over = filled - soft;
-    if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
+    let idle_limit = soft_idle_ms();
+    if idle_ms > idle_limit { (idle_limit, over) } else { (idle_ms, most.max(over)) }
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
@@ -4188,6 +4203,27 @@ fn excess(budget: u64, used: u64, percent: u64) -> u64 {
     used.saturating_sub(budget / 100 * percent)
 }
 
+/// What the [`slot_evict`] plan weighs as the card's use. Under the budget,
+/// the free ranges of the placed blocks are subtracted: a new placement
+/// reaches them without a new block, so evicting there would only churn.
+/// At or over the budget they are not subtracted: the driver's budget is
+/// spent on the committed blocks either way, and only letting a texture go
+/// — and, in time, its emptied block — gives that memory back. Before, the
+/// `over_budget` idle and cap below could never come into play: on an RTX
+/// 3070 Ti 8 GB (Series S, DLSS quality, no frame generation, 2026-11-29)
+/// the card sat at 7,261 MB of a 7,064 MB budget with 1,698 MB free in
+/// blocks while the plan weighed 5,563 MB against a 6,004 MB line — "not
+/// evicting" to the end, and the run ended on `a host command list did not
+/// close (0x80070057)` ([#2778](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/2778)).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_plan_used(over_budget: bool, used: u64, block_room: u64) -> u64 {
+    if over_budget {
+        used
+    } else {
+        used.saturating_sub(block_room)
+    }
+}
+
 /// What a [`slot_evict`] pass does, with the card's `used` bytes of
 /// `budget`: whether eviction is on from here (`evicting`: it was on after
 /// the last pass) and how many bytes to let go now. It starts once the card
@@ -4315,7 +4351,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(6).max(40));
-            let used = used.saturating_sub(crate::pool::texture_room());
+            let used = slot_plan_used(over_budget, used, crate::pool::texture_room());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
@@ -6174,6 +6210,17 @@ mod tests {
         // Under the low line: off, and it stays off until the high one again.
         assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
         assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+    }
+
+    /// Free ranges inside committed blocks stand in for a new placement
+    /// while the card is under its budget; over it they are still spent,
+    /// and the plan weighs the use as it is.
+    #[test]
+    fn slot_plan_used_ignores_block_room_only_when_the_card_is_over_its_budget() {
+        assert_eq!(slot_plan_used(false, 7_000, 1_698), 5_302);
+        assert_eq!(slot_plan_used(false, 500, 1_698), 0);
+        assert_eq!(slot_plan_used(true, 7_261, 1_698), 7_261);
+        assert_eq!(slot_plan_used(true, 0, 1_698), 0);
     }
 
     #[test]
