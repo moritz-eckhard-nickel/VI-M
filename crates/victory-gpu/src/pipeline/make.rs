@@ -690,9 +690,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // until its pause is over.)
         if !p.retry_waits() {
             if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-                // Made here, or waited for while a worker makes it.
+                // Made here if no worker has taken it; else waited for while
+                // a worker makes it, at most what is left of the frame's
+                // compute wait. (Waiting in `make` had no end: a build that
+                // never finished on a worker held the title's frame for ever,
+                // the load screen frozen while the other workers went on.)
                 let began = Instant::now();
-                p.make();
+                if p.queue_state.swap(MAKING, Ordering::Relaxed) != MAKING {
+                    p.make();
+                } else {
+                    wait_made(p, compute_left(frame));
+                }
                 compute_spent(frame, began.elapsed());
             } else {
                 let frame = crate::frame::current();
@@ -834,6 +842,26 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
 fn compute_room(frame: u64) -> bool {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
     time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+}
+
+/// What is left of [`compute_waits_most`] for `frame`.
+fn compute_left(frame: u64) -> Duration {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    compute_time_for_frame(&mut spent, frame).map_or(Duration::ZERO, |time| compute_waits_most().saturating_sub(*time))
+}
+
+/// Waits until `p` is made, at most `most`.
+fn wait_made(p: &Pending, most: Duration) {
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = most.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
@@ -2447,13 +2475,9 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
-            assert!(p.made.get().is_some());
-            return;
-        }
+        // A compute pipeline a worker has taken is waited for at most the
+        // frame's compute wait, never made a second time here: still
+        // pending, and noted for the next launch.
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
