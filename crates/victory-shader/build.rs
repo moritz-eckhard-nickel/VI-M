@@ -40,6 +40,9 @@ fn main() {
     let mut list = Vec::new();
     files(&src, &mut list);
     list.sort();
+    for path in &list {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
     let mut switches = std::collections::BTreeSet::new();
     for p in &list {
