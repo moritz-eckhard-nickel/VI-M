@@ -501,9 +501,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    let mut dlss_mode_source = None;
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
+        }
+        if k == "VICTORY_DLSS_MODE" {
+            dlss_mode_source = Some("victory-settings.txt");
         }
         if v.is_empty() {
             s.remove(k);
@@ -512,10 +516,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
-        if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
+        let k = k.trim();
+        if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
         }
-        s.insert(k.trim().to_owned(), v.trim().to_owned());
+        if k == "VICTORY_DLSS_MODE" {
+            dlss_mode_source = Some("--set");
+        }
+        s.insert(k.to_owned(), v.trim().to_owned());
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -539,12 +547,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if !off.is_empty() {
             s.insert(DLSS_NOTE.to_owned(), off.join("\n"));
         }
-    } else if s.get("VICTORY_DLSS").is_some_and(|value| value == "1")
+    } else if let Some(source) = dlss_mode_source
+        && s.get("VICTORY_DLSS").is_some_and(|value| value == "1")
         && let Some(mode) = s.get("VICTORY_DLSS_MODE").and_then(|value| victory_hle::streamline::Mode::from_name(value))
         && mode.name() != dlss
     {
         s.insert(DLSS_NOTE.to_owned(), format!(
-            "DLSS uses {} for this run. VICTORY_DLSS_MODE overrides the F1 choice ({dlss}).", mode.name(),
+            "DLSS uses {} for this run. VICTORY_DLSS_MODE from {source} overrides the F1 choice ({dlss}).", mode.name(),
         ));
     }
     (s, series_s)
@@ -1639,15 +1648,21 @@ mod tests {
     #[test]
     fn a_dlss_mode_override_is_reported_when_it_masks_the_menu_choice() {
         let mut o = options();
-        let menu = parse_menu("VICTORY_MENU_DLSS=balanced\r\n");
+        let menu = parse_menu("VICTORY_MENU_DLSS=balanced\r\nVICTORY_DLSS_MODE=performance\r\n");
         let sdk = Some(Path::new("sdk"));
-        o.more = vec!["VICTORY_DLSS_MODE=quality".to_owned()];
+        let (settings_from_file, _) = settings(&o, &menu, sdk);
+        assert_eq!(
+            settings_from_file.get(DLSS_NOTE).map(String::as_str),
+            Some("DLSS uses performance for this run. VICTORY_DLSS_MODE from victory-settings.txt overrides the F1 choice (balanced)."),
+        );
+
+        o.more = vec!["VICTORY_DLSS_MODE = quality".to_owned()];
         let (settings_with_override, _) = settings(&o, &menu, sdk);
         assert_eq!(settings_with_override["VICTORY_MENU_DLSS"], "balanced");
         assert_eq!(settings_with_override["VICTORY_DLSS_MODE"], "quality");
         assert_eq!(
             settings_with_override.get(DLSS_NOTE).map(String::as_str),
-            Some("DLSS uses quality for this run. VICTORY_DLSS_MODE overrides the F1 choice (balanced)."),
+            Some("DLSS uses quality for this run. VICTORY_DLSS_MODE from --set overrides the F1 choice (balanced)."),
         );
         assert!(!settings(&o, &menu, None).0.contains_key(DLSS_NOTE));
 
