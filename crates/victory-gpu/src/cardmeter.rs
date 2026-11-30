@@ -380,7 +380,13 @@ pub(crate) fn collect() {
                 table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
                 table.len()
             );
-            for (name, (n, us)) in table.into_iter().take(48) {
+            // `VICTORY_CARD_METER_ROWS=<n>` (48): how many of the largest are said, for
+            // summing the time of a family of programs outside (all: a large number).
+            static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let rows = *ROWS.get_or_init(|| {
+                std::env::var("VICTORY_CARD_METER_ROWS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(48)
+            });
+            for (name, (n, us)) in table.into_iter().take(rows) {
                 tracing::info!(
                     "  pipeline {:6.2} ms a frame in {:6.1} bindings ({:7.1} us each): {name}",
                     us as f64 / 1e3 / frames,
