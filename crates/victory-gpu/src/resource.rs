@@ -4410,8 +4410,17 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
-            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
+            // Unset, the texture queue's line decides (#3918, as the fork had it
+            // before round 17): 97 is above any line, so `slot_plan_for_queue`
+            // takes the line, and the low one its line less 6 %. Upstream's fixed
+            // 85 % let go of shown textures whenever the card was past it (6.0 of
+            // a 6.9 GB budget in play: ~15,000 a minute), and they read gray until
+            // they were made again.
+            let set = num("VICTORY_SLOT_EVICT_PERCENT");
+            let high = set.unwrap_or(97).clamp(50, 97);
+            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT")
+                .unwrap_or(if set.is_some() { high.saturating_sub(10) } else { high - 1 })
+                .clamp(40, high - 1);
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
         })
     })
