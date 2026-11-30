@@ -496,6 +496,17 @@ pub fn run(
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
+        // The mode DXGI reports to the title, which it makes its window from: the output's own
+        // shape, or a 64:27 picture would be presented into a 3840x2160 window and stretched.
+        if native_display::shapes() && std::env::var_os("VICTORY_DISPLAY_MODE").is_none() {
+            // SAFETY: set before the title's first thread starts.
+            unsafe {
+                std::env::set_var(
+                    "VICTORY_DISPLAY_MODE",
+                    format!("{}x{}", native_display::width(), native_display::height()),
+                );
+            }
+        }
         // The line every start says, whichever upscaler path the title takes below.
         if let Some(pool) = native_display::ui_pool() {
             println!("display        UI pool {} MiB", pool / (1 << 20));

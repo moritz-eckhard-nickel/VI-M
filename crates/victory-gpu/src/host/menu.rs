@@ -177,7 +177,12 @@ struct Item {
 
 impl Item {
     /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
+    /// The values this row offers. The display row's are the displays there are, so the row
+    /// never shows a slot with nothing in it.
     fn values(&self) -> &'static [(&'static str, &'static str)] {
+        if self.var == DISPLAY {
+            return display_values();
+        }
         if self.var == ADAPTER { adapters() } else { self.values }
     }
 }
@@ -252,7 +257,8 @@ const ITEMS: &[Item] = &[
     Item { var: ASPECT, label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("native", "NATIVE"), ("stretch", "STRETCH (FILL)")], live: false },
     // Shown only while ASPECT RATIO is NATIVE: which display's size the picture takes. The
     // numbers are the ones the start's log lists (0 is the first Windows reports).
-    Item { var: DISPLAY, label: "DISPLAY (NATIVE)", values: &[("", "AUTO"), ("0", "0"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5")], live: false },
+    // Its values are the displays there are (`display_values`).
+    Item { var: DISPLAY, label: "DISPLAY (NATIVE)", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
@@ -738,6 +744,22 @@ fn fps_line() -> Option<String> {
 
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
+/// AUTO, then one entry per display: its number (as `VICTORY_NATIVE_DISPLAY` names it) and the
+/// size it draws at. Built once, from the displays this desktop has.
+fn display_values() -> &'static [(&'static str, &'static str)] {
+    static LIST: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut list: Vec<(&'static str, &'static str)> = vec![("", "AUTO")];
+        for (index, display) in crate::displays::displays().iter().enumerate() {
+            let key: &'static str = Box::leak(index.to_string().into_boxed_str());
+            let label: &'static str =
+                Box::leak(format!("{index}: {}", display.size().to_ascii_uppercase()).into_boxed_str());
+            list.push((key, label));
+        }
+        Box::leak(list.into_boxed_slice())
+    })
+}
+
 fn index_of(item: &Item, value: &str) -> Option<usize> {
     if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
         return Some(0);
@@ -749,16 +771,6 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// and a value the launcher did not set (a start without play.ps1) as
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
-    // The display row names each display it can pick: "0: 5120x2160", and AUTO for none.
-    if item.var == DISPLAY {
-        return match value.trim().parse::<usize>() {
-            Ok(n) => match crate::displays::displays().get(n) {
-                Some(display) => format!("{n}: {}", display.size().to_ascii_uppercase()),
-                None => format!("{n}: -"),
-            },
-            Err(_) => "AUTO".to_owned(),
-        };
-    }
     match index_of(item, value) {
         Some(i) => item.values()[i].1.to_owned(),
         None if value.is_empty() => "NOT SET".to_owned(),

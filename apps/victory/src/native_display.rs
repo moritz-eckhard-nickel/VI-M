@@ -198,8 +198,10 @@ fn largest(all: &[Display]) -> Option<usize> {
 /// shape's closest display, else the largest.
 fn chosen() -> Option<(usize, Display, &'static str)> {
     let all = victory_hle::displays::displays();
-    if let Some(n) = std::env::var("VICTORY_NATIVE_DISPLAY").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        return all.get(n).map(|display| (n, *display, "named by VICTORY_NATIVE_DISPLAY"));
+    if let Some(n) = std::env::var("VICTORY_NATIVE_DISPLAY").ok().and_then(|v| v.trim().parse::<usize>().ok())
+        && let Some(display) = all.get(n)
+    {
+        return Some((n, *display, "named by VICTORY_NATIVE_DISPLAY"));
     }
     if let Aspect::Ratio(width, height) = aspect()
         && let Some(i) = closest(all, width, height)
