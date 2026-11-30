@@ -7657,9 +7657,11 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
-    }
+    crate::texback::land_batch(&list.deferred().texture_backs);
+    read_back_rows(list);
+}
+
+fn read_back_rows(list: &HostList) {
     for (buffer, at, shape) in &list.deferred().backs {
         let crate::resource::ReadbackRows { row, rows, depth, pitch, slice_pitch } = *shape;
         let stride = row.next_multiple_of(256);
@@ -9354,8 +9356,22 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    let mut tex_backs = Vec::new();
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        let host_list = flight.lists[i].host();
+                        {
+                            let mut deferred = host_list.deferred();
+                            if !deferred.texture_backs.is_empty() {
+                                tex_backs.append(&mut deferred.texture_backs);
+                            }
+                        }
+                        read_back_rows(host_list);
+                    }
+                    if !tex_backs.is_empty() {
+                        crate::texback::land_batch(&tex_backs);
+                        for back in tex_backs {
+                            back.recycle();
+                        }
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
