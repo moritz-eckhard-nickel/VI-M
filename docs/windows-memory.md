@@ -27,6 +27,16 @@ Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize
 Repeat the same load after restarting. Keep the first and second run's commit
 and GPU memory readings so the effect can be checked.
 
+For an optional live-storage report, pass `--set VICTORY_MEMORY_BREAKDOWN=1`
+to `victory play`. This is off by default and works in release builds. The
+existing once-per-second memory log adds a `memory breakdown` line with
+MiB counts for scratch, its spare subset, other list uploads, idle snapshots,
+texture staging, system-memory GPU copies and CPU mirrors. These are
+overlapping categories, not values to add together or a reconciliation of
+all process commit. File-backed mirror capacity is not private commit;
+the snapshot figure counts only capacity awaiting reuse, not snapshots held
+by a submission. The report does not change allocation or reclamation.
+
 ## Optional file-backed CPU mirrors
 
 On Windows, `VICTORY_CARD_CPU_FILE=1` backs the CPU mirrors of two-sided GPU

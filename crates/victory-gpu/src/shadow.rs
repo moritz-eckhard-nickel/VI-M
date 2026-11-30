@@ -2286,6 +2286,14 @@ pub(crate) fn trim_snapshot_pool(pressured: bool) {
     drop(gone);
 }
 
+/// Capacity of snapshots awaiting reuse, not snapshots held by a submission.
+/// The release memory diagnostic samples this once a second. These bytes
+/// are part of process commit, not an additional total to add to it.
+pub(crate) fn idle_snapshot_bytes() -> u64 {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.idle.iter().fold(0u64, |bytes, v| bytes.saturating_add(v.bytes.capacity() as u64))
+}
+
 #[cfg(test)]
 mod snapshot_pool_tests {
     use super::*;
