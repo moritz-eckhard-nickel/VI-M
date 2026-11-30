@@ -744,11 +744,7 @@ const LOG_PREFIX: &str = "victory-nvidia-play-";
 /// in the same directory without being picked up by rotation.
 fn is_play_log_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".log") else { return false };
-    let (stamp_and_pid, legacy) = if let Some(rest) = stem.strip_prefix(LOG_PREFIX) {
-        (rest, false)
-    } else if let Some(rest) = stem.strip_prefix("play-") {
-        (rest, true)
-    } else {
+    let Some(stamp_and_pid) = stem.strip_prefix(LOG_PREFIX).or_else(|| stem.strip_prefix("play-")) else {
         return false;
     };
     let mut parts = stamp_and_pid.split('-');
@@ -758,11 +754,8 @@ fn is_play_log_name(name: &str) -> bool {
     {
         return false;
     }
-    match parts.next() {
-        None => legacy,
-        Some(pid) => parts.next().is_none() && pid.bytes().all(|b| b.is_ascii_digit())
-            && pid.parse::<u32>().is_ok(),
-    }
+    parts.next().is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit()) && pid.parse::<u32>().is_ok())
+        && parts.next().is_none()
 }
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
@@ -2477,13 +2470,15 @@ VICTORY_MENU_S_RES=360
         let kept_by_user = [
             "victory-nvidia-play-20261127-042000-1-backup.log",
             "victory-nvidia-play-20261127-042000-1.log.bak",
+            "victory-nvidia-play-20261127-042000.log",
+            "play-20261127-042000.log",
             "play-notes.log",
             "play-20261127-042000-notes.log",
         ];
         for name in kept_by_user {
             std::fs::write(logs.path().join(name), "keep").unwrap();
         }
-        let legacy = logs.path().join("play-20261127-042000.log");
+        let legacy = logs.path().join("play-20261127-042000-1.log");
         std::fs::write(&legacy, "").unwrap();
         for second in 0..10 {
             let name = format!("{LOG_PREFIX}20261128-0420{second:02}-1.log");
@@ -2493,7 +2488,9 @@ VICTORY_MENU_S_RES=360
         log_file(logs.path()).unwrap();
 
         for name in kept_by_user {
-            assert_eq!(std::fs::read_to_string(logs.path().join(name)).unwrap(), "keep");
+            let contents = std::fs::read_to_string(logs.path().join(name))
+                .unwrap_or_else(|err| panic!("reading {name} after rotation: {err}"));
+            assert_eq!(contents, "keep");
         }
         assert!(!legacy.exists());
         assert!(!logs.path().join(format!("{LOG_PREFIX}20261128-042000-1.log")).exists());
