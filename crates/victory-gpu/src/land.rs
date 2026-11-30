@@ -52,7 +52,13 @@ fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        asked
+            .unwrap_or_else(|| {
+                let logical = std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4);
+                // `VICTORY_THREADS_BY_CORES=1`: a third of the physical cores, rounded up, 1 to 4.
+                crate::cores::sized("victory-land", logical, |cores| cores.div_ceil(3).clamp(1, 4))
+            })
+            .clamp(1, 16)
     })
 }
 
@@ -360,7 +366,10 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
+        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
+            // `VICTORY_THREADS_BY_CORES=1`: half the physical cores and this one, 2 to 6.
+            crate::cores::sized("victory-under", 6usize, |cores| (cores / 2 + 1).clamp(2, 6))
+        });
         Pool::new("victory-under", threads.clamp(1, 16))
     })
     .each(count, f);
@@ -375,7 +384,15 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
+                // `VICTORY_THREADS_BY_CORES=1`: half the physical cores and this one (records, 2 to 6),
+                // half of them (views, 2 to 4).
+                if records {
+                    crate::cores::sized("victory-records", 6usize, |cores| (cores / 2 + 1).clamp(2, 6))
+                } else {
+                    crate::cores::sized("victory-views", 4usize, |cores| (cores / 2).clamp(2, 4))
+                }
+            });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
@@ -505,6 +522,9 @@ fn anytime() -> bool {
 /// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
+    /// Direct landing spans `(at, len)` whose guards were opened ahead of
+    /// writing, to be noted in `LANDED` and descriptor remapping on flush.
+    direct: Vec<(usize, usize)>,
     /// Pages of 4 KiB, by number.
     pages: Vec<usize>,
     /// Per piece, from the first such page to the last: address, bytes.
@@ -516,6 +536,14 @@ pub(crate) struct Notes {
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
 unsafe impl Send for Notes {}
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        if !self.pages.is_empty() || !self.direct.is_empty() {
+            self.flush();
+        }
+    }
+}
 
 /// Whether a copy a landing went through is noted as up to date with it
 /// (`VICTORY_LAND_TAKEN=0`: it is not, and the next refresh copies the 64
@@ -545,29 +573,49 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
-        if self.pages.is_empty() {
+        if self.pages.is_empty() && self.direct.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
-        TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+        if !self.direct.is_empty() {
+            crate::watch::landed_direct(&self.direct);
+            self.direct.clear();
+        }
+        if !self.pages.is_empty() {
+            let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+            TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+            if taken() {
+                for (block, before) in blocks {
+                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                    let Some(copy) = through.next() else {
+                        continue;
+                    };
+                    if !copy.is_null() && through.all(|other| other == copy) {
+                        // SAFETY: the job holds its copies until this is done.
+                        let copy = unsafe { &*copy };
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    }
                 }
             }
+            self.pages.clear();
+            self.spans.clear();
+            self.landed.clear();
         }
-        self.pages.clear();
-        self.spans.clear();
-        self.landed.clear();
         spent(stat::NOTES, noting);
+    }
+
+    /// Flushes all jobs' notes in one combined batch after `land::each`
+    /// finishes, so `JOURNAL`, `VIEWS`, and `REMAPPED` are locked once per
+    /// landing instead of once per job across contending worker threads.
+    pub(crate) fn flush_all(all: &mut [Notes]) {
+        let mut combined = Notes::default();
+        for n in all {
+            combined.direct.append(&mut n.direct);
+            combined.pages.append(&mut n.pages);
+            combined.spans.append(&mut n.spans);
+            combined.landed.append(&mut n.landed);
+        }
+        combined.flush();
     }
 }
 
@@ -641,7 +689,8 @@ unsafe fn piece_at(
         if reads::on() {
             reads::again(from, to - from);
         }
-        crate::watch::landing(from, to - from);
+        crate::watch::landing_open_guards(from, to - from);
+        notes.direct.push((from, to - from));
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);

@@ -2101,8 +2101,9 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     // upscaling was dropped (a black picture). DLSS takes any render between the mode's
     // minimum and maximum: where the optimal size is smaller than the scene but the range
     // holds it, the mode is offered at its maximum. `VICTORY_DLSS_RANGE=0`: as before.
-    // Decided here, not cached: the same output and mode see other render sizes.
-    let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
+    // Decided here, not cached per mode: the same output and mode see other render sizes.
+    static DLSS_RANGE: OnceLock<bool> = OnceLock::new();
+    let range = *DLSS_RANGE.get_or_init(|| std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0"));
     let render = camera.render;
     let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
         let [opt, min, max] = answered(calls, mode)?;
@@ -2306,18 +2307,22 @@ pub(crate) fn before_target_draw(
     let composite = triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Relaxed);
-        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let key = std::ptr::from_ref(pipeline) as usize;
-        let mut seen = lock(&SEEN);
-        if !seen.contains(&key) && seen.len() < 24 {
-            seen.push(key);
-            tracing::info!(
-                pipeline = %pipeline.name,
-                state = %pipeline.state,
-                triangle,
-                after_the_copy_in_its_list = list.hudless() != 0,
-                "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
-            );
+        static SEEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+        if SEEN_COUNT.load(Relaxed) < 24 {
+            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+            let key = std::ptr::from_ref(pipeline) as usize;
+            let mut seen = lock(&SEEN);
+            if !seen.contains(&key) && seen.len() < 24 {
+                seen.push(key);
+                SEEN_COUNT.store(seen.len(), Relaxed);
+                tracing::info!(
+                    pipeline = %pipeline.name,
+                    state = %pipeline.state,
+                    triangle,
+                    after_the_copy_in_its_list = list.hudless() != 0,
+                    "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
+                );
+            }
         }
         return;
     }
@@ -2649,6 +2654,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     if calls.framegen_on {
         FG_ON.fetch_add(1, Relaxed);
+        let now = crate::host::now_ms().max(1);
+        // (After a gap as long as `FG_GAP_MS`, its resources may be made anew: counted from now.)
+        let gap = now.saturating_sub(FG_PRESENTED_MS.swap(now, Relaxed)) >= FG_GAP_MS;
+        if gap || FG_PRESENTING_SINCE_MS.load(Relaxed) == 0 {
+            FG_PRESENTING_SINCE_MS.store(now, Relaxed);
+        }
         // What it takes of the card's memory: before its first present and
         // some seconds of presents later.
         let presents = FG_ON_ALL.fetch_add(1, Relaxed) + 1;
@@ -2664,6 +2675,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
     } else {
         FG_OFF.fetch_add(1, Relaxed);
+        // (A pause of frame generation shorter than `FG_GAP_MS` is no break.)
+        if crate::host::now_ms().saturating_sub(FG_PRESENTED_MS.load(Relaxed)) >= FG_GAP_MS {
+            FG_PRESENTING_SINCE_MS.store(0, Relaxed);
+        }
     }
     drop(calls);
     mark(abi::PRESENT_START);
@@ -2769,6 +2784,29 @@ fn framegen_wanted() -> u32 {
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
+}
+
+/// When (`crate::host::now_ms`, from 1) the presents last began to have DLSS frame generation on
+/// without a break; 0 while they have it off.
+static FG_PRESENTING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// When the last present with DLSS frame generation on was (`crate::host::now_ms`).
+static FG_PRESENTED_MS: AtomicU64 = AtomicU64::new(0);
+/// Presents without frame generation for less than this long (a menu, a load, a present the
+/// title made without upscaling) do not break [`FG_PRESENTING_SINCE_MS`]: its resources stay
+/// made (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`), and the texture line would flap between two
+/// heights at every pause (`crate::resource::room_line`).
+const FG_GAP_MS: u64 = 10_000;
+
+/// For how long, in ms, the presents have had DLSS frame generation on without a break: `None`
+/// while it is off. Some seconds in, its own resources are made and the system counts them in
+/// the card's use (`crate::resource::room_line`).
+pub(crate) fn framegen_presenting_ms() -> Option<u64> {
+    let now = crate::host::now_ms();
+    match FG_PRESENTING_SINCE_MS.load(Relaxed) {
+        0 => None,
+        _ if now.saturating_sub(FG_PRESENTED_MS.load(Relaxed)) >= FG_GAP_MS => None,
+        since => Some(now.saturating_sub(since)),
+    }
 }
 
 /// Which frame generation provider is ready at the presenter.

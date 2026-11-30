@@ -749,6 +749,10 @@ fn main() -> Result<()> {
             if let Some(n) = jobs {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
+            // By hand: a start's settings, which the cache keys translations by.
+            if let Command::Play(defaults) = Cli::parse_from(["victory", "play"]).command {
+                play::settings_for_preload(&defaults);
+            }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;

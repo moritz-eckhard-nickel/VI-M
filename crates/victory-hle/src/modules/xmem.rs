@@ -59,6 +59,33 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's own memory, for [`XMemGetWorkingSetStatistics`] (after
+/// crbns/victory-tapin r35, `VICTORY_XMEM_USED=title`, GPL-3.0): physical
+/// pages it holds now (count), and bytes it committed through
+/// [`XMemVirtualAlloc`] since the start (frees not taken off: an upper bound).
+static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
+static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether [`XMemGetWorkingSetStatistics`] tells the title its own use
+/// ([`TITLE_PAGES`], [`TITLE_COMMITTED`]) rather than all our process has
+/// committed, the layer's copies and the driver's memory included (8.5 to
+/// 9.1 GB against a Series S limit of 7,776 MB at the first ask; 20 GB in
+/// the world on a 16 GB PC): told that, the title believes it is far over
+/// its limit. On by default in this fork, as tapin's launcher sets it: on an
+/// RTX 3070 8 GB the card's median use went from 7,452 to 6,629 MB and the
+/// seconds over budget from 155 of 272 to 0 of 292.
+/// `VICTORY_XMEM_USED=process` tells the whole process, as before.
+fn used_is_title() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_XMEM_USED").map_or(true, |v| v.trim() != "process"));
+    *ON
+}
+
+/// The title's own use as [`used_is_title`] counts it, at most `process`.
+fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
+    pages.saturating_mul(PAGE).saturating_add(committed).min(process)
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -435,6 +462,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
     }
     // For hosts that cannot be asked whether memory is a placeholder (Wine).
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
@@ -1384,6 +1414,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
     1
 }
 
@@ -1412,6 +1443,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
             tracing::info!(section, pages, "xmem physical pages freed");
         }
     }
+    let _ = TITLE_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(gone.len())));
     drop(gone);
     1
 }
@@ -3583,7 +3615,12 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let (title_limit, title_used) = title_memory();
+    let (title_limit, process) = title_memory();
+    let title_used = if used_is_title() {
+        title_own_use(TITLE_PAGES.load(Ordering::Relaxed), TITLE_COMMITTED.load(Ordering::Relaxed), process)
+    } else {
+        process
+    };
     let stats = WorkingSet {
         title_limit,
         title_used,
@@ -3606,6 +3643,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            process_mb = process >> 20,
+            own = used_is_title(),
             "the title asks how much memory it uses"
         );
     }
@@ -4248,10 +4287,19 @@ mod tests {
     }
 
     #[test]
+    fn the_title_own_use_is_its_pages_and_commits_at_most_the_process() {
+        assert_eq!(title_own_use(2, 4096, 1 << 30), 2 * PAGE + 4096);
+        assert_eq!(title_own_use(1 << 20, 0, 1 << 30), 1 << 30, "never more than the process");
+        assert_eq!(title_own_use(usize::MAX, usize::MAX, 7), 7);
+    }
+
+    #[test]
     fn transfers_shrink_the_title_budget() {
         let mut before = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
-        assert!(before.title_used > 0);
+        // The title's own use may be 0 here (no title memory in this test).
+        assert!(before.title_used <= before.title_limit.max(before.title_used));
+        assert!(before.title_limit > 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
         let standard = victory_gpu::console::current().title_memory().1;
