@@ -1387,6 +1387,12 @@ fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'stat
     }
 }
 
+/// The presenter made a window because the title's window was not available.
+pub(crate) fn close_fallback_window() {
+    super::gameinput::on_window_unfocused(std::ptr::null_mut());
+    end_title("fallback window closed", Box::new(|| {}));
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
