@@ -1361,14 +1361,33 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // A `Once`, not a flag: a second caller (another thread that saw the
+    // loss, about to end the run) waits until the first has said it all.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+    SAID.call_once(|| {
+        // The device's own data first: the context below takes locks.
+        if dred_any() {
+            // SAFETY: a plain query.
+            if let Some(Err(e)) = host().map(|h| unsafe { h.device.GetDeviceRemovedReason() }) {
+                tracing::error!("device removed: {e}");
+            }
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
+        tracing::error!("when the host device went: {}", removal_context());
+    });
+}
+
+/// For a call that failed with `error` and does not end the run: if the
+/// device is gone (`DXGI_ERROR_DEVICE_REMOVED`, `_HUNG`, `_RESET`), says what
+/// the device-removed data holds, once ([`log_removal_context`]). The first
+/// call to see the loss may be a resource that could not be made, not a wait.
+pub(crate) fn removed_seen(error: &windows::core::Error) {
+    if dred_any() && matches!(error.code().0 as u32, 0x887A_0005..=0x887A_0007) {
+        log_removal_context();
     }
 }
 
@@ -9810,7 +9829,10 @@ impl Host {
                             stood(waiting);
                             working(true);
                         }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                        Err(e) => {
+                            removed_seen(&e);
+                            tracing::warn!(error = %e, "submissions sent ahead not waited for");
+                        }
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -10506,7 +10528,10 @@ impl Host {
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => {
+                        removed_seen(&e);
+                        tracing::warn!(error = %e, "host submission not waited for");
+                    }
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -10993,7 +11018,8 @@ impl HostList {
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if let Err(e) = back.Map(0, Some(&range), Some(&mut data)) {
+                removed_seen(&e);
                 return Vec::new();
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
@@ -11028,7 +11054,8 @@ impl HostList {
         // SAFETY: a read-back buffer the finished list resolved into; the
         // card writes it again only after the next close.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if let Err(e) = back.Map(0, Some(&range), Some(&mut data)) {
+                removed_seen(&e);
                 return;
             }
             let mapped = std::slice::from_raw_parts_mut(data.cast::<u64>(), count + 1);
@@ -14227,7 +14254,10 @@ impl Batch {
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
-        let sifted = many && flush_sift();
+        // An asking kept for the whole submission already covers these
+        // copies. In that case the parallel update can do the no-op checks
+        // itself, without waking the workers a second time to sift.
+        let sifted = many && flush_sift() && (!kept || !wide_refresh());
         if sifted {
             let started = std::time::Instant::now();
             sift_in_place(&mut self.refreshes, &self.ahead_snap, &mut self.sift_keep);
@@ -14782,6 +14812,7 @@ impl Host {
                 buffer
             }
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -17363,6 +17394,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
@@ -17452,6 +17484,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
             }
@@ -17535,6 +17568,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }
@@ -18347,6 +18381,55 @@ mod refresh_tests {
         crate::watch::ask_once_end();
         mark(4);
         times
+    }
+
+    /// Time write-watched CPU refreshes on the host's submission path. The
+    /// wide case has 512 candidates per flush, of which one in eight changes.
+    /// The small case exercises the serial filter as a control.
+    #[test]
+    #[ignore = "benchmark; run in its own process"]
+    fn write_watched_submission_throughput() {
+        const SPANS: usize = 4096;
+        const WARM: usize = 8;
+        const SAMPLES: usize = 64;
+        let source = title(SPANS * PAGE, false);
+        let copy = memory(SPANS * PAGE);
+        assert!(!copy.is_null());
+        let ranges: Vec<_> = (0..SPANS)
+            .map(|i| {
+                let start = source + i * PAGE;
+                // SAFETY: this lies in the test's own host copy.
+                let data = unsafe { copy.add(i * PAGE) };
+                (Shadow::unbacked(start as u64, data, PAGE as u64, false), start, PAGE)
+            })
+            .collect();
+
+        for (label, flushes) in [("wide", 8), ("small", 64)] {
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for round in 0..WARM + SAMPLES {
+                for (_, at, _) in ranges.iter().skip(round % 8).step_by(8) {
+                    // SAFETY: the test owns these bytes and all refresh workers
+                    // from the preceding submission have finished.
+                    unsafe { (*at as *mut u8).write_volatile((round + 1) as u8) };
+                }
+                let began = std::time::Instant::now();
+                submission(&ranges, flushes);
+                let took = began.elapsed().as_secs_f64() * 1000.0;
+                if round >= WARM {
+                    samples.push(took);
+                }
+                for (i, &(_, at, _)) in ranges.iter().enumerate() {
+                    // SAFETY: both allocations are live and no worker is writing.
+                    unsafe { assert_eq!(copy.add(i * PAGE).read_volatile(), (at as *const u8).read_volatile()) };
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{label}: {SPANS} spans, {flushes} flushes, {SAMPLES} submissions, median {:.3} ms, p95 {:.3} ms",
+                samples[SAMPLES / 2],
+                samples[(SAMPLES * 95).div_ceil(100) - 1]
+            );
+        }
     }
 
     /// Whatever is written where, by the title or by us, and whichever

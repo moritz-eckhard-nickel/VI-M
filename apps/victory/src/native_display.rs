@@ -4,7 +4,11 @@
 //! (`VICTORY_NATIVE_1440P=1`, or `VICTORY_RENDER_1080P=1` for a 1920x1080
 //! scene scaled to 1440p), the title's own settings get what Series S's
 //! preset gives them, with a 2560x1440 output, and the UI memory pool and the
-//! temporal scene scale are patched before the image is mapped. The SDR
+//! temporal scene scale are patched before the image is mapped.
+//!
+//! The output's shape comes from F1's ASPECT RATIO row ([`size`]): 21:9 and
+//! 32:9 make the title draw that shape (its own scene and output, so the world
+//! is wider rather than stretched), and NATIVE uses the display's own size. The SDR
 //! display mode stays at stock 3840x2160, as Series S keeps it. The title then
 //! makes a 1440p output, lays its UI and pause map out on the 3840x2160 size
 //! they are authored for, scales them onto the 2560x1440 targets, and runs no
@@ -22,6 +26,7 @@
 //! against the stock bytes first: another build is refused, not patched.
 
 use anyhow::{Context, Result, ensure};
+use victory_hle::displays::Display;
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 use victory_hle::streamline::Mode;
 use victory_loader::PreparedImage;
@@ -41,24 +46,78 @@ fn allow_modded() -> bool {
 }
 
 /// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
-/// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
-/// monitor: 2560x1440 on a 16:9 one (as before), and on a wider one with
-/// at least 1440 lines 1440 lines with the width of that shape, so the title
-/// draws a picture of the monitor's shape and nothing is stretched or boxed:
-/// 3440x1440 on 21:9, 5120x1440 on 32:9. Any other monitor (fewer lines,
-/// or taller than 16:9) gets 2560x1440 (see [`for_monitor`]).
+/// 720..=4320, multiples of 8); otherwise F1's ASPECT RATIO decides:
+///
+/// | `VICTORY_ASPECT_RATIO` | output |
+/// |---|---|
+/// | `16:9` | 2560x1440, as before |
+/// | `21:9` / `32:9` | that shape at 1440 lines (3360x1440, 5120x1440) |
+/// | `native` | the display's own resolution (`VICTORY_NATIVE_DISPLAY=<n>`, else the primary one) |
+/// | unset, `stretch`, `16:10`, `4:3` | the shape of the main monitor, as before |
+///
+/// A shape whose width at 1440 lines would be under 2560 (16:10, 4:3) keeps the monitor's
+/// size: the title's UI targets are sized for 2560x1440, and a narrower output leaves more
+/// than its pool allows (the assert at `0x247AF2D`).
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(|v| {
-            let (w, h) = v.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        });
-        match asked {
-            Some(size) if usable(size) => size,
-            _ => monitor_size().map_or(DEFAULT, for_monitor),
+        if let Some(size) = asked_size() {
+            return size;
+        }
+        match aspect() {
+            Aspect::Ratio(width, height) => shaped(width, height).unwrap_or(DEFAULT),
+            Aspect::Native => display_size().filter(|&s| enough(s)).unwrap_or(DEFAULT),
+            Aspect::Monitor => monitor_size().map_or(DEFAULT, for_monitor),
         }
     })
+}
+
+/// Whether the aspect row names a shape the game has to draw itself: the ones [`prepare`]
+/// writes an output size for. `16:9`, `stretch`, `16:10` and `4:3` leave the picture alone.
+pub(super) fn shapes() -> bool {
+    matches!(aspect(), Aspect::Ratio(21, 9) | Aspect::Ratio(32, 9) | Aspect::Native)
+}
+
+/// What `VICTORY_ASPECT_RATIO` names. `Monitor` keeps the old behaviour (the main monitor's shape).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Aspect {
+    Monitor,
+    Ratio(u32, u32),
+    Native,
+}
+
+fn aspect() -> Aspect {
+    match std::env::var("VICTORY_ASPECT_RATIO").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "21:9" => Aspect::Ratio(21, 9),
+        "32:9" => Aspect::Ratio(32, 9),
+        "native" => Aspect::Native,
+        "16:9" => Aspect::Ratio(16, 9),
+        _ => Aspect::Monitor,
+    }
+}
+
+fn asked_size() -> Option<(u32, u32)> {
+    let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(|v| {
+        let (w, h) = v.trim().split_once(['x', 'X'])?;
+        Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+    });
+    asked.filter(|&size| usable(size))
+}
+
+/// `width`:`height` at 1440 lines (or the monitor's height, whichever is smaller), rounded
+/// down to a multiple of 8. `None` when that is under 2560 wide: the UI targets are 2560x1440.
+fn shaped(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let size = (width_at(DEFAULT.1, width, height), DEFAULT.1);
+    enough(size).then_some(size)
+}
+
+/// `lines` lines of a `source_w` x `source_h` shape's width, rounded down to a multiple of 8:
+/// the title's sizes are, and a half-pixel column would be a size it does not take.
+fn width_at(lines: u32, source_w: u32, source_h: u32) -> u32 {
+    (u64::from(lines) * u64::from(source_w) / u64::from(source_h)) as u32 / 8 * 8
 }
 
 /// The output size before this was settable, and still the one for 16:9.
@@ -66,6 +125,13 @@ const DEFAULT: (u32, u32) = (2560, 1440);
 
 fn usable((w, h): (u32, u32)) -> bool {
     (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0
+}
+
+/// Whether a display's own size is one the title's UI targets (2560x1440) and pool are known to
+/// take: at least that size, a multiple of 8, within the display profile's range. Anything else
+/// (a 1920x1080 or 4:3 display, say) draws the 16:9 default instead.
+fn enough((w, h): (u32, u32)) -> bool {
+    usable((w, h)) && w >= 2560 && h >= 1440
 }
 
 /// The output size for a monitor of `w` by `h` pixels (see [`size`]).
@@ -87,17 +153,114 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
         return DEFAULT;
     }
     let height = h.min(DEFAULT.1) / 8 * 8;
-    let width = (u64::from(height) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
+    let width = width_at(height, w, h);
     let size = (width.min(7680), height);
     if usable(size) { size } else { DEFAULT }
 }
 
+
 /// The main monitor's size in pixels.
+/// The display the output's shape is closest to, within 3%: 21:9 and 32:9 ask for one, and a
+/// monitor of that shape is the one meant.
+fn closest(all: &[Display], width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut best: Option<(usize, i64)> = None;
+    for (i, display) in all.iter().enumerate() {
+        let (w, h) = (i64::from(display.rect[2]), i64::from(display.rect[3]));
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        // |w/h - width/height| in hundredths of a percent: 300 is the 3% allowed.
+        let error =
+            (w * i64::from(height) - h * i64::from(width)).abs() * 10_000 / (h * i64::from(width)).max(1);
+        if error > 300 {
+            continue;
+        }
+        if best.is_none_or(|(_, e)| error < e) {
+            best = Some((i, error));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// The display with the most pixels (the primary one on a tie): the biggest picture the game can
+/// draw is the one meant by NATIVE when no shape asks for another.
+fn largest(all: &[Display]) -> Option<usize> {
+    all.iter()
+        .enumerate()
+        .max_by_key(|(_, display)| (display.pixels(), display.primary))
+        .map(|(i, _)| i)
+}
+
+/// The display the output and the window go on: `VICTORY_NATIVE_DISPLAY=<n>` names one, else the
+/// shape's closest display, else the largest.
+fn chosen() -> Option<(usize, Display, &'static str)> {
+    let all = victory_hle::displays::displays();
+    if let Some(n) = std::env::var("VICTORY_NATIVE_DISPLAY").ok().and_then(|v| v.trim().parse::<usize>().ok())
+        && let Some(display) = all.get(n)
+    {
+        return Some((n, *display, "named by VICTORY_NATIVE_DISPLAY"));
+    }
+    if let Aspect::Ratio(width, height) = aspect()
+        && let Some(i) = closest(all, width, height)
+    {
+        return Some((i, all[i], "the display closest to that shape"));
+    }
+    let i = largest(all)?;
+    Some((i, all[i], "the largest display"))
+}
+
+/// The display's own resolution for `VICTORY_ASPECT_RATIO=native` (and the shape rows' output).
+///
+/// A display bigger than the console's own 3840x2160 is taken at that size, keeping its shape:
+/// the title's own UI arrays are sized for the console (its capacity check breaks at
+/// `0x2473E88` with a 5120x2160 output), so a 5120x2160 one draws 3840x1616 instead. A display
+/// whose shape at that size would be shorter than 1440 lines is taken as it is.
+fn display_size() -> Option<(u32, u32)> {
+    let (_, display, _) = chosen()?;
+    let (width, height) = (display.width(), display.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    const CONSOLE_WIDTH: u32 = 3840;
+    const CONSOLE_HEIGHT: u32 = 2160;
+    if width <= CONSOLE_WIDTH && height <= CONSOLE_HEIGHT {
+        return Some((width, height));
+    }
+    // Which side runs out first, in whole numbers: the shape is kept, the size is not.
+    let width_limited = u64::from(width) * u64::from(CONSOLE_HEIGHT) >= u64::from(height) * u64::from(CONSOLE_WIDTH);
+    // Width limited: the shape's height at that width (`width_at` takes the lines of the other
+    // side, which is the width here). Height limited: the shape's width at that height.
+    let fitted = if width_limited {
+        (CONSOLE_WIDTH, width_at(CONSOLE_WIDTH, height, width))
+    } else {
+        (width_at(CONSOLE_HEIGHT, width, height), CONSOLE_HEIGHT)
+    };
+    // Below 1440 lines the title has no picture to lay its UI out on: keep the display's own.
+    Some(if fitted.1 < DEFAULT.1 { (width, height) } else { fitted })
+}
+
+/// Where `victory run` puts the title's window so that the picture lands on the display its size
+/// was taken from: `(left, top, width, height)`.
+pub(super) fn window_on() -> Option<[i32; 4]> {
+    chosen().map(|(_, display, _)| display.rect)
+}
+
+/// `(index, used, display, why)` of that display, for the start's line: `used` is the size the
+/// output takes, which is the display's own unless the console draws smaller (see [`display_size`]).
+pub(super) fn display_note() -> Option<(usize, (u32, u32), (u32, u32), &'static str)> {
+    let (index, display, why) = chosen()?;
+    let used = display_size()?;
+    Some((index, used, (display.width(), display.height()), why))
+}
+
 #[cfg(windows)]
 fn monitor_size() -> Option<(u32, u32)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    // SAFETY: plain queries. (The process is not DPI aware yet, so a scaled
-    // desktop reports its scaled size; the shape is what counts here.)
+    // SAFETY: plain queries. Per-monitor DPI awareness is asked for before the title starts,
+    // so these are physical pixels; only the shape is used here.
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
 }
@@ -121,6 +284,11 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
 /// `cmovne` on the title's Series S check).
 const UI_POOL: u32 = 0x0247_ad4a;
+/// The pool size `prepare` wrote, for the start's line.
+static POOL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// `jbe` past the `int3` that refuses a pool with more than 0x1FFFFF of it left over: ours is
+/// sized for the output's shape, so the title's own figure does not apply.
+const UI_POOL_ASSERT: u32 = 0x0247_af2b;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -168,6 +336,37 @@ fn settings_copy_bytes() -> Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
+/// The UI pool's size in bytes: two legacy surfaces and two of the output's, or
+/// `VICTORY_UI_POOL_MB`'s megabytes when it is set.
+fn pool_size() -> Result<u32> {
+    if let Ok(mb) = std::env::var("VICTORY_UI_POOL_MB")
+        && let Ok(mb) = mb.trim().parse::<u64>()
+        && mb > 0
+    {
+        let bytes = mb * (1 << 20);
+        let _ = POOL.set(bytes);
+        return Ok(u32::try_from(bytes)?);
+    }
+    let bytes = pool_bytes(width(), height())?;
+    let _ = POOL.set(bytes);
+    Ok(u32::try_from(bytes)?)
+}
+
+/// Two legacy surfaces and two of the output's, with 32 MiB to spare (the title's own check for
+/// a pool that is too tightly matched is skipped), rounded up to 2 MiB.
+fn pool_bytes(width: u32, height: u32) -> Result<u64> {
+    let targets = (width.max(DEFAULT.0), height.max(DEFAULT.1));
+    Ok((ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2
+        + ui_surface_bytes(targets.0, targets.1)? * 2
+        + 32 * (1 << 20))
+    .next_multiple_of(2 << 20))
+}
+
+/// The size `prepare` asked for, in bytes, for the start's line.
+pub(super) fn ui_pool() -> Option<u64> {
+    POOL.get().copied()
+}
+
 /// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
 fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     let texture = Texture::new(&TextureDesc {
@@ -192,26 +391,35 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
         "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
 
-    // The SDR mode stays at stock 3840x2160: the pause map's targets and the
-    // title's screen size follow the layout size, which stays 4K as on
-    // Series S. Only checked here.
-    ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    // The SDR mode is what the title makes its window and its screen size from. Stock is
+    // 3840x2160 and stays that at 16:9, as on Series S (the pause map's targets and the title's
+    // screen size follow the layout size, which stays 4K). While ASPECT RATIO names a shape the
+    // mode takes the output's: a 64:27 picture in a 3840x2160 window was presented stretched,
+    // and Alt+Enter showed it 16:9.
+    let mode = field::<16>(image, SDR_MODE)?;
+    ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    if shapes() {
+        let (width, height) = (width(), height());
+        mode[0..4].copy_from_slice(&width.to_le_bytes());
+        mode[4..8].copy_from_slice(&height.to_le_bytes());
+    }
 
-    // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
-    // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
-    // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
-    // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    // With the legacy UI flag set, the UI setup makes two legacy UI surfaces and two UI targets
+    // in one pool, and asserts that no more than 0x1FFFFF of it is left over (`0x247AF25`, the
+    // `int3` at `0x247AF2D`). The stock Series X 64 MiB had no room for the legacy surfaces (the
+    // title's allocator asserted, `int3` at `0x56A2AFD`). The targets are as wide as the output,
+    // so a 21:9 or NATIVE output needs that much more: 2 x 3840x2160 legacy surfaces plus 2 x
+    // the output's, rounded up to 2 MiB. The title's own tightness check is skipped (the 76 01
+    // before that int3 becomes EB 01), because the pool is now sized for a display the title
+    // itself did not compute it for. `VICTORY_UI_POOL_MB=<n>` asks for another size while
+    // working out one that does not start.
+    let pool_size = pool_size()?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
+    let leftover = field::<2>(image, UI_POOL_ASSERT)?;
+    ensure!(*leftover == [0x76, 0x01], "unexpected UI pool assert");
+    *leftover = [0xeb, 0x01];
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
     // legacy UI size 3840x2160), with a 2560x1440 output, written into the
@@ -227,8 +435,16 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width(), height()) };
-    *scale = (render_width as f32 / width() as f32).to_le_bytes();
+    // The scene keeps to 1440 lines whatever the output asks for: a native or ultrawide output
+    // would otherwise ask the title for a 5K scene. `render_1080p` is a 16:9 choice — at another
+    // shape it would stretch the scene — so the output's shape wins there.
+    let (out_width, out_height) = (width(), height());
+    let lines = out_height.min(DEFAULT.1);
+    let shaped_width = width_at(lines, out_width, out_height);
+    let sixteen_nine = u64::from(out_width) * 9 == u64::from(out_height) * 16;
+    let (render_width, render_height) =
+        if render_1080p && sixteen_nine { (1920, 1080) } else { (shaped_width, lines) };
+    *scale = (render_width as f32 / out_width as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
     Ok((render_width, render_height))
@@ -293,9 +509,14 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     ensure!(same(&field::<8>(image, SCALED_LOAD)?[..], STOCK_SCALED_LOAD), "unexpected upscaler scaled load");
     ensure!(*field::<4>(image, UPSCALER_SCALE)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected upscaler scale");
     let temporal = f32::from_le_bytes(*field::<4>(image, TEMPORAL_SCALE)?);
+    // The scales this build's `prepare` writes: the scene's width over the output's, or
+    // 1920/output for the 1080p scene. Stock 2/3 stays for an image it was not asked about.
+    let (out_width, out_height) = (width(), height());
+    let shaped = width_at(out_height.min(DEFAULT.1), out_width, out_height) as f32 / out_width as f32;
+    let small = 1920.0 / out_width as f32;
     ensure!(
-        temporal == 2.0 / 3.0 || temporal == 1.0,
-        "unexpected temporal scene scale {temporal} (stock 2/3, or 1 with the 1440p output)"
+        temporal == shaped || temporal == small || temporal == 2.0 / 3.0,
+        "unexpected temporal scene scale {temporal}: this build writes {shaped}, or {small} for the 1080p scene"
     );
     // Renderer 7 every time it is asked (the console check has run).
     *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
@@ -343,6 +564,52 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ASPECT RATIO row's shapes, at 1440 lines: the scene and the picture keep that shape,
+    /// so the world is wider rather than stretched. Narrower shapes keep the monitor's size (the
+    /// UI targets are 2560x1440), and a display is taken as NATIVE's size only when it fits them.
+    fn screen(rect: [i32; 4], primary: bool) -> Display {
+        Display { rect, primary }
+    }
+
+    #[test]
+    fn the_display_follows_the_requested_shape_else_the_largest() {
+        let screens = [screen([0, 0, 2560, 1440], true), screen([2560, -707, 5120, 2160], false)];
+        // 21:9 is within 3% of the 64:27 one, and nothing else.
+        assert_eq!(closest(&screens, 21, 9), Some(1));
+        assert_eq!(closest(&screens, 16, 9), Some(0));
+        assert_eq!(closest(&screens, 32, 9), None);
+        assert_eq!(largest(&screens), Some(1));
+        // The primary wins a tie.
+        let same = [screen([0, 0, 2560, 1440], false), screen([2560, 0, 2560, 1440], true)];
+        assert_eq!(largest(&same), Some(1));
+    }
+
+    #[test]
+    fn the_ui_pool_grows_with_the_output() {
+        let small = pool_bytes(2560, 1440).expect("a 16:9 pool");
+        let wide = pool_bytes(5120, 2160).expect("a 5K pool");
+        assert!(wide > small, "a 5K output needs more UI room: {small} then {wide}");
+        for bytes in [small, wide] {
+            assert_eq!(bytes % (2 << 20), 0, "{bytes} is rounded to 2 MiB");
+        }
+    }
+
+    #[test]
+    fn the_aspect_row_names_the_output_size() {
+        assert_eq!(shaped(16, 9), Some((2560, 1440)));
+        assert_eq!(shaped(21, 9), Some((3360, 1440)));
+        assert_eq!(shaped(32, 9), Some((5120, 1440)));
+        assert_eq!(shaped(16, 10), None);
+        assert_eq!(shaped(4, 3), None);
+        assert_eq!(shaped(0, 9), None);
+        assert!(enough((5120, 2160)));
+        assert!(enough((2560, 1440)));
+        assert!(enough((3840, 1600)));
+        assert!(!enough((2560, 1200)));
+        assert!(!enough((1920, 1080)));
+        assert!(!enough((3440, 1439)));
+    }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p
@@ -459,3 +726,6 @@ mod tests {
         assert!(prepare_native_scene(&mut image).is_err());
     }
 }
+
+
+

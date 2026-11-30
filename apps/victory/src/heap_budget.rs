@@ -35,7 +35,7 @@
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
-use super::native_1440p::{RETAIL_BUILD, same};
+use super::native_display::{RETAIL_BUILD, same};
 
 /// The Series X's table: its total, then nine heap sizes.
 const SERIES_X_TABLE: u32 = 0x0618_6250 + 0x50;
