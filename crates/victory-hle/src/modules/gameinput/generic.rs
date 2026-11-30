@@ -10,9 +10,18 @@
 //! PlayStation look-alike one was checked on a DragonRise "PC Controller",
 //! 0079:0126, the others follow those pads' usual numbering), and
 //! `VICTORY_PAD_BUTTONS` sets one of its own; `victory pads` shows the
-//! numbers a pad sends. These pads do not rumble (they have no common way
-//! to). A scan thread looks for new pads every [`SCAN`]; each pad has a
-//! reader thread that keeps its latest state until the pad goes away.
+//! numbers a pad sends. These pads have no common way to rumble; the ones
+//! whose way is known ([`rumbles`]: Logitech's RumblePad 2 and Cordless
+//! RumblePad 2, which the F510 and F710 are in DirectInput mode) get a
+//! writer thread that sends the title's motor speeds as output reports
+//! ([`rumble_report`]). A scan thread looks for new pads every [`SCAN`];
+//! each pad has a reader thread that keeps its latest state until the pad
+//! goes away.
+//!
+//! Rumble: checked on a RumblePad 2 (046D:C218, USB, Windows 11's own HID
+//! driver, no Logitech software): the 8-byte write goes out and both
+//! motors run; 0xF3 stops them. The Cordless RumblePad 2 (046D:C219)
+//! takes the same report under Linux's driver and was not tried here.
 //!
 //! After FrancescoGelosoEterea/VIscosity, commit d8db7a0
 //! (`gameinput/hid.rs`), GPL-3.0 like this crate: the axes' assignment and
@@ -391,13 +400,55 @@ fn line(shape: &Shape, raw: &Raw, pad: &PadState) -> String {
     )
 }
 
+/// The pads whose rumble is known: Logitech's RumblePad 2 (046D:C218,
+/// also what the F510 is in DirectInput mode) and Cordless RumblePad 2
+/// (046D:C219, also the F710 in DirectInput mode). They take a 7-byte
+/// output report with no report id, the motors' speeds at bytes 2 and 4,
+/// as Linux's `hid-lg2ff.c` (Anssi Hannula, 2008) sends it.
+fn rumbles(vendor: u16, product: u16) -> bool {
+    vendor == 0x046D && matches!(product, 0xC218 | 0xC219)
+}
+
+/// The motors' speeds as these pads take them, a byte each: `low` the
+/// left, heavy motor (XInput's left), `high` the right, light one.
+fn speeds(low: u16, high: u16) -> (u8, u8) {
+    ((low >> 8) as u8, (high >> 8) as u8)
+}
+
+/// The output report that runs a Logitech pad's motors at these speeds
+/// ([`speeds`]), as long as the device's longest output report
+/// (`length`, 8 here: Windows puts the report id 0 first). 0x51 runs the
+/// motors, light one at byte 2 and heavy one at byte 4 of the report; 0xF3
+/// stops them (`hid-lg2ff.c`, `play_effect`). `None` for a pad whose rumble
+/// is not known, or one without room for the report.
+pub(super) fn rumble_report(
+    vendor: u16,
+    product: u16,
+    length: usize,
+    (heavy, light): (u8, u8),
+) -> Option<Vec<u8>> {
+    if !rumbles(vendor, product) || length < 8 {
+        return None;
+    }
+    let mut r = vec![0u8; length];
+    // r[0] is the report id: this report has none, which Windows writes as 0.
+    if heavy == 0 && light == 0 {
+        r[1] = 0xF3;
+    } else {
+        r[1] = 0x51;
+        r[3] = light;
+        r[5] = heavy;
+    }
+    Some(r)
+}
+
 #[cfg(windows)]
-pub(super) use host::{monitor, pads};
+pub(super) use host::{monitor, pads, rumble, stop_rumble};
 
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{LazyLock, Mutex, PoisonError};
+    use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
@@ -406,15 +457,17 @@ mod host {
         HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input, HidP_MaxUsageListLength,
         PHIDP_PREPARSED_DATA,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
     };
 
     use super::super::playstation::{Sony, hid_paths};
     use super::{
         AXES, AXIS_NAMES, BUTTON_PAGE, GENERIC_DESKTOP, ID, Layout, PAD_USAGES, PadState, Range,
-        Raw, Shape, USAGE_HAT, USAGE_X, layout, line, off_centre, state,
+        Raw, Shape, USAGE_HAT, USAGE_X, layout, line, off_centre, rumble_report, speeds, state,
     };
 
     /// How often to look for newly connected pads.
@@ -432,6 +485,9 @@ mod host {
         raw: Raw,
         /// `None` until the first report.
         state: Option<PadState>,
+        /// The motor speeds the title asked for last ([`speeds`]); only a
+        /// pad with a writer ([`Writer`]) sends them.
+        rumble: (u8, u8),
     }
 
     /// The open pads, in the order they were found.
@@ -447,6 +503,36 @@ mod host {
 
     fn others() -> std::sync::MutexGuard<'static, Vec<Vec<u16>>> {
         OTHERS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the rumble writers when a speed changed or a pad went away.
+    static RUMBLE: Condvar = Condvar::new();
+
+    /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
+    /// these speeds (`low` the left, heavy motor); its writer sends them.
+    /// A pad without one, or one that went away, is ignored.
+    pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
+        let wanted = speeds(low, high);
+        let mut pads = lock();
+        if let Some(pad) = pads.iter_mut().find(|pad| pad.id == id)
+            && pad.rumble != wanted
+        {
+            pad.rumble = wanted;
+            RUMBLE.notify_all();
+        }
+    }
+
+    /// Asks every open pad to stop its motors (the game is ending: these
+    /// pads keep running until told to stop). `true` when one was running;
+    /// its writer sends the stop within a few milliseconds.
+    pub(in super::super) fn stop_rumble() -> bool {
+        let mut pads = lock();
+        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        for pad in pads.iter_mut() {
+            pad.rumble = (0, 0);
+        }
+        RUMBLE.notify_all();
+        any
     }
 
     /// The open pads' latest states with their connection ids, oldest
@@ -637,6 +723,8 @@ mod host {
             vendor: u16,
             product: u16,
             input: usize,
+            /// The longest output report, 0 when it declares none.
+            output: usize,
             shape: Shape,
         },
     }
@@ -699,6 +787,7 @@ mod host {
             vendor,
             product,
             input: usize::from(caps.InputReportByteLength),
+            output: usize::from(caps.OutputReportByteLength),
             shape,
         }
     }
@@ -721,6 +810,8 @@ mod host {
             }
             present
         });
+        // Its writer, if it has one, ends.
+        RUMBLE.notify_all();
         for path in paths {
             // XInput's own devices (`IG_` in the path) are XInput's.
             let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
@@ -730,7 +821,7 @@ mod host {
             {
                 continue;
             }
-            let (handle, parser, name, vendor, product, input, shape) = match look(&path) {
+            let (handle, parser, name, vendor, product, input, output, shape) = match look(&path) {
                 Found::Other => {
                     others().push(path);
                     continue;
@@ -743,13 +834,15 @@ mod host {
                     vendor,
                     product,
                     input,
+                    output,
                     shape,
-                } => (handle, parser, name, vendor, product, input, shape),
+                } => (handle, parser, name, vendor, product, input, output, shape),
             };
             let layout = layout(vendor);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let id = ID | NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let buttons = parser.buttons(BUTTON_PAGE);
+            let rumbles = rumble_report(vendor, product, output, (0, 0)).is_some();
             tracing::info!(
                 path = %lower,
                 name = %name,
@@ -757,6 +850,7 @@ mod host {
                 values = %shape.describe(),
                 buttons,
                 layout = %layout.text(),
+                rumbles,
                 "generic pad connected (VICTORY_PAD_BUTTONS sets another layout; `victory pads` shows its buttons)"
             );
             lock().push(Pad {
@@ -768,6 +862,7 @@ mod host {
                 layout,
                 raw: Raw::default(),
                 state: None,
+                rumble: (0, 0),
             });
             let reader = Reader {
                 id,
@@ -783,6 +878,81 @@ mod host {
             {
                 lock().retain(|pad| pad.id != id);
                 tracing::warn!(%error, "could not start a generic pad reader");
+                continue;
+            }
+            if rumbles {
+                let writer = Writer {
+                    id,
+                    path: path.clone(),
+                    vendor,
+                    product,
+                    output,
+                };
+                if let Err(error) = std::thread::Builder::new()
+                    .name("generic pad rumble".into())
+                    .spawn(move || writer.run())
+                {
+                    tracing::warn!(%error, "generic pad: no rumble, its writer could not start");
+                }
+            }
+        }
+    }
+
+    /// What a rumble writer needs to know about its pad.
+    struct Writer {
+        id: u64,
+        path: Vec<u16>,
+        vendor: u16,
+        product: u16,
+        output: usize,
+    }
+
+    impl Writer {
+        /// Sends the speeds the title asks for, each change once, until the
+        /// pad goes away. A handle of its own, written to synchronously:
+        /// the reader's waits in its read, and a slow write holds up only
+        /// this thread. Stops the motors first (a pad keeps the last speeds
+        /// it was sent, even from an earlier run).
+        fn run(self) {
+            let Some(handle) = Handle::open(&self.path, GENERIC_WRITE) else {
+                tracing::warn!("generic pad: no rumble, it could not be opened for writing");
+                return;
+            };
+            let mut sent = None;
+            let mut warned = false;
+            loop {
+                let wanted = {
+                    let mut pads = lock();
+                    loop {
+                        let Some(pad) = pads.iter().find(|pad| pad.id == self.id) else {
+                            return;
+                        };
+                        if sent != Some(pad.rumble) {
+                            break pad.rumble;
+                        }
+                        pads = RUMBLE.wait(pads).unwrap_or_else(PoisonError::into_inner);
+                    }
+                };
+                let Some(report) = rumble_report(self.vendor, self.product, self.output, wanted)
+                else {
+                    return;
+                };
+                let mut put = 0;
+                // SAFETY: a report as long as we say; a synchronous write.
+                let ok = unsafe {
+                    WriteFile(
+                        handle.0,
+                        report.as_ptr(),
+                        report.len() as u32,
+                        &mut put,
+                        std::ptr::null_mut(),
+                    )
+                } != 0;
+                if !ok && !warned {
+                    warned = true;
+                    tracing::warn!("generic pad: a rumble report did not go out");
+                }
+                sent = Some(wanted);
             }
         }
     }
@@ -1160,5 +1330,47 @@ mod tests {
         let text = line(&shape, &raw, &pad);
         assert!(text.starts_with("buttons [3], X +0.00"), "{text}");
         assert!(text.contains("->  A  ("), "{text}");
+    }
+
+    #[test]
+    fn logitech_rumble_reports_put_the_motors_where_hid_lg2ff_does() {
+        let (heavy, light) = speeds(0xFF00, 0x8000);
+        assert_eq!((heavy, light), (0xFF, 0x80));
+        let r = rumble_report(0x046D, 0xC218, 8, (heavy, light)).unwrap();
+        assert_eq!(r, [0x00, 0x51, 0x00, 0x80, 0x00, 0xFF, 0x00, 0x00]);
+        let r = rumble_report(0x046D, 0xC219, 8, (0, 0)).unwrap();
+        assert_eq!(r, [0x00, 0xF3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        // One motor alone still runs.
+        assert_eq!(rumble_report(0x046D, 0xC218, 8, (0, 1)).unwrap()[1], 0x51);
+    }
+
+    #[test]
+    fn pads_whose_rumble_is_unknown_or_without_room_get_no_report() {
+        assert_eq!(rumble_report(0x0079, 0x0126, 8, (0xFF, 0xFF)), None); // DragonRise
+        assert_eq!(rumble_report(0x046D, 0xC216, 8, (0xFF, 0xFF)), None); // Dual Action
+        assert_eq!(rumble_report(0x046D, 0xC218, 0, (0xFF, 0xFF)), None);
+        assert_eq!(rumble_report(0x046D, 0xC218, 7, (0xFF, 0xFF)), None);
+    }
+
+    /// With a Logitech RumblePad 2 connected: runs the heavy motor for a
+    /// second, then the light one, then stops them.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a pad: cargo test -p victory-hle connected_generic_pads_rumble -- --ignored --nocapture"]
+    fn connected_generic_pads_rumble() {
+        use std::time::{Duration, Instant};
+        let found = Instant::now();
+        while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ids: Vec<u64> = pads().iter().map(|&(id, _)| id).collect();
+        eprintln!("generic pads: {ids:?}");
+        for (low, high) in [(0xFFFF, 0), (0, 0xFFFF), (0, 0)] {
+            for &id in &ids {
+                rumble(id, low, high);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(!stop_rumble(), "the motors were left running");
     }
 }
