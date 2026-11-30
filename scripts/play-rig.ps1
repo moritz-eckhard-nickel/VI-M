@@ -540,6 +540,13 @@ function Get-RigSettings($rig) {
     elseif ($rig.Gpu.Nvidia -and $rig.RtxGeneration -ge 20) { $o.Dlss = 'quality' }
     else { $o.Dlss = 'off'; $why.Add('DLSS off: no RTX card') }
 
+    # DLSS 4.5 transformer models (K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance):
+    # native FP8 tensor acceleration on Ada/Blackwell (RTX 40/50) makes the higher-quality presets free.
+    if ($o.Dlss -ne 'off' -and $rig.RtxGeneration -ge 40) {
+        $switchSet.VICTORY_DLSS_PRESET = 'auto'
+        $why.Add("VICTORY_DLSS_PRESET=auto : RTX $($rig.RtxGeneration) native FP8 runs DLSS 4.5 presets (K/M/L)")
+    }
+
     # Frame generation: DLSS's on an RTX 40/50 with GPU scheduling on. 2x: what an RTX 40 does, and the least
     # latency on an RTX 50. The layer is CPU-bound near 30 frames a second, so this is where smoothness comes from.
     if ($NoFrameGen) { $o.FrameGen = 0 }
