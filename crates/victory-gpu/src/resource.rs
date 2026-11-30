@@ -4335,19 +4335,26 @@ fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
 /// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
-/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
-/// goes on, at most `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep,
-/// until the card is under `VICTORY_SLOT_EVICT_LOW_PERCENT` (the high one
-/// less 10, 40 to the high one less 1). The high one, the low one and the
-/// cap in bytes.
+/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (50 to 97; unset, the
+/// texture queue's line, [`room_line`]) and goes on, at most
+/// `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep, until the card is
+/// under `VICTORY_SLOT_EVICT_LOW_PERCENT` (40 to the high one less 1;
+/// unset, the high one less 10 if that is set, else less 6). The high one
+/// and the low one (`None`: unset), and the cap in bytes.
+///
+/// A fixed 85 % under a queue line of 94 % lets go of textures in use while
+/// the queue still has room (#3918: in a cutscene with frame generation they
+/// turned gray and loaded again).
 #[cfg(windows)]
-fn slot_evict_settings() -> Option<(u64, u64, u64)> {
-    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+fn slot_evict_settings() -> Option<(Option<u64>, Option<u64>, u64)> {
+    static S: std::sync::OnceLock<Option<(Option<u64>, Option<u64>, u64)>> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
-            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
+            let high = num("VICTORY_SLOT_EVICT_PERCENT").map(|p| p.clamp(50, 97));
+            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT")
+                .or(high.map(|h| h.saturating_sub(10)))
+                .map(|p| p.clamp(40, high.unwrap_or(97) - 1));
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
         })
     })
@@ -4511,8 +4518,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         Some(((high, low, cap), [budget, used, ..])) => {
             let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
-            let high = high.min(line_pct);
-            let low = low.min(high.saturating_sub(6).max(40));
+            let high = high.map_or(line_pct, |h| h.min(line_pct));
+            let low = low.unwrap_or(high).min(high.saturating_sub(6).max(40));
             let used = slot_plan_used(over_budget, used, crate::pool::texture_room());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
