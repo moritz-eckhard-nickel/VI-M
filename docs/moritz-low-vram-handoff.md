@@ -670,6 +670,25 @@ Frame besser: für "stabile Framerate zuerst" behalten.
 - Autotest: 12,2 / 12,6 FPS (Lauf 1 fuellte den Cache: 13,4), +8-10 % gegen R14; p95 112 / 114 ms.
 - Naechstes: nach dem Hardware-Fix (x16) dieselbe Aufnahme messen; A/B `VICTORY_CARD_WINDOWS_MB=1024`; mit dem Diagnose-Build pruefen, wie viele Fenster auf der Karte landen.
 
+## Runde 16 (Bildfehler-Runde)
+
+- Moritz: FPS erst nach dem PCIe-Fix bewerten; Bildfehler (weisse/graue Texturen, schwarze Flaechen,
+  Schatten) sind von der Bandbreite unabhaengig und werden jetzt behoben.
+- Upstream: #3874 (Schattenstrahlen ohne BVH verdeckt statt lit: das weisse Punktgitter im Schatten
+  kam von `VICTORY_BVH_MISS=1`), #3686 (Null-Slot statt fremder Tabelle; unser `d7c2d8a7` oeffnete
+  das Fenster), #3918 (nur die Slot-Eviction-Linien), #3881, #3894, #3531.
+- Fork: OGShotz/VIctory-Turing `ba6e5be107` (Wasser auf 32-Lane-Karten). Dieser Fork misst eine
+  RTX 2070 8 GB mit 12,4 fps (Submit-Thread 44 ms + Karte 48 ms nacheinander): x16 allein wird die
+  FPS nicht verdoppeln.
+- Eigener Port: Kern von #3475 (`VICTORY_SWEEP_HELD_GRACE_S`, 10 s): eine Kopie, die gerade gehalten
+  oder von einem Slot-Schreiben genannt wurde, gibt der Sweep nicht frei (Flackern zum grauen Ersatz).
+- Tests nach #3686: Shader mit Host-View-Limit fragen `USER_TITLE_VIEWS` ab; der alte
+  picked_subword-Test gibt jetzt alle Slots, der PR-Test bindet unsere Slot-Klassen-Tabelle (ohne sie
+  las die Karte daneben und die Hardware meldete "device removed").
+- Nicht: #3917, #3699 (Fehler bei uns nicht vorhanden), #3792 (spaeter von Hand).
+- Naechstes A/B: `VICTORY_AMBIENT_FLOOR=0.4` (Code ist da, aus cool_fox) gegen die schwarzen
+  Flaechen im Prolog; Kandidatenliste `RUNDE16-KANDIDATEN.md` im Build-Ordner.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
