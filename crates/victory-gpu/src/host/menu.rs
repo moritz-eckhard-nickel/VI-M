@@ -218,6 +218,8 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
     })
 }
 
+/// NIS sharpening after DLSS (`crate::sharpen`), live.
+const SHARPEN: &str = crate::sharpen::SWITCH;
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
@@ -270,6 +272,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
+    // NIS sharpening of the DLSS output (crate::sharpen); nothing without DLSS.
+    Item { var: SHARPEN, label: "SHARPEN (NIS)", values: &[("0", "OFF"), ("0.2", "0.2"), ("0.35", "0.35"), ("0.5", "0.5"), ("0.7", "0.7"), ("1", "1.0 (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
@@ -524,6 +528,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        SHARPEN => [
+            "SHARPENS THE PICTURE DLSS MAKES (NVIDIA IMAGE SCALING),",
+            "BEFORE THE INTERFACE IS DRAWN. HIGHER IS SHARPER. ONLY",
+            "WITH DLSS ON. APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+        ],
         _ => [""; 3],
     }
 }
@@ -737,7 +746,7 @@ fn fps_line() -> Option<String> {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
-    if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
+    if matches!(item.var, "VICTORY_SHADOW_LIFT" | SHARPEN) && value.is_empty() {
         return Some(0);
     }
     item.values().iter().position(|(v, _)| *v == value)
@@ -1221,6 +1230,7 @@ fn fullscreen_state() -> String {
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
+            SHARPEN => crate::sharpen::set(value),
             _ => {}
         }
     }
@@ -2038,6 +2048,40 @@ mod tests {
         assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_SHADOW_LIFT=0\r\n"));
         menu.change_and_save(row, -1);
         assert_eq!(crate::compose::shadow_lift(), 0.3);
+    }
+
+    /// SHARPEN (NIS) is live: each value sets what the next DLSS upscaling reads
+    /// (`crate::sharpen::strength`), OFF is 0, and an unset value shows as OFF. (Applied
+    /// without saving: the saving tests share `VICTORY_MENU_FILE`.)
+    #[test]
+    fn sharpen_is_live_and_off_by_default() {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: restore the one variable this Windows-only test changes.
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var(SHARPEN, value),
+                        None => std::env::remove_var(SHARPEN),
+                    }
+                }
+                crate::sharpen::set("0");
+            }
+        }
+        let _restore = Restore(std::env::var_os(SHARPEN));
+        let row = ITEMS.iter().position(|i| i.var == SHARPEN).unwrap();
+        assert_eq!(ITEMS[row].values()[0].0, "0", "the launcher starts with it off");
+        assert_eq!(shown_value(&ITEMS[row], ""), "OFF");
+        assert!(live(&ITEMS[row]));
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: row, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        menu.started = menu.values.clone();
+        for (value, expected) in [("0.2", 0.2), ("0.35", 0.35), ("0.5", 0.5), ("0.7", 0.7), ("1", 1.0), ("0", 0.0)] {
+            assert!(ITEMS[row].values().iter().any(|(v, _)| *v == value));
+            menu.values[row] = value.to_owned();
+            menu.apply_live(row);
+            assert_eq!(crate::sharpen::strength(), expected);
+            assert_eq!(std::env::var(SHARPEN).as_deref(), Ok(value));
+        }
     }
 
     /// A mark that lands ends the warm-up; one that cannot (here, beside a
