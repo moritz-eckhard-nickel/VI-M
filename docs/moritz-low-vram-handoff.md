@@ -653,6 +653,23 @@ Frame besser: für "stabile Framerate zuerst" behalten.
 - Autotest: 12,0 / 11,4 FPS (R12 11,4 / 11,6), gleich.
 - Naechstes: eigene Untersuchung des geteilten PC-Speichers (4,1 GB Titelfenster, 572 MB Pufferkopien) mit dem Diagnose-Build.
 
+## Runde 14
+
+- Upstream: #3840 (verzoegerte Texturwechsel), #3850 (`VICTORY_MAP_ONCE`, opt-in), #3833 und #3851 (Frame-Pacing, opt-in; Konflikte geloest).
+- Autotest: 11,4 / 11,4 FPS, gleich wie R13. Bilderlauf in der Zelle nach der ersten Cutscene alle 0,5 s (R13) und 0,1 s (R14): keine schwarzen Artefakte, kein weisser Blitz.
+- A/B: `SWEEP_ASIDE=1` 11,9 / 11,6 (p95 etwas besser), `FRAME_PACE=auto` eher schlechter; `LDS_BOUNDS=0` (R13) p95 -8 %, bleibt aus.
+- Autotest-Skripte: Mauszeiger vor jedem Lauf zentriert; `-Every` in Sekundenbruchteilen, `-AfterSync` (Bilder ab dem Sync-Punkt, Marker-Datei aus `moritz-input.ps1`) und `-ForSeconds`.
+
+## Runde 15
+
+- Befund, warum seit Runde 3 nichts schneller wurde:
+  - Die GPU laeuft mit PCIe Gen3 x4 statt x16 (CPU-Slot des Biostar B560M-SILVER, Root Port 8086:1901, Link trainiert x4). Unter Last ~120 von 250 W, Speichercontroller 6 %, 3-7 GB/s ueber PCIe: die Shader warten auf den Bus. Muss vor Ort geprueft werden (Karte neu stecken, BIOS-PCIe-Einstellung).
+  - `default_window_card_mb` gab 8-GB-Karten 0 MB fuer Fenster auf der Karte (Schwelle 8 GiB, das WDDM-Budget einer 8-GB-Karte liegt darunter: 7.219 MB). Alle 3.726 MB Fenster lagen im PC-Speicher.
+- Eigener Fix: Schwelle 6,5 GiB, 9 % des Budgets (649 MB auf der 2080 SUPER).
+- Upstream: #3896 (Lichtatlas als lokale Waves), #3809 (Play-Standards), #3895, #3888, #3868, #3627, #3889 (Konflikt geloest). Wieder heraus: #3871 (IR-Vorbedingungstest rot auf unserer Basis). Nicht: #3848 (Konflikt mit unserer Slot-Plan-Logik).
+- Autotest: 12,2 / 12,6 FPS (Lauf 1 fuellte den Cache: 13,4), +8-10 % gegen R14; p95 112 / 114 ms.
+- Naechstes: nach dem Hardware-Fix (x16) dieselbe Aufnahme messen; A/B `VICTORY_CARD_WINDOWS_MB=1024`; mit dem Diagnose-Build pruefen, wie viele Fenster auf der Karte landen.
+
 ## Arbeitsweise: immer weitermachen (Ansage 2026-11-30)
 
 Wenn ein Nutzungslimit zurückgesetzt wird oder der stündliche PR-Scan anstößt, wird nicht
