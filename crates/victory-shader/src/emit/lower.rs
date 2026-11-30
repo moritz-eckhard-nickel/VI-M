@@ -1759,6 +1759,7 @@ impl<'a> Lower<'a> {
                 // compare below and reads the last dword, like one past the end.)
                 let first = if code_table_after() { code_table_start(self.x.p, &addresses, lowest) } else { lowest };
                 let code = &self.x.native.code;
+                let code = &code[..crate::fold::bases_trailer_start(code)];
                 let words: Vec<u32> = code
                     .get(first as usize..)
                     .ok_or("a code table past the code")?
