@@ -205,6 +205,8 @@ pub struct Layout {
     pattern: &'static SwizzlePattern,
     /// The XOR mode's address bits, set by [`Layout::configure_xor`].
     xor: Option<&'static XorPattern>,
+    /// The same split by axis ([`XorAxes`]), made once per pattern.
+    xor_axes: Option<&'static XorAxes>,
 }
 
 /// GFX10.3 pipe and packer configurations of the two Series consoles:
@@ -466,7 +468,10 @@ fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
 
 /// `xor_offset` split by axis: each coordinate bit flips a fixed set of
 /// address bits, so an axis's part is the XOR of its set bits' columns.
+#[derive(Debug, PartialEq, Eq)]
 struct XorAxes {
+    /// The address bits the pattern was read to.
+    bits: u32,
     /// Per axis and coordinate bit, the address bits it flips.
     columns: [[u64; 16]; 3],
     /// x's part by its low and high byte.
@@ -494,6 +499,7 @@ impl XorAxes {
             t
         };
         XorAxes {
+            bits,
             columns,
             x_lo: byte(0),
             x_hi: byte(8),
@@ -512,6 +518,11 @@ impl XorAxes {
         self.x_lo[(x & 255) as usize] ^ self.x_hi[((x >> 8) & 255) as usize]
     }
 }
+
+/// The [`XorAxes`] of each pattern of [`XOR_PATTERNS`], made the first time
+/// a layout names it (a pattern always comes with the same block size).
+static XOR_AXES: [[[OnceLock<Box<XorAxes>>; 5]; 12]; 2] =
+    [const { [const { [const { OnceLock::new() }; 5] }; 12] }; 2];
 
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
@@ -677,6 +688,7 @@ impl Layout {
             mips,
             pattern: &EMPTY_PATTERN,
             xor: None,
+            xor_axes: None,
         }
     }
 
@@ -860,6 +872,7 @@ impl Layout {
             mips,
             pattern,
             xor: None,
+            xor_axes: None,
         }
     }
 
@@ -880,7 +893,13 @@ impl Layout {
             PipeConfig::Pipes32Packers8 => 1,
         };
         let element_log2 = d.element_bytes.trailing_zeros() as usize;
-        self.xor = Some(&XOR_PATTERNS[console][family][element_log2]);
+        let pattern = &XOR_PATTERNS[console][family][element_log2];
+        let bits = self.alignment.trailing_zeros();
+        self.xor = Some(pattern);
+        self.xor_axes = Some(
+            XOR_AXES[console][family][element_log2]
+                .get_or_init(|| Box::new(XorAxes::new(pattern, bits))),
+        );
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
@@ -1296,7 +1315,14 @@ impl Layout {
         // An address bit is the parity of masked x, y and z bits, so the
         // offset is the XOR of one part per axis (`xor_offset`): y's once a
         // row, z's once a slice, x's from two 256-entry tables.
-        let axis = XorAxes::new(pattern, bits as u32);
+        let made;
+        let axis = match self.xor_axes {
+            Some(axes) if axes.bits == bits as u32 => axes,
+            _ => {
+                made = XorAxes::new(pattern, bits as u32);
+                &made
+            }
+        };
         let [bw, bh, _] = self.block;
         let log2 = bits as u32;
         let columns = u64::from(m.pitch / bw);
@@ -1718,6 +1744,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every XOR pattern of both consoles, read to 4 KiB and to 64 KiB
+    /// blocks: the XOR of the per-axis parts is `xor_offset`, for the
+    /// coordinates at each bit and for spread ones; and the tables a layout
+    /// is given are the ones its pattern makes.
+    #[test]
+    fn xor_tables_split_the_address_by_axis() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32 & 0xffff
+        };
+        for pattern in XOR_PATTERNS.iter().flatten().flatten() {
+            for bits in [12, 16] {
+                let axes = XorAxes::new(pattern, bits);
+                let mut coords: Vec<[u32; 3]> = (0..16)
+                    .flat_map(|k| [[1 << k, 0, 0], [0, 1 << k, 0], [0, 0, 1 << k]])
+                    .collect();
+                coords.extend((0..512).map(|_| [next(), next(), next() & 0x7ff]));
+                for [x, y, z] in coords {
+                    let parts = axes.x(x) ^ axes.part(1, y) ^ axes.part(2, z);
+                    assert_eq!(axes.part(0, x), axes.x(x), "x {x}");
+                    assert_eq!(
+                        parts,
+                        xor_offset(pattern, bits, x, y, z),
+                        "{bits} bits ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for bytes in [1, 2, 4, 8, 16] {
+                let desc = Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 64,
+                    height: 64,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: bytes,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S_X,
+                };
+                let mut layout = Layout::new(&desc).unwrap();
+                layout.configure_xor(config);
+                let (pattern, axes) = (layout.xor.unwrap(), layout.xor_axes.unwrap());
+                assert_eq!(
+                    *axes,
+                    XorAxes::new(pattern, layout.alignment.trailing_zeros())
+                );
+            }
+        }
+    }
+
+    /// Each XOR mode the layouts take, every element size, both consoles:
+    /// `detile` puts every element of every mip (tails included) where
+    /// `offset` finds it, for widths that end inside a run, and `tile`
+    /// writes back what it read.
+    #[test]
+    fn xor_copies_match_offset_for_every_mode_and_element_size() {
+        let mut checked = 0;
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for swizzle in [17, 18, 21, 22, 24, 25, 26, 27].map(Swizzle) {
+                for bytes in [1u32, 2, 4, 8, 16] {
+                    for (dimension, depth) in [(Dimension::Tex2d, 2), (Dimension::Tex3d, 5)] {
+                        let desc = Desc {
+                            dimension,
+                            width: 83,
+                            height: 37,
+                            depth,
+                            mips: 4,
+                            element_bytes: bytes,
+                            block: 1,
+                            samples: 1,
+                            swizzle,
+                        };
+                        let Ok(mut layout) = Layout::new(&desc) else {
+                            continue;
+                        };
+                        layout.configure_xor(config);
+                        if !layout.addressable() {
+                            continue;
+                        }
+                        let tiled: Vec<u8> = (0..layout.size)
+                            .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 11) as u8)
+                            .collect();
+                        let n = bytes as usize;
+                        let slices = if dimension == Dimension::Tex3d {
+                            1
+                        } else {
+                            depth
+                        };
+                        for mip in 0..desc.mips {
+                            let m = layout.mips[mip as usize];
+                            let (row, rows) = (m.width as usize * n + 16, m.height as usize);
+                            for slice in 0..slices {
+                                let mut linear = vec![0u8; row * rows * m.depth as usize];
+                                layout
+                                    .detile(&tiled, mip, slice, &mut linear, row, row * rows)
+                                    .unwrap();
+                                for z in 0..m.depth {
+                                    for y in 0..m.height {
+                                        for x in 0..m.width {
+                                            let at = layout.offset(mip, x, y, slice + z).unwrap()
+                                                as usize;
+                                            let lin = (z as usize * rows + y as usize) * row
+                                                + x as usize * n;
+                                            assert_eq!(
+                                                linear[lin..lin + n],
+                                                tiled[at..at + n],
+                                                "{config:?} {desc:?} mip {mip} slice {slice} ({x}, {y}, {z})"
+                                            );
+                                        }
+                                    }
+                                }
+                                let mut back = tiled.clone();
+                                layout
+                                    .tile(&mut back, mip, slice, &linear, row, row * rows)
+                                    .unwrap();
+                                assert!(
+                                    back == tiled,
+                                    "{config:?} {desc:?} mip {mip} slice {slice}"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]
