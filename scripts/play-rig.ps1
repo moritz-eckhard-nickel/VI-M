@@ -706,7 +706,7 @@ function Get-RunSummary([string]$path) {
             if ($ms -ge 8.0) { $windows.Add(1000.0 / $ms) }
         }
         if ($line -match 'available_commit_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $minCommit -or $v -lt $minCommit) { $minCommit = $v } }
-        if ($line -match 'host memory pressure') { $pressure++ }
+        if ($line -match 'host memory pressure:') { $pressure++ }
         if ($line -match '0x8007000E') { $oom++ }
         if ($line -match '^\S+\s+ERROR\s') { $errors++; if (-not $firstError) { $firstError = $line } }
         if ($line -match 'title suspended; ending the title|window closed: suspending the title') { $ended = $true }
