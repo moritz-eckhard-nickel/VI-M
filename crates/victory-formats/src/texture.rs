@@ -734,9 +734,17 @@ impl Layout {
         };
         let slices = d.depth.next_multiple_of(block[2]);
         let three_d = d.dimension == Dimension::Tex3d;
-        // Mip depths placed by a thick layout (thin ones store depth as
-        // slices).
-        let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
+        // Thick mips round their depth to a slab. A thin volume stores a
+        // whole mip chain per slice, so its padded slice count stays fixed.
+        let depth_pitch = |i: u32, alignment: u32| {
+            if thick {
+                padded_dim(d.depth, i, 1).next_multiple_of(alignment)
+            } else if three_d {
+                slices
+            } else {
+                1
+            }
+        };
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
         let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
@@ -799,7 +807,6 @@ impl Layout {
                 }
                 let pitch = w.next_multiple_of(block[0]);
                 let rows = h.next_multiple_of(block[1]);
-                let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
                 sizes[i as usize] = one * u64::from(block[2]);
@@ -809,7 +816,7 @@ impl Layout {
                     depth: depth_of(i),
                     pitch,
                     rows,
-                    depth_pitch: if three_d { depth } else { 1 },
+                    depth_pitch: depth_pitch(i, block[2]),
                     offset: 0,
                     tail: None,
                 });
@@ -850,11 +857,7 @@ impl Layout {
                     depth: depth_of(i),
                     pitch,
                     rows,
-                    depth_pitch: if thick {
-                        mip_depth(i).next_multiple_of(BLOCK_256_3D[element_log2 as usize][2])
-                    } else {
-                        1
-                    },
+                    depth_pitch: depth_pitch(i, BLOCK_256_3D[element_log2 as usize][2]),
                     offset: 0,
                     tail: Some(Tail {
                         offset,
@@ -2407,6 +2410,22 @@ mod tests {
         assert_eq!(l.mips[2].offset, 4096);
         assert_eq!(l.mips[1].offset, 8192);
         assert_eq!(l.mips[0].offset, 8192 + 16384);
+    }
+
+    #[test]
+    fn thin_volume_mips_report_the_padded_slice_count() {
+        // A thin 3D surface stores one mip chain per slice. The logical
+        // mip depth shrinks, but addrlib reports numSlices for every mip.
+        for (width, first_tail) in [(256, 2), (16, 0)] {
+            let l = Layout::new(&Desc {
+                dimension: Dimension::Tex3d,
+                depth: 8,
+                ..desc(width, width, 2, 4, Swizzle::SW_64KB_R_X)
+            }).unwrap();
+            assert_eq!(l.first_tail_mip, first_tail);
+            assert_eq!((l.mips[0].depth, l.mips[0].depth_pitch), (8, 8));
+            assert_eq!((l.mips[1].depth, l.mips[1].depth_pitch), (4, 8));
+        }
     }
 
     /// A volume deeper than its block keeps its whole chain in the tail when
