@@ -3000,13 +3000,13 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
-    }
     spent(T_MARKERS, began);
+    let mut calls = calls();
+    // Query state and switch frame generation off for a rearm while Streamline
+    // is still on `frame`, before `SIMULATION_START` moves it to `frame + 1`:
+    // otherwise `set_options(DLSSG_OFF)` here and `set_options(DLSSG_ON)` in
+    // `present_begins` both fall in `frame + 1`, and Streamline refuses the
+    // second call with `Repeated slDLSSGSetOptions() call for the frame`.
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -3045,7 +3045,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
             let before = Stuck { count: FG_STUCK.load(Relaxed), tries: FG_TRIES.load(Relaxed) };
-            let (after, rearm) = stuck_step(before, calls.framegen_times, state.num_frames_actually_presented, rearm_after());
+            let limit = rearm_limit();
+            let (after, rearm) = stuck_step(before, calls.framegen_times, state.num_frames_actually_presented, limit);
             FG_STUCK.store(after.count, Relaxed);
             FG_TRIES.store(after.tries, Relaxed);
             if after.tries == REARM_TRIES && before.tries < REARM_TRIES {
@@ -3065,13 +3066,20 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 let rearms = FG_REARMS.fetch_add(1, Relaxed) + 1;
                 tracing::warn!(
                     frame,
-                    presents = rearm_after(),
+                    presents = limit,
                     rearms,
                     code,
                     "DLSS Frame Generation showed one frame a present that long with more asked (status 0): switched off to be asked on again"
                 );
             }
         }
+    }
+    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+        let next_began = std::time::Instant::now();
+        // SAFETY: as above, for the next frame.
+        unsafe { marker(abi::SIMULATION_START, next) };
+        calls.simulating = Some(frame.wrapping_add(1));
+        spent(T_MARKERS, next_began);
     }
     spent(T_AFTER, began);
 }
@@ -3105,6 +3113,24 @@ struct Stuck {
 fn rearm_after() -> u32 {
     static AFTER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *AFTER.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_REARM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90))
+}
+
+/// The watch's limit in presents: about 2 s at the present rate, between 8 and
+/// [`rearm_after`] (0 stays off). Counted in presents alone, a stall at 4-6 fps
+/// outlasted the watch (90 presents, 15-22 s) and was never switched.
+fn rearm_limit() -> u32 {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static AVG_US: AtomicU64 = AtomicU64::new(50_000);
+    let now = std::time::Instant::now();
+    if let Some(p) = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
+        let dt = (now.duration_since(p).as_micros() as u64).min(2_000_000);
+        AVG_US.store((AVG_US.load(Relaxed) * 7 + dt) / 8, Relaxed);
+    }
+    let max = rearm_after();
+    if max == 0 {
+        return 0;
+    }
+    ((2_000_000 / AVG_US.load(Relaxed).max(1)) as u32).clamp(8.min(max), max)
 }
 
 /// One present for the watch: what it was, the frames asked for each rendered one (0 off),
