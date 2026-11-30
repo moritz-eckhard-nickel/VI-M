@@ -584,11 +584,12 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            let masked = make::Pending::new(shaders.clone(), graphics);
-            // Booked like the plain pipeline, so `warm --used` and the
-            // prefetch can make the twin too (#3860).
+            // Booked and adopted like the plain pipeline (`hand_out`), so
+            // `warm --used` and the prefetch make the twin too, and a draw
+            // takes the one the prefetch started (#3860).
+            let masked = make::adopt(make::Pending::new(shaders.clone(), graphics));
             known::note(masked.key(), &shaders, masked.graphics.as_deref());
-            Some(Arc::new(masked))
+            Some(masked)
         })
         .as_ref()?;
     make::made_or_start(masked)
