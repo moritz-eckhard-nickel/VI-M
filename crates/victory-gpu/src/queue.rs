@@ -1279,6 +1279,13 @@ extern "system" fn present(
     crate::capture::poll_request(frame);
     #[cfg(windows)]
     crate::world_frame(crate::draw::drawn());
+    // `VICTORY_FRAME_PACE`: this present waits for its turn here, before it
+    // goes to the line or the host (every present of the title passes here
+    // once, with the line and without it). With `VICTORY_PACE_AT_PRESENT=1`
+    // it only notes its turn and goes on; the wait is at our present to the
+    // host (`crate::pacer::before_host_present`).
+    #[cfg(windows)]
+    crate::pacer::before_present(frame);
     #[cfg(all(windows, feature = "diagnostics"))]
     planes_seen(frame, planes, plane_parameters);
     if frame.is_power_of_two() {

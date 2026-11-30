@@ -14068,6 +14068,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
+            crate::pacer::line();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -14887,6 +14888,14 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // `VICTORY_PACE_AT_PRESENT=1`: the frame pacer's wait, here on the
+            // thread that presents rather than on the title's. The frame's
+            // copy is sent already, so the card works meanwhile. Every way of
+            // presenting passes this one Present: with DLSS or FSR 3 frame
+            // generation the rendered frames are paced the same, before their
+            // markers; the frames generated between them are spaced by the
+            // frame-generation runtime, not here.
+            crate::pacer::before_host_present(frame);
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
@@ -14918,6 +14927,8 @@ impl Host {
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
             p.menu.frame();
+            // `VICTORY_FRAME_PACE=auto` follows these handovers.
+            crate::pacer::handed_over(frame);
             p.meter.frame(p.hwnd, shown.0, retry);
             showing.end();
             #[cfg(feature = "diagnostics")]
