@@ -389,10 +389,18 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
         "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
 
-    // The SDR mode stays at stock 3840x2160: the pause map's targets and the
-    // title's screen size follow the layout size, which stays 4K as on
-    // Series S. Only checked here.
-    ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    // The SDR mode is what the title makes its window and its screen size from. Stock is
+    // 3840x2160 and stays that at 16:9, as on Series S (the pause map's targets and the title's
+    // screen size follow the layout size, which stays 4K). While ASPECT RATIO names a shape the
+    // mode takes the output's: a 64:27 picture in a 3840x2160 window was presented stretched,
+    // and Alt+Enter showed it 16:9.
+    let mode = field::<16>(image, SDR_MODE)?;
+    ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    if shapes() {
+        let (width, height) = (width(), height());
+        mode[0..4].copy_from_slice(&width.to_le_bytes());
+        mode[4..8].copy_from_slice(&height.to_le_bytes());
+    }
 
     // With the legacy UI flag set, the UI setup makes two legacy UI surfaces and two UI targets
     // in one pool, and asserts that no more than 0x1FFFFF of it is left over (`0x247AF25`, the
