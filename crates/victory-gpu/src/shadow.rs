@@ -891,11 +891,22 @@ fn window_card_most() -> u64 {
 /// to 3,552 MB in run 104, and the pages of title memory by address count
 /// under this number too ([`by_address`]), so 1024 left most windows of a
 /// 16 GB card in the PC's memory.
+///
+/// An 8 GB card's budget is under 8 GiB: Windows keeps some of the card for
+/// itself, so an RTX 2080 SUPER reports 7,219 MB, an RTX 3070 Ti 7,064 MB and
+/// an RTX 4060 Ti 6,910 MB. With the line at 8 GiB none of them got any room:
+/// "card room for windows window_card_mb=0", all 3,726 MB of windows in use in
+/// the PC's memory and every draw reading them over the bus (2080 SUPER on a
+/// Gen3 x4 link, 2026-11-30: the card 96 % busy at 120 of 250 W, its memory
+/// controller 6 % busy, 3-7 GB/s coming in over PCIe, 11-12 fps). From 6.5 GiB
+/// (the budgets of 8 GB cards; a 6 GB card's is about 5.2 GiB) they take the
+/// same 9 %; [`window_line`] and [`crate::resource::card_copy_fits`] still
+/// keep the textures' room.
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 20 * 1024 => 5120,
         Some(mb) if mb > 12 * 1024 => 2560,
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= 6 * 1024 + 512 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
 }
@@ -11269,6 +11280,10 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        // 8 GB cards, whose budget is under 8 GiB: RTX 4060 Ti, RTX 2080 SUPER.
+        assert_eq!(super::default_window_card_mb(Some((6 * 1024 + 511) << 20)), 0);
+        assert_eq!(super::default_window_card_mb(Some(6910 << 20)), 621);
+        assert_eq!(super::default_window_card_mb(Some(7219 << 20)), 649);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(12 * GIB)), 1024);
