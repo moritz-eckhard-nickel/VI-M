@@ -3908,6 +3908,7 @@ fn let_go_idle_at(aside: bool) {
                     let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
                     Some(copy)
                 } else {
                     None
