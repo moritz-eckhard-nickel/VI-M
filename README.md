@@ -1,5 +1,49 @@
 # VIctory on NVIDIA
 
+> **This is moritz-eckhard-nickel's fork, branch `moritz-low-vram` (mirrored to
+> `main`): a build for 8 GB NVIDIA cards.** The project itself is
+> [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA);
+> after the section [What this fork is](#what-this-fork-is-moritz-low-vram) comes
+> upstream's README, kept as it is. Nothing here is sent back upstream as
+> pull requests. Where every change in this fork comes from is listed at the
+> end, in [Where this fork's changes come from](#where-this-forks-changes-come-from).
+
+## What this fork is (moritz-low-vram)
+
+- **Goal**: a stable frame rate on an 8 GB card first, a clean picture second.
+- **Test PC**: GeForce RTX 2080 SUPER 8 GB, Core i5-10400F, 32 GB RAM,
+  Windows 11; the title's Xbox Series build v1.0.2.1, Series S profile, DLSS
+  Performance, no frame generation. Measured with one recorded play-through
+  (the cell after the first cutscene), always on the same PC.
+- **Where it stands (round 15, 2026-11-30)**: 12.2 / 12.6 frames a second
+  (median of the layer's own 5 s count), up from 11-12 for rounds 3 to 14. No
+  black artifacts in the cell in the last screenshot runs (one picture every
+  0.1 to 0.5 s).
+- **What holds it back**:
+  - The card is GPU-bound, but much of that is waiting: on the test PC the card
+    trained its PCIe link at Gen3 **x4** instead of x16, drew about 120 of
+    250 W and its memory controller was 6 % busy while 3-7 GB/s came over the
+    bus. That is the test PC's hardware, not the code.
+  - Until round 15 an 8 GB card got no room for the title's memory windows on
+    the card at all (the line was an 8 GiB budget; Windows reports 7,219 MB for
+    a 2080 SUPER), so every draw read them over the bus. This fork's own fix
+    gives 8 GB cards the same 9 % share (649 MB here).
+- **How it is made**: every round merges the new upstream pull requests that
+  apply cleanly (Linux/Proton/Wine and AMD/FSR ones left out), picks fixes from
+  other forks where they help an 8 GB card, runs the test suites, builds, and
+  measures with the same recording before anything is pushed. A pull request
+  that fails our tests or deletes newer upstream code is taken out again.
+- **Not in this fork**: anything with the title's bytes or machine code (Rule 1
+  of [docs/asset-policy.md](docs/asset-policy.md)): the LOD/engine patch #3817,
+  Belobug's output and frame-interval patches at title offsets, and the
+  debug-assertion patch of victory-amd. Ray tracing stays off.
+- The round-by-round log, in German, is
+  [docs/moritz-low-vram-handoff.md](docs/moritz-low-vram-handoff.md). The
+  launch and autotest scripts used for the measurements are kept outside the
+  repository.
+
+---
+
 <a href="https://recomplauncher.com/game/victory-nvidia"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
@@ -641,6 +685,53 @@ A tree of other people's work with a little on top; the history is kept.
   from a folder you supply.
 - Much of this fork's code was written with
   [Claude Code](https://claude.com/claude-code).
+
+## Where this fork's changes come from
+
+What `moritz-low-vram` has on top of upstream
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+by origin. Commits keep their authors; cherry-picks are made with `-x`, so the
+source commit is named in each message.
+
+- **Upstream pull requests** of trustno1-coder/VIctory-NVIDIA, merged with
+  their history (388 pull request numbers by round 15, a few of them taken out
+  again; each round's list is in the handoff).
+  Among those that mattered most for an 8 GB card: #3500 (8 GB cards and 6-core
+  CPUs), #3501 (shader code generation, 6 of 7 commits), #3502 (8 of 11),
+  #3840 (late texture changes), #3889 (card windows and the mapped-VRAM line)
+  and #3896 (the particle light atlas as local waves).
+- **Other forks**, picked commit by commit:
+  - JustOptimize 07ff09fb, KingDariusStim 659cb2f6, edge2labs 71bfdec5,
+    gabrielsouza250g ee39faf6 / dd91ffef / a7112dce, yassirboudir 658c88fd
+    (round 5);
+  - HQasper 945ff6e9c, rubenalkapov b0387a6fa and 8af618372, seninhas
+    a968a7b2e (round 6);
+  - [blacksonlight/VIctory-NVIDIA-2070](https://github.com/blacksonlight/VIctory-NVIDIA-2070)
+    a2ded4edc1c7 and cc54ad5e2185,
+    [breathnature-coder/VIctory-NVIDIA-5070ti](https://github.com/breathnature-coder/VIctory-NVIDIA-5070ti)
+    dc4363ef and 464a8195,
+    [stasadance/VIctory-NVIDIA](https://github.com/stasadance/VIctory-NVIDIA)
+    a14500e1,
+    [Ahmedx360/VIctory-NVIDIA](https://github.com/Ahmedx360/VIctory-NVIDIA)
+    95d6c44a (round 11).
+- **Ported by hand**: the ambient stand-in's slow mean settling by the clock
+  instead of by the frame (`VICTORY_AMBIENT_SETTLE`), after
+  jarvisasi/VIctory-Belobug-NVIDIA b4ba4bbb3 and 9576c45f1 (round 12).
+- **Looked at and measured, not taken**: Belobug's port switches
+  (`PORT_CBV`, `PORT_DESCRIPTORS`, `PORT_JOURNAL`), the rest of
+  [foxhound](https://github.com/readmet3xt-lab/foxhound)'s switch set and
+  [victory-amd](https://github.com/eikkapine/victory-amd)'s commit guard: no
+  gain over the noise on this card, or no equivalent in this code.
+- **This fork's own work** (moritz-eckhard-nickel, written with
+  [Claude Code](https://claude.com/claude-code)):
+  - room on the card for the title's memory windows on 8 GB cards (round 15);
+  - compatibility fixes where merged pull requests met each other: the card
+    copy line kept for windows (#2940), pipeline retries counted after the last
+    attempt (#2888), the card ledger's scope reset on a panic (#2910), and the
+    conflict resolutions named in each merge commit;
+  - tests and the diagnostics build kept green where merges broke them;
+  - pull requests taken out again because they reverted newer upstream code or
+    failed tests (#1944, #3804, #3808, #3472, #2330, #1581, #3871).
 
 ## License
 
