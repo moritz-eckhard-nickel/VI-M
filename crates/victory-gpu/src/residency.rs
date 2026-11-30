@@ -412,6 +412,105 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
+/// Working-set trims done since the start ([`start_trimmer`]).
+pub(crate) static TRIMS: AtomicU64 = AtomicU64::new(0);
+
+/// The free physical memory under which the process's working set is
+/// emptied (`VICTORY_RAM_TRIM_MB`, 2560; `0`: never).
+fn trim_line() -> u64 {
+    static LINE: OnceLock<u64> = OnceLock::new();
+    *LINE.get_or_init(|| number_switch(std::env::var("VICTORY_RAM_TRIM_MB").ok().as_deref(), 2560) * MIB)
+}
+
+/// The least time between two trims (`VICTORY_RAM_TRIM_EVERY_S`, 8), in ms.
+fn trim_every_ms() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| number_switch(std::env::var("VICTORY_RAM_TRIM_EVERY_S").ok().as_deref(), 8).max(1) * 1000)
+}
+
+fn number_switch(value: Option<&str>, default: u64) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
+}
+
+/// Whether to trim now: free under `line`, and `every` ms since the last.
+fn trim_due(free: u64, line: u64, now: u64, last: Option<u64>, every: u64) -> bool {
+    line > 0 && free < line && last.is_none_or(|last| now >= last + every)
+}
+
+/// How long the trimmer sleeps: a quarter second while free memory is under
+/// twice the line (the Chapter 1 flyover drops a GB in a few seconds), else
+/// a second.
+fn trim_sleep_ms(free: u64, line: u64) -> u64 {
+    if free < line.saturating_mul(2) { 250 } else { 1000 }
+}
+
+/// Starts, once, a thread of its own that empties the process's working set
+/// while free physical memory is under [`trim_line`], at most every
+/// [`trim_every_ms`]. Called by the once-a-second sweep.
+///
+/// Why: on a 32 GB PC (RTX 4080, Series X profile, 1080p to 4K DLSS) the
+/// Chapter 1 flyover took the PC under 1 GiB of free memory at 153–166 s in
+/// two runs, while most of the working set was title memory (sections backed
+/// by the page file) whose texture pages are cold once uploaded; until now
+/// the working set was given back only on a hard flush (F7). With this, 3–13
+/// trims a run kept 2.3–3.4 GB free at the lowest and every run of the 375 s
+/// route finished. Pages still used come back by soft faults. On its own
+/// thread, so the call never stalls a frame; D3D12 heaps are not touched.
+pub(crate) fn start_trimmer() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if cfg!(test) || trim_line() == 0 {
+        return;
+    }
+    ONCE.call_once(|| {
+        let made = std::thread::Builder::new().name("victory-ram-trim".into()).spawn(trimmer);
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "no thread to trim the working set (VICTORY_RAM_TRIM_MB)");
+        }
+    });
+}
+
+fn trimmer() {
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let (line, every) = (trim_line(), trim_every_ms());
+    let mut last: Option<u64> = None;
+    loop {
+        let free = memory_status().map_or(u64::MAX, |s| s.ullAvailPhys);
+        let now = crate::host::now_ms();
+        if trim_due(free, line, now, last, every) {
+            last = Some(now);
+            let before = working_set();
+            // SAFETY: our own process's pseudo handle.
+            let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let after = working_set();
+            let n = TRIMS.fetch_add(1, Ordering::Relaxed) + 1;
+            let free_after = memory_status().map_or(0, |s| s.ullAvailPhys);
+            tracing::info!(
+                trims = n,
+                ok,
+                free_before_mib = free >> 20,
+                free_after_mib = free_after >> 20,
+                working_set_before_mib = before >> 20,
+                working_set_after_mib = after >> 20,
+                line_mib = line >> 20,
+                "working set trimmed (VICTORY_RAM_TRIM_MB): free physical memory under the line"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(trim_sleep_ms(free, line)));
+    }
+}
+
+/// The process's working set in bytes (0 if Windows does not say).
+fn working_set() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    if ok { c.WorkingSetSize as u64 } else { 0 }
+}
+
 /// How long host copies of placed textures whose title memory is no longer
 /// mapped may stay cached, when the PC's own memory is tight: 5 s below a
 /// quarter of RAM (at most 16 GiB left), 1 s below 8 GiB. `None`: enough
@@ -500,6 +599,21 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn trims_come_under_the_line_and_not_too_often() {
+        let line = 2560 * MIB;
+        assert!(!trim_due(3 * GIB, line, 0, None, 8000));
+        assert!(trim_due(2 * GIB, line, 0, None, 8000));
+        assert!(!trim_due(2 * GIB, line, 7999, Some(0), 8000));
+        assert!(trim_due(2 * GIB, line, 8000, Some(0), 8000));
+        assert!(!trim_due(0, 0, 0, None, 8000), "0 is off");
+        assert_eq!(trim_sleep_ms(4 * GIB, line), 250);
+        assert_eq!(trim_sleep_ms(6 * GIB, line), 1000);
+        assert_eq!(number_switch(None, 2560), 2560);
+        assert_eq!(number_switch(Some(" 0 "), 2560), 0);
+        assert_eq!(number_switch(Some("x"), 8), 8);
     }
 
     #[test]
