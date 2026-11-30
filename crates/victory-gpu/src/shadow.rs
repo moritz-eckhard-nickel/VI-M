@@ -3902,6 +3902,12 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
+        // Most pages have several disjoint changed runs. Reserve once when
+        // the first run appears so the merge path does not repeatedly grow
+        // this vector while walking a page.
+        if runs.is_empty() {
+            runs.reserve(16);
+        }
         runs.push((first, i - first));
     }
     runs
