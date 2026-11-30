@@ -12349,6 +12349,11 @@ impl HostList {
     /// Shaders of the list write `len` bytes from title `address` on, in
     /// memory no step is deferred for (title memory itself).
     pub(crate) fn note_batch_write(&self, address: u64, len: u64) {
+        // (Called for every write shaders declare, thousands a frame: no lock
+        // unless the batches that read the log are on.)
+        if crate::draw::batches() != 3 {
+            return;
+        }
         if let Some(log) = &mut self.deferred().batch_writes {
             log.note(address, len);
         }
