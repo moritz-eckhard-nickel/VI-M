@@ -153,6 +153,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // to a point on every card, Series S and X, RT on and off (#4028 #4055
     // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
     // note in shadow.rs describes. Their gain was 1 fps.
+    // Parallel byte-balanced fills and range-filtered copy lookup (COPIES_FILLS_FAST: copies/fills 5.0 -> 1.7 ms),
+    // and no dead map writes in the write-watch journal (WATCH_FAST_JOURNAL: watch 4.7 -> 4.4 ms).
+    ("VICTORY_COPIES_FILLS_FAST", "1"),
+    ("VICTORY_WATCH_FAST_JOURNAL", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
