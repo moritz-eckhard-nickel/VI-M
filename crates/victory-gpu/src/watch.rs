@@ -1834,7 +1834,7 @@ fn new_in(j: &Journal, known: bool, first: usize, last: usize, taken: &[u64], ra
     if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
-    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+    if ranged == 0 && taken.contains(&0) {
         return false;
     }
     if j.sync_epochs && fast_journal_on() {

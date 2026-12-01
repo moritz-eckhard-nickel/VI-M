@@ -14363,7 +14363,6 @@ impl Batch {
                     if len > CHUNK_BYTES {
                         if task_start < pieces.len() {
                             tasks.push((task_start, pieces.len()));
-                            task_start = pieces.len();
                             task_bytes = 0;
                         }
                         let mut off = 0usize;
