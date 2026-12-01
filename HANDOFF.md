@@ -5,10 +5,24 @@
 > („Repository unavailable due to DMCA takedown“, HTTP 403).
 > - Der Push von R24b ist **gescheitert**. R24b existiert **nur lokal**: Branch `r24b` im Worktree `E:\gta6\r24b`,
 >   HEAD siehe `git log`.
-> - Der stündliche PR-Scan gegen Upstream geht nicht mehr.
-> - Die Lite-Forks waren zu dem Zeitpunkt noch erreichbar (nur lesen).
-> - **Nicht** eigenmächtig woanders hochladen oder die Sperre umgehen. Was mit dem Code passiert, entscheidet Moritz.
->   Wo unten „Fork-Push“ oder `origin/moritz-r24b` steht, gilt bis dahin: nur lokal committen.
+> - **Ab jetzt keine GitHub-Sachen mehr** (Moritz, 2026-12-01). Das heißt:
+>   - kein Push, kein Fetch, kein PR-Scan (`pr-scan.ps1` nicht mehr starten), kein `gh`, keine PRs oder Issues;
+>   - nirgends hochladen und die Sperre nicht umgehen.
+>   - Gearbeitet wird nur noch lokal: committen ja, pushen nein.
+> - **Neue Repos, Forks oder PRs nur, wenn Moritz sie selbst schickt** (Link oder Datei). Dann nur das Geschickte lesen
+>   und prüfen, wie bisher die Lite-Forks. Nicht selbst danach suchen.
+> - Wo unten „Fork-Push“, „PR-Scan“ oder `origin/…` steht, gilt das nicht mehr.
+>
+> **NIE `git gc --prune`, `git prune`, `git fetch --prune`, `git remote prune`, `git reflog expire` oder
+> `git branch -D` / `git update-ref -d` auf fremde Refs** im Repo `E:\gta6\VIctory-NVIDIA` (und seinen Worktrees).
+> - Was in diesem `.git` liegt (285 MB), gibt es online nicht mehr:
+>   - 1.199 Upstream-PRs als `refs/pr/<Nummer>` (#128–#4817);
+>   - Upstream `main` bis `5fabb46ea` (2026-11-30);
+>   - die Forks Lite, Lite2, RAZDA, AMD und foxhound;
+>   - ~100 fremde Branches (`refs/fork/*`, `refs/marv/*`);
+>   - alle Runden-Branches R17–R24b.
+> - Gelöschte Refs kommen nie wieder. Moritz hat eine Kopie gemacht, trotzdem nichts davon löschen.
+> - Keine Worktrees, Branches, Exes, Spielstände oder Logs löschen ohne Moritz' ausdrückliches Okay.
 
 > **Neuer Chat: Hier anfangen.** Diese Datei soll allein reichen. Das Nachschlagewerk mit allen alten Runden ist
 > `docs/moritz-handoff-final.md` (Abschnitte 1–11). Build-Hashes stehen in `E:\gta6\moritz-build\BUILD-INFO.md`.
@@ -56,17 +70,18 @@ Anschlag. Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Echte Gewi
    LOD-Patch #3817) bleibt nur lokal.
 5. **Commit-Identität:** `git -c user.name=moritz-eckhard-nickel -c user.email=moritz-eckhard-nickel@users.noreply.github.com commit …`.
    Commits enden mit `Co-Authored-By: Claude …`.
-6. **Push:**
-   - In den Fork pushen ist immer erlaubt, auch `main`.
-   - **Nie** upstream pushen, dort keine PRs. Fremde Repos nur lesen: alle fremden Remotes haben Push `DISABLED_NO_PUSH`.
-   - Kein Force-Push. Ist es kein Fast-Forward, `origin/main` hineinmergen.
+6. **GitHub: nichts mehr** (seit der DMCA-Sperre, Kasten oben):
+   - kein Push, kein Fetch, kein PR-Scan, kein `gh`.
+   - Neue Repos/PRs nur, wenn Moritz sie schickt; dann nur lesen.
    - Fremde Exes nie ausführen.
-7. **Vor jedem Push clippy**, sonst fällt die Fork-CI:
+   - Kein `git gc --prune` und keine anderen Prune-Befehle (Kasten oben).
+   - Branches nicht mergen ohne Moritz' Okay: R24b bleibt sein eigener Branch.
+7. **clippy bleibt Pflicht vor jedem Commit einer Runde:**
    - `cargo clippy --workspace --all-targets --locked -- -D warnings`
    - dasselbe mit `--all-features`
    - Target `E:/gta6/moritz-local/target-check`, damit es den Release-Build nicht blockiert.
 8. **Jede Version durchläuft die volle Pipeline:** Tests, clippy, Release-Build, Doku, Kopie nach `E:\gta6\gta6`,
-   Fork-Push, Bericht.
+   lokaler Commit, Bericht (kein Push mehr).
 9. **Nie alle Puffer von der Karte nehmen.** `CARD_ALL=0` + `CARD_BUFFERS=0` + `CARD_WINDOWS_MB=0` + `WC_BAR=0`
    zusammen froren den ganzen PC ein. VRAM-Hebel immer **einzeln** testen.
 10. **Schalter einzeln testen.** Drei einzeln saubere R23-Schalter ergaben zusammen schwarze und magentafarbene
@@ -277,11 +292,13 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 8. **Native 1080p** (Series X + DLAA) erst, wenn MIP_SKIP genug Platz schafft.
 9. **Wenn R24b gut ist:**
    - BUILD-INFO-Eintrag, README-Absatz, `docs/moritz-handoff-final.md` Abschnitt 0 nachziehen.
-   - Dann `moritz-r24b` nach `main` und `moritz-low-vram` bringen. Fast-Forward prüfen:
-     `git merge-base --is-ancestor origin/main HEAD`. Sonst `origin/main` mergen; **kein** Force-Push.
-   - Wichtig: r24b stammt von R23 ab, nicht von `6aacd7900`. Ein Merge ist also nötig.
-10. **Laufend:** stündlicher PR-Scan mit `E:\gta6\moritz-build\pr-scan.ps1` (nur lesen). Übernommen wird nur, was
-    fps oder Grafik auf 8 GB verbessert.
+   - **Nicht mergen**, solange Moritz es nicht sagt. R24b bleibt der eigene Branch `r24b`; die nächste Runde
+     (R25) zweigt lokal von `r24b` ab.
+   - Hinweis für später: `r24b` stammt von R23 ab, nicht von R23c `6aacd7900`. Ein Merge wäre kein Fast-Forward.
+10. **PRs:** Kein PR-Scan mehr (GitHub ist tabu). Quellen sind nur noch:
+    - die lokal gecachten `refs/pr/<N>` (Stand 2026-12-01; `MERGED-PRS.md` sagt, was schon drin ist);
+    - was Moritz selbst schickt.
+    Übernommen wird weiterhin nur, was fps oder Grafik auf 8 GB verbessert.
 
 **Testverfahren** (abgesprochen):
 - Große Hebel: 2 Läufe; Feintuning: 3 Läufe.
@@ -312,10 +329,11 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 ## 9. Offene Punkte direkt nach diesem Handoff
 
 - Build, clippy (beide Varianten) und Tests sind grün (Abschnitt 6).
-- R24b ist nach `E:\gta6\gta6` kopiert, aber **noch nicht gestartet**. Der erste Start ist ein Preload von ~55 min.
-- R24b liegt **nur lokal** (Branch `r24b`). Der Push nach `origin/moritz-r24b` ist gescheitert, weil Fork und Upstream
-  per DMCA gesperrt sind (Kasten oben). Wie es weitergeht, entscheidet Moritz.
-- Kein stündlicher PR-Scan mehr möglich, solange Upstream gesperrt ist.
+- R24b ist nach `E:\gta6\gta6` kopiert. Moritz hat am 2026-12-01 um ~20:28 den Preload gestartet (~55 min). Ist er
+  durch, startet das Spiel ohne Wartezeit.
+- R24b liegt **nur lokal** (Branch `r24b`). Der Push ist an der DMCA-Sperre gescheitert, und es wird nicht mehr gepusht.
+- Kein PR-Scan mehr, GitHub ist tabu (Kasten oben).
+- Moritz hat alles kopiert (Repo, Worktrees, Spielordner, Notizen), zur Sicherheit, falls etwas gelöscht wird.
 - BUILD-INFO hat einen R24b-Eintrag.
 - README und `docs/moritz-handoff-final.md` sind für R24/R24b noch **nicht** nachgezogen. Bis dahin ist diese Datei
   die Quelle.
