@@ -1,7 +1,7 @@
-# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 21 (2026-12-01)
+# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 22 (2026-12-01)
 
 > **Neuer Chat? Hier anfangen.** Lies dieses Dokument ganz, dann `E:\gta6\moritz-build\BUILD-INFO.md`
-> (oberster Eintrag). Arbeits-Worktree: `E:\gta6\r21` (Branch `r21`; für die nächste Runde einen neuen
+> (oberster Eintrag). Arbeits-Worktree: `E:\gta6\r22` (Branch `r22`; für die nächste Runde einen neuen
 > Worktree von `moritz-low-vram` anlegen). Der erste Schritt ist Abschnitt 9, Schritt 0.
 
 Dieses Dokument ersetzt als Einstieg alle älteren Notizen. Die Runden im Detail stehen in
@@ -27,11 +27,12 @@ Zellen-Test, kein Prolog-Autotest, keine anderen Szenen.
 
 | Was | Stand |
 |---|---|
-| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R21 (Hash siehe BUILD-INFO) |
-| Exe | `E:\gta6\gta6\victory.exe` = R21, Kopie `victory-r21.exe`; Vorgänger `victory-r20.exe`, `victory-r19.exe`, `victory-r18b.exe`, `victory-r18.exe` (schlecht) |
+| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R22 (Hash siehe BUILD-INFO) |
+| Exe | `E:\gta6\gta6\victory.exe` = R22, Kopie `victory-r22.exe`; Vorgänger `victory-r21.exe`, `victory-r20.exe`, `victory-r19.exe`, `victory-r18b.exe`, `victory-r18.exe` (schlecht) |
 | R19 | Open-World-Autotest (`moritz-openworld.ps1`, Abschnitt 5); upstream/main 7d93ee075 (35 Commits); #4341 Profiler (nur Diagnose-Build), #4376 Flacker-Zeile, #4644 (nur Schalter, Standard gleich), #1938 (14-fps-Lock mit FG/Reflex); Profil + `VICTORY_KEEP_SHOWN=2` (#4602) |
 | Im Spiel getestet | R18 (2026-12-01, 00:45–00:57): schlechter als R17b (weiß, Low-Poly, Licht im Haus). R18b und R19 **nicht gespielt**, nur Autotest. Bei R19 auf kurz falsche Texturen achten (`KEEP_SHOWN=2` zeigt bis zu ~10 Bilder die alte Textur statt grau; aus mit `--set VICTORY_KEEP_SHOWN=1`). |
-| Letzte Messung offene Welt | Autotest R21: 11 / 12 / 12 fps, p95 116–139 ms; R20 12 (4 Läufe); R19 13 / 12 / 12; R18b 12,0 (Basis x16). Grauer Platzhalter mit `KEEP_SHOWN=2` −42 %. Karte 85–89 % belegt (R20: 94–97 %), Abschnitt 8.2a. |
+| R22 | Profil + `VICTORY_THIN_THREADS=8` (6 waren Standard): Median-Bildzeit 82,6–87,9 → 79,8–82,9 ms, 10 % 11/11/11. Code: #4774 Teil 1 sicher portiert (`VICTORY_FLUSH_FAST_NOOP=1`, aus, ohne Gewinn gemessen). `CARD_AWAKE=1` ohne Gewinn. |
+| Letzte Messung offene Welt | Autotest R22 + `THIN_THREADS=8`: 12 / 12 / 12 fps, 10 % 11/11/11, p95 134–139 ms; R21: 11 / 12 / 12 fps, p95 116–139 ms; R20 12 (4 Läufe); R19 13 / 12 / 12; R18b 12,0 (Basis x16). Grauer Platzhalter mit `KEEP_SHOWN=2` −42 %. Karte 85–89 % belegt (R20: 94–97 %), Abschnitt 8.2a. |
 | Engpass | **CPU und GPU fast gleichauf** (Abschnitt 8.2a): Submit-Thread ~60 ms + Rückkopieren 25–30 ms pro Bild, Karte 85–89 % belegt. 20 fps brauchen beide Seiten halbiert. |
 | VRAM | Voll: 6,1 von 6,9 GB Budget im Spiel; etwa 10.000 gezeigte Texturen pro Minute werden verdrängt. |
 
@@ -261,6 +262,23 @@ CPU-Pfad aus R17 (x4) und gilt in der Größenordnung weiter (R20: preparing 58�
 Kopien 57 MB pro Bild, 5.100 von ~6.000 Refreshes kopieren nichts). Nächster Schritt: Profiler (#4341,
 Diagnose-Build, `VICTORY_PROFILE=1`).
 
+**Profiler (R22, Diagnose-Build R21, `VICTORY_PROFILE=1`, 2026-12-01):** Die Diagnose-Exe hat einen eigenen
+Shader-Cache und übersetzt beim ersten Start alles neu (~50 min, kein Fenster); danach startet sie schnell. Ergebnis
+(ganzer Lauf inkl. Laden): kein einzelner Hotspot. Submit-Thread: 8,9 % warten auf die eigenen Helfer
+(`wide_each_scoped`, vor allem Textur-Refreshes), 6 % `GetWriteWatch`, 6 % memcpy in `soft_read`, 2,5 % Guards-Lock.
+List-Threads: `draw::State::tables` (draw.rs ~6573, `record_at` über die ganze Tabelle) 6,5 % allein,
+`find_buffer`/`lookup_buffer` 5,9 %. Frame-Zeile R21: Submit-Thread 68 ms von 74 ms, Refreshes 23,4 ms (5.140 von
+5.861 kopieren nichts), Descriptor-Spiegel 17 ms; die Karte steht 16 ms pro Bild leer.
+
+**Thread-Zahl der Listen-Übersetzer zählt:** `THIN_THREADS` 4 → 91–92 ms, 6 (Standard) → 83–88 ms, **8 → 80–83 ms**,
+10 → 84–87 ms. 8 steht im Profil. Gemessen ohne Gewinn: `FLUSH_FAST_NOOP=1` (#4774 Teil 1), `CARD_AWAKE=1`.
+
+**Fremd-Repos (2026-12-01):** foxhound: FAULT_UNLOCKED, SUBMIT_SPLIT, CARD_BATCH haben wir schon; ihr Guard-Batch
+(8ecf5ab51) spart bei uns wenig (Guards kosten 0,3–2 ms/Bild dank `published()`). victory-amd: ecd57c1d3 betrifft nur
+PCs mit wenig freiem Commit. RAZDA: echter Quellcode liegt in `razda/archive/*` (eigene Linie, keine gemeinsame
+Geschichte); ihr Unterschied ist die FreshTable/TemplateTable-Arbeit an `State::tables` (9712f035c, 032732a84,
+je ~900 Zeilen), laut eigener Messung +6 % auf 6 Kernen. Kandidat für einen eigenen Port, wenn sonst nichts mehr geht.
+
 **Shader-Übersetzer geändert = langer Preload:** R21 (#4712) übersetzte alle ~26.000 Shader neu, Preload 55,6 min
 (R19 ohne Übersetzer-Änderung: 12 min). PRs, die den Übersetzer ändern, gebündelt in eine Runde nehmen.
 
@@ -365,6 +383,12 @@ aus dem Scan 2026-12-01 03:30: #4653 (Write-Watch nur neue Zeilen, `VICTORY_HEAP
 | 2026-12-01 06:00 | r20 + `STORE_BESIDE=1` | x16 | 12 / 12 / 12 | 11 / 11 / 11 | 138 / 135 / 144 | 131 / 466 / 686 | kein fps-Gewinn |
 | 2026-12-01 06:21 | r20 + `MANY_CHUNK=8` | x16 | 12 / 12 / 12 | 11 / 10 / 11 | 140 / 148 / 143 | 1.097 / 802 / 1.979 | eher schlechter, bleibt 64 |
 | 2026-12-01 08:13 | r21 (#4532, #4712 Early-Z, #4682) | x16 | 11 / 12 / 12 | 10 / 10 / 10 | 138 / 139 / 116 | 1.159 / 357 / 1.504 | Karte **85–89 %** statt 94–97 %, jetzt wartet die Karte 8–11 ms/Bild auf den Submit-Thread; Moritz (zugeschaut): kaum weiße Texturen, Haus in der Einführungsaufnahme ~1,5 s bis vollständig |
+| 2026-12-01 10:10 | r22 (#4774 Teil 1 als Schalter, aus) | x16 | 12 / 12 / 12 | 10 / 11 / 11 | 145 / 136 / 141 | 498 / 729 / 540 | Bildzeit 87,9 / 82,6 / 87,4 ms |
+| 2026-12-01 10:29 | r22 + `FLUSH_FAST_NOOP=1` | x16 | 12 / 12 / 12 | 11 / 10 / 10 | 130 / 145 / 146 | 807 / 547 / 671 | kein Gewinn |
+| 2026-12-01 10:48 | r22 + `THIN_THREADS=4` | x16 | 11 / 11 / 11 | 10 / 10 / 10 | 133 / 136 / 138 | 556 / 668 / 1.746 | schlechter (91–92 ms) |
+| 2026-12-01 11:06 | r22 + `CARD_AWAKE=1` | x16 | 12 / 12 / 12 | 10 / 10 / 10 | 140 / 148 / 142 | 1.140 / 2.397 / 522 | kein Gewinn |
+| 2026-12-01 11:30 | r22 + `THIN_THREADS=8` | x16 | 12 / 12 / 12 | 11 / 11 / 11 | 139 / 134 / 135 | 780 / 505 / 546 | **Bildzeit 82,8 / 82,9 / 79,8 ms** → ins Profil |
+| 2026-12-01 11:50 | r22 + `THIN_THREADS=10` | x16 | 11 / 12 / 12 | 11 / 10 / 10 | 149 / 144 / 139 | 246 / 676 / 829 | 87,2 / 85,8 / 84,2 ms, schlechter als 8 |
 
 ---
 

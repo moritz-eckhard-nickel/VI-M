@@ -24,13 +24,15 @@
   log by [`scripts/moritz-playbench.py`](scripts/moritz-playbench.py) (frames a
   second, p95, and the textures that slot eviction let go and that were wanted
   again within 2 s, the white ones).
-- **Where it stands (round 19, 2026-12-01)**: 12-13 frames a second in the
-  open world in all runs (p95 132-141 ms), CPU-bound: the submitting thread takes
-  about 108 ms a frame, a third of it buffer refreshes that copy nothing; the
-  card is about 82 % busy. The card's memory is full. Round 19 merged upstream's
-  main and keeps a slot's last texture while a new one uploads
-  (`VICTORY_KEEP_SHOWN=2`): the gray stand-in was shown 42 % less often, at the
-  same frame rate.
+- **Where it stands (round 22, 2026-12-01)**: 12 frames a second in the
+  open world in all runs (frame median 80-83 ms, p95 134-139 ms). The card and
+  the CPU are about level: the card waits some 16 ms a frame for the submitting
+  thread, which works 68 ms of a 74 ms frame (a third of it buffer refreshes
+  that copy nothing). A sampling profile shows no single hot spot. The list
+  translators matter: 8 of them (`VICTORY_THIN_THREADS=8`, in the start profile)
+  beat the default 6 by about 5 % in frame time, 4 and 10 are slower. The card's
+  memory is full; a slot keeps its last texture while a new one uploads
+  (`VICTORY_KEEP_SHOWN=2`, the gray stand-in shown 42 % less often).
 - **Learned the hard way**: pull requests measured at 30+ fps on 12-16 GB cards
   can hurt here. Round 18 took three of them out again: #4493 and #4509
   (texture hash turns every 64th frame, new textures cold: up to 4 s late at
