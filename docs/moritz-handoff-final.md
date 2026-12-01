@@ -1,5 +1,8 @@
 # Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 23c (2026-12-01)
 
+> **Seit R24b gilt `HANDOFF.md` im Repo-Wurzelordner als Einstieg** (Stand, Regeln, To-dos). Dieses Dokument ist das
+> Nachschlagewerk für die Runden davor.
+>
 > **Neuer Chat? Hier anfangen.** Zuerst **Abschnitt 0** (Stand, R24, R25, To-dos), dann den Rest und
 > `E:\gta6\moritz-build\BUILD-INFO.md` (oberster Eintrag). Worktrees: `E:\gta6\r22` (Branch `r22` = R23c, gepusht),
 > `E:\gta6\r24` (Branch `r24`, R24 in Arbeit). Abschnitt 9 ist der ältere Plan; was gilt, steht in Abschnitt 0.

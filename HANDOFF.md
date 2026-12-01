@@ -217,10 +217,11 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 
 ### Stand der Prüfung R24b
 
-- clippy `-D warnings` ohne `--all-features`: grün nach dem Test-Fix. `--all-features`: siehe Abschnitt 9.
-- Lib-Tests `victory-gpu`: Der Lauf kompilierte wegen des Tests oben nicht. Nach dem Fix muss er neu laufen.
-  Bekannt wackelig: `host::refresh_tests::only_what_differs_goes_up`, einzeln wiederholen.
-- Release-Build: siehe Abschnitt 9.
+- clippy `--workspace --all-targets -D warnings`: grün, mit und ohne `--all-features`.
+- Lib-Tests `victory-gpu`: **1.304 grün, 0 rot**, 76 ignoriert. Bekannt wackelig (hier grün):
+  `host::refresh_tests::only_what_differs_goes_up`.
+- Release-Build ist fertig: `victory.exe` = `victory-r24b.exe`, SHA-256
+  `ce8e8f800e1560a427096d969b836366399cef8e7d8bec5dee6506fb4d20395e`.
 - **Nicht gespielt, nicht gemessen, kein Screenshot-Bogen.** Shader-PRs #4683/#4680 und `RT_SKIP_DEAD` sind die
   größten Risiken für Bildfehler.
 
@@ -300,10 +301,9 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 
 ## 9. Offene Punkte direkt nach diesem Handoff
 
-<!-- STATUS-START -->
-- Release-Build R24b und clippy `--all-features`: siehe Nachtrag unten.
-<!-- STATUS-END -->
-- Lib-Tests `victory-gpu` auf r24b laufen lassen (`CARGO_TARGET_DIR=E:/gta6/moritz-local/target cargo test --locked -p victory-gpu --lib`).
-- Erster R24b-Start = Preload ~55 min.
-- BUILD-INFO, README und `docs/moritz-handoff-final.md` sind für R24/R24b noch **nicht** nachgezogen. Diese Datei
-  ist bis dahin die Quelle.
+- Build, clippy (beide Varianten) und Tests sind grün (Abschnitt 6).
+- R24b ist nach `E:\gta6\gta6` kopiert, aber **noch nicht gestartet**. Der erste Start ist ein Preload von ~55 min.
+- Den Branch `moritz-r24b` gibt es nur im Fork, **nicht** auf `main`. Wie er nach `main` kommt: Abschnitt 7, Punkt 9.
+- BUILD-INFO hat einen R24b-Eintrag.
+- README und `docs/moritz-handoff-final.md` sind für R24/R24b noch **nicht** nachgezogen. Bis dahin ist diese Datei
+  die Quelle.
