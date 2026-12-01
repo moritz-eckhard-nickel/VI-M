@@ -568,6 +568,8 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// Guarded instructions [`lane_uniform`] lowers in every lane, by block and index.
+    ungated: HashSet<(usize, usize)>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -1791,6 +1793,12 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::new()
         };
+        let (uniform, ungated) = match &exchange {
+            Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &lds_order.unstable)
+            }
+            _ => (HashSet::new(), HashSet::new()),
+        };
         Lower {
             scalar_mask_words,
             s,
@@ -1878,12 +1886,8 @@ impl<'a> Lower<'a> {
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
-            uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => {
-                    lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &lds_order.unstable)
-                }
-                _ => HashSet::new(),
-            },
+            uniform,
+            ungated,
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -6115,6 +6119,9 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        if self.ungated.contains(&(b, i)) {
+            return Ok(None);
+        }
         match self.x.st.guards[b][i] {
             None => Ok(None),
             Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
