@@ -1,8 +1,8 @@
-# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 22 (2026-12-01)
+# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 23c (2026-12-01)
 
-> **Neuer Chat? Hier anfangen.** Lies dieses Dokument ganz, dann `E:\gta6\moritz-build\BUILD-INFO.md`
-> (oberster Eintrag). Arbeits-Worktree: `E:\gta6\r22` (Branch `r22`; für die nächste Runde einen neuen
-> Worktree von `moritz-low-vram` anlegen). Der erste Schritt ist Abschnitt 9, Schritt 0.
+> **Neuer Chat? Hier anfangen.** Zuerst **Abschnitt 0** (Stand, R24, R25, To-dos), dann den Rest und
+> `E:\gta6\moritz-build\BUILD-INFO.md` (oberster Eintrag). Worktrees: `E:\gta6\r22` (Branch `r22` = R23c, gepusht),
+> `E:\gta6\r24` (Branch `r24`, R24 in Arbeit). Abschnitt 9 ist der ältere Plan; was gilt, steht in Abschnitt 0.
 
 Dieses Dokument ersetzt als Einstieg alle älteren Notizen. Die Runden im Detail stehen in
 `docs/moritz-low-vram-handoff.md`, Build-Hashes in `E:\gta6\moritz-build\BUILD-INFO.md`.
@@ -23,15 +23,161 @@ Zellen-Test, kein Prolog-Autotest, keine anderen Szenen.
 
 ---
 
+## 0. Stand nach R23c und was als Nächstes kommt (R24, R25, To-dos)
+
+> Das ist der wichtigste Abschnitt für den nächsten Chat. Erst lesen, dann Abschnitt 1–11 als Nachschlagewerk.
+
+### 0.1 Wo wir stehen (2026-12-01 abends)
+
+| Was | Stand |
+|---|---|
+| Spiel-Exe | `E:\gta6\gta6\victory.exe` = **R23c** (Kopie `victory-r23c.exe`), Vorgänger `victory-r23.exe`, `victory-r22.exe` |
+| Code R23c | Worktree `E:\gta6\r22`, Branch `r22`: R22 + `d3d24ce34` (ASK_WIDE) + `e02fc820a` (MIP_SKIP) + diese Doku. Gepusht nach `origin/main` und `origin/moritz-low-vram`. |
+| Code R24 | Worktree `E:\gta6\r24`, Branch `r24` (von R23 **ohne** MIP_SKIP), 8 Merges, **ungebaut, clippy nicht fertig** (Abschnitt 0.3) |
+| Startprofil für Moritz | `moritz-start-r23c.cmd`: Series S **720p** (DLSS Quality = Maximum der Series S), kein FG, kein Limit, `THIN_THREADS=8`, `KEEP_SHOWN=2`, **`VICTORY_MIP_SKIP=2`** |
+| Andere Profile | `moritz-start-performance` (540p, R22-Schalter, ohne MIP_SKIP), `moritz-start-framegen`, `moritz-start-fg10.ps1` (FG 2x + 10 echte fps über `VICTORY_FRAME_PACE=100`) |
+| fps | Autotest 540p: 12 fps, Median-Bildzeit 82–88 ms. Spiel-Logs: R23 12 fps (79,6 ms), R23c 720p+MIP_SKIP=1 13 fps (80,6 ms, Menüminuten schönen den Median). Moritz: 720p+MIP_SKIP **fühlt sich klar flüssiger an**, kein sichtbarer Unterschied. |
+
+**Moritz' Wünsche (Stand R23c):**
+- 720p Series S bleibt die Basis: Im Spiel brachte 540p → 720p **+1,2 fps** statt weniger. Die Karte ist also nicht pixelgebunden.
+- Texturen: **Menschen (Peds, Gesichter) volle Auflösung**, alles andere (Pflanzen, Straßen, Gebäude …) so niedrig, wie es fps bringt.
+- Stabilität zählt so viel wie der Schnitt. 12–13 fps sind okay, wenn sie stabil sind; Einbrüche auf 2–6 fps nicht.
+- Keine Perf-Tests ohne sein Okay (2026-12-01 19:37: „hör auf mit den Tests“). Vor jedem Autotest fragen.
+- Nach R25 ein komplettes Handoff, mit dem ein neuer Chat ohne Vorwissen weitermachen kann.
+
+### 0.2 R23 und R23c: Ergebnisse
+
+**R23-Schaltertests** (Autotest 540p, je 3 Läufe, Basis 12/12/12 fps, 87,7/85,8/85,0 ms, p95 ~143 ms):
+
+| Schalter | fps | Bildzeit ms | p95 ms | Urteil |
+|---|---|---|---|---|
+| `ASK_WIDE=1` (eigener Code, Write-Watch auf Helfer verteilt) | 12/12/12 | 85,0/85,5/84,7 | 140–147 | gleich, bleibt aus |
+| `SEND_FREE_FIRST=1` | 12/12/12 | 84,4/84,0/83,5 | 135–147 | ~2 ms, im Rauschen; einzeln sauber; aus |
+| `WIDE_THREADS=6` | 12/12/12 | 87,5/83,0/84,3 | 136–144 | Streuung, aus |
+| `ASK_FIRST=1` | 12/12/12 | 84,9/87,1/84,6 | 140–144 | aus |
+| `CARD_STEPS_LEARN=1` + `LATE_FILLS=1` | 12/12/12 | 89,4/87,6/86,4 | **102–109** | scheinbar stabiler, **aber in Kombination Grafikfehler**, aus |
+| `SWEEP_AHEAD=1` | 12/–/12 | 83,6/86,3 | 139–141 | Lauf 2 kam nie zur Messung (Absturz/Hänger), aus |
+| `PRESENT_ASIDE=1` + `PACE=auto` | 10/10/10 | 100,1 | 106–108 | auf 10 fps gedeckelt, aus |
+| `FRAME_PACE=auto` + `PACE_AT_PRESENT=1` | 12/12/11 | 83,7/83,0/86,8 | 113–133 | etwas ruhiger, nicht weiter getestet |
+
+**Grafikfehler-Fund:** `SEND_FREE_FIRST` + `CARD_STEPS_LEARN` + `LATE_FILLS` zusammen → fast schwarze Bilder, schwarzer
+Himmel, Magenta-/Blaustich (Kontaktbogen lokal `moritz-local\shots\r23-kombi-bogen.jpg`). Jeder Schalter einzeln war sauber
+(`r23-einzeln-bogen.jpg`); `CARD_STEPS_LEARN` allein 10 fps. **Lehre:** Besseres p95 kann heißen, dass Arbeit ausfällt. Jeder
+Gewinner bekommt einen Screenshot-Bogen (`moritz-local\r16\shots-during.ps1`), bevor er ins Profil kommt.
+
+**R23c: `VICTORY_MIP_SKIP=<n>`** (Commit `e02fc820a`, `crates/victory-gpu/src/resource.rs`):
+- Texturen, die der Titel befüllt (keine Render-Targets), 2D, mit mehreren Mip-Stufen und ab `VICTORY_MIP_SKIP_MIN`
+  (512) Pixeln Kante kommen ohne ihre obersten n Stufen auf die Karte. n=1: −75 % Speicher je Textur, n=2: ~−94 %.
+- Umsetzung: `skip_floor()` hebt in `base_level()` die erste Stufe an. Den Rest macht der vorhandene Weg für Kopien ab einer
+  Stufe (`host.base`, `descriptor::host::from_base` verschiebt die Ansichten, `want_level` holt keine größeren Stufen zurück).
+  Test `mip_skip_leaves_out_top_levels_of_large_textures_only`.
+- Gespielt (Moritz, 23,6 min, 720p, MIP_SKIP=1): kein Absturz, kein sichtbarer Unterschied, fühlbar flüssiger; verdrängt
+  5.000/min statt 6.100/min. Mit MIP_SKIP=2 ist nichts gemessen und kein Bildvergleich gemacht.
+- Achtung: `VICTORY_SMALL_WHEN_FULL=1` (benutzt denselben Weg) stürzte früher ab (0x80070057, Abschnitt 11). Mit MIP_SKIP ist
+  bisher kein Absturz gesehen; tritt einer auf, dort zuerst suchen.
+
+**Handtest 2026-12-01 (Moritz)**, Notizen lokal `moritz-local\r16\handtest-r23.md`:
+- Weiße Lichtpunkte im Haus (Staubpartikel ohne Textur), Licht/Schatten im Haus pulsieren leicht.
+- Spiegelungen kaputt (Autos): Das Log meldet ~960 Raytracing-Durchgänge pro Bild, die absichtlich wegfallen („without the
+  structure builder“).
+- Zickzack-/Rautenmuster auf Wasser und Boden, in vielen Spiegelungen; Whirlpool kaputt → eher falsch gelesene Textur
+  (Format, Swizzle, Adressierung) oder Kachelraster eines Lichtdurchgangs. Kein Geometriefehler.
+- Hände/Handy 1,5–2 s weiß; Pflanzen 3–4 s weiß (mit FG). In der Minute der weißen Bäume wurde **nichts verdrängt**: Das
+  war die Warteschlange der Erst-Uploads (der älteste fällige Slot ~20 Bilder alt), nicht Eviction.
+- Beim schnellen Fahren: Ferntexturen und Autos mit wenigen Polygonen, 1–2 s bis scharf; schwarze Flecken im Boden;
+  verdrängt bis 14.000/min, p95 285–410 ms. Fahren ist der schlimmste Fall.
+- Boden anschauen: 16–17 fps. Minimum beim Spielen ~8 fps.
+- FG 2x + Limit 10: sehr gleichmäßig (10 % = 10 fps), aber mehr weiße Pflanzen (FG braucht 1,5–2 GB).
+
+### 0.3 R24: was gemacht ist und was fehlt
+
+Worktree `E:\gta6\r24`, Branch `r24`, Basis R23 (ohne MIP_SKIP). Merges:
+
+| Commit | Inhalt |
+|---|---|
+| `4bc305ec8` | upstream/main 5fabb46ea: neues F1-Menü und F3-Panel; Fork-Zeilen übernommen (`menu.rs`: ASPECT_RATIO, PROMPTS, SAMPLED_EVICT; `panel.rs`: 12 Zähler, `no_pipeline_all`, `memguard::put_off`, `retire`) |
+| `ce3e991ba` | #4635 `VICTORY_PRESENT_PACE` (gleichmäßige Presents; greift nur ohne Streamline-Proxy, **prüfen, ob es mit DLSS überhaupt wirkt**) |
+| `9ec8622db` | #4488 längste Spanne zuerst, verschachteltes `wide_each_scoped` |
+| `350d31eb3` | #4639 DirectStorage-Worker-Priorität |
+| `28bbb1969` | #4444 kleine Deskriptor-Kopien auf dem Stack |
+| `c491999de` | #4757 Fills nach Bytes, Journal ohne tote Writes (beide Schalter im Spiel aus) |
+| `1dddb16ee` | #4683 Shader-Reads sinken zum Block (`SHADER_SINK`), Cache-Schlüssel 54 |
+| `e69415f4d` | #4680 `GUARDED_UNIFORM`, Cache-Schlüssel 55 |
+
+Verworfen: #4817 (8-GB-Speicherabrechnung), #4837 (Sammel-PR mit sieben Standardänderungen), #4807 (braucht Compiler-Umbau).
+
+**Noch zu tun für R24:**
+1. `git cherry-pick e02fc820a` (MIP_SKIP) und die Doku-Commits aus `r22` nach `r24`.
+2. `cargo clippy --workspace --all-targets --locked -- -D warnings` (lief, wurde abgebrochen, kein Ergebnis), dann mit
+   `--all-features`. Fehler aus den Konfliktauflösungen erwartet (UI-Merge, #4635-Port, #4488, #4680).
+3. Tests, Release-Build (`build-pause.ps1`, damit Messfenster frei bleiben).
+4. **Preload-all** (~55 min, die Shader-PRs ändern den Übersetzer).
+5. Mit Moritz' Okay: Autotest R24 gegen R23c im **720p-Profil** (`-Profile r23c`), dann `PRESENT_PACE` an/aus.
+6. Screenshot-Bogen gegen Grafikfehler (Shader-PRs!).
+7. Danach #4757-Schalter einzeln; Kandidaten: #4817 nur der Kern (`lookup_buffer` ohne Write-Lock), #4576 gegen ASK_WIDE,
+   #4558, RAZDA FreshTable/TemplateTable (`State::tables` 6,5 %).
+
+### 0.4 R25: der Plan (radikal, ohne neue Grafikfehler)
+
+Grundlage: `E:\gta6\moritz-local\r16\denkarbeit-r25.md` (lokal). CPU (Submit-Thread ~62 ms) und GPU (~63 ms) sind
+beide am Anschlag; Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Reihenfolge nach Moritz:
+
+1. **Texturen nach Inhalt (Menschen voll, Rest runter).** Beim Upload weiß der Code nicht, was eine Textur zeigt.
+   Plan:
+   - Mit `VICTORY_CARD_METER_PIPELINES=1` (lief noch **nie**) und Screenshots die Pipelines finden, die Haut, Haare,
+     Augen und Kleidung zeichnen (z. B. eine Pipeline nach der anderen über einen Debug-Schalter einfärben).
+   - Neuer Schalter, z. B. `VICTORY_MIP_FULL_PIPELINES=<hash,…>`: Bindet ein Draw dieser Pipelines eine Textur, ruft der
+     Draw-Pfad (`draw.rs`, `State::bind`/`prepare_for`) `resource::want_level(this, 0)` mit Ausnahme vom `skip_floor`
+     auf. Die Kopie wird dann mit allen Stufen neu gemacht; den Mechanismus gibt es schon.
+   - Alles andere: `MIP_SKIP=2`, Pflanzen ggf. 3 (gleiches Prinzip über Alpha-Test-Pipelines, also Pixel-Shader mit
+     `discard`).
+2. **Shader schneller.** Erst messen: `CARD_METER_PIPELINES=1` gibt die 48 teuersten Pipelines pro Bild. Dann die
+   Top 5 im Übersetzer ansehen: Waterfall-Schleifen bei nicht-uniformem Deskriptor-Index, 64-Bit-Emulation, fehlende
+   Wave-Ops, zu breite UAV-Barrieren. Dazu die Zickzack-Spiegelungen und den Whirlpool per Capture eingrenzen.
+3. **Leere Refreshes.** 5.524 Refreshes pro Bild, davon 4.776 ohne Kopie, 19 ms auf dem Submit-Thread.
+   `FLUSH_FAST_NOOP` brachte nichts, also kostet das Drumherum. Zuerst Zeit für leere und volle Refreshes getrennt
+   zählen, dann die leeren gar nicht erst anlegen.
+4. **Bus-Spur (Hypothese, ungeprüft):** 2,9 GB „Fenster“ auf Titelspeicher liegen im PC-RAM und werden über PCIe
+   gelesen (Turing hat kein Resizable BAR). Test ohne Code: `nvidia-smi dmon -s pucvt` neben einem Lauf (rxpci, Leistung).
+   Mit dem Platz, den MIP_SKIP frei macht, `VICTORY_CARD_WINDOWS_PERCENT` 85/90 einzeln testen.
+5. **Upload-Schlange:** Laub und große Flächen in der Schlange vorziehen (weiße Pflanzen sind Erst-Uploads, keine
+   Eviction).
+6. **Native 1080p** (Series X + DLAA) erst messen, wenn MIP_SKIP Platz schafft: Series X ändert auch Details und VRAM.
+
+**Testverfahren ab R25** (mit Moritz abgesprochen):
+- Große Hebel (MIP_SKIP, Auflösung): 2 Läufe; Schalter-Feintuning (1–3 ms Effekt): 3 Läufe.
+- Neues Skript geplant: **ein Spielstart pro Block, 3 Messfenster hintereinander** (je eigene Messmarke, 20 s Pause,
+  gleiche Bewegung). Spart ~40 % Zeit. Fenster 1 = kalt, 2–3 = warm; immer gleiche Fensternummer vergleichen.
+  Vorher einmal prüfen, dass Fenster 1 einem Einzellauf entspricht.
+- Neben dem Median immer p99, das längste Bild und die Zahl der Bilder über 200 ms auswerten.
+- Gewinner erst nach Screenshot-Bogen ins Profil.
+
+### 0.5 To-do-Liste (in dieser Reihenfolge)
+
+- [ ] R24 fertigstellen (0.3, Punkte 1–6), **Autotests nur mit Moritz' Okay**.
+- [ ] Mehrfenster-Testskript bauen und gegen Einzellauf prüfen.
+- [ ] R25.1: Pipelines der Menschen finden, `MIP_FULL_PIPELINES` bauen, Bildvergleich Gesicht nah mit MIP_SKIP 0/2.
+- [ ] R25.2: `CARD_METER_PIPELINES=1`-Lauf, Top-5-Shader angehen; Zickzack/Whirlpool per Capture.
+- [ ] R25.3: Leer-Refresh-Zähler, dann leere Refreshes vermeiden.
+- [ ] R25.4: `nvidia-smi dmon`-Lauf (Bus), dann `CARD_WINDOWS_PERCENT` einzeln.
+- [ ] R25.5: Upload-Schlange priorisieren (Laub zuerst).
+- [ ] Danach: Handoff komplett neu schreiben (Moritz' Auftrag), neuer Chat übernimmt.
+- [ ] Für Moritz, optional: RAM läuft mit 2133 MHz (2× Corsair 3600C18 + 2× G.Skill 2666C19). Im BIOS manuell
+  DDR4-2666, CL19-19-19-43, 1,20 V (nicht XMP 3600). Nur ein Vorschlag, nie selbst ändern.
+- [ ] Laufend: stündlicher PR-Scan (`pr-scan.ps1`), nur lesen.
+
+---
+
 ## 1. Kurzstand
 
 | Was | Stand |
 |---|---|
-| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R22 (Hash siehe BUILD-INFO) |
-| Exe | `E:\gta6\gta6\victory.exe` = R22, Kopie `victory-r22.exe`; Vorgänger `victory-r21.exe`, `victory-r20.exe`, `victory-r19.exe`, `victory-r18b.exe`, `victory-r18.exe` (schlecht) |
+| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R23c (Hash siehe BUILD-INFO) |
+| Exe | `E:\gta6\gta6\victory.exe` = R23c, Kopie `victory-r23c.exe`; `victory-r23.exe`, `victory-r22.exe`; Vorgänger `victory-r21.exe`, `victory-r20.exe`, `victory-r19.exe`, `victory-r18b.exe`, `victory-r18.exe` (schlecht) |
 | R19 | Open-World-Autotest (`moritz-openworld.ps1`, Abschnitt 5); upstream/main 7d93ee075 (35 Commits); #4341 Profiler (nur Diagnose-Build), #4376 Flacker-Zeile, #4644 (nur Schalter, Standard gleich), #1938 (14-fps-Lock mit FG/Reflex); Profil + `VICTORY_KEEP_SHOWN=2` (#4602) |
 | Im Spiel getestet | R18 (2026-12-01, 00:45–00:57): schlechter als R17b (weiß, Low-Poly, Licht im Haus). R18b und R19 **nicht gespielt**, nur Autotest. Bei R19 auf kurz falsche Texturen achten (`KEEP_SHOWN=2` zeigt bis zu ~10 Bilder die alte Textur statt grau; aus mit `--set VICTORY_KEEP_SHOWN=1`). |
 | R22 | Profil + `VICTORY_THIN_THREADS=8` (6 waren Standard): Median-Bildzeit 82,6–87,9 → 79,8–82,9 ms, 10 % 11/11/11. Code: #4774 Teil 1 sicher portiert (`VICTORY_FLUSH_FAST_NOOP=1`, aus, ohne Gewinn gemessen). `CARD_AWAKE=1` ohne Gewinn. |
+| R23 / R23c | R23: ASK_WIDE (eigener Code) + 8 Schaltertests, kein Gewinn, Kombi mit Grafikfehlern (Abschnitt 0.2). R23c: `VICTORY_MIP_SKIP`, Profil `moritz-start-r23c` (720p, MIP_SKIP=2) |
 | Letzte Messung offene Welt | Autotest R22 + `THIN_THREADS=8`: 12 / 12 / 12 fps, 10 % 11/11/11, p95 134–139 ms; R21: 11 / 12 / 12 fps, p95 116–139 ms; R20 12 (4 Läufe); R19 13 / 12 / 12; R18b 12,0 (Basis x16). Grauer Platzhalter mit `KEEP_SHOWN=2` −42 %. Karte 85–89 % belegt (R20: 94–97 %), Abschnitt 8.2a. |
 | Engpass | **CPU und GPU fast gleichauf** (Abschnitt 8.2a): Submit-Thread ~60 ms + Rückkopieren 25–30 ms pro Bild, Karte 85–89 % belegt. 20 fps brauchen beide Seiten halbiert. |
 | VRAM | Voll: 6,1 von 6,9 GB Budget im Spiel; etwa 10.000 gezeigte Texturen pro Minute werden verdrängt. |
@@ -84,6 +230,15 @@ aus, macht Claude die Aufgabe selbst.
    `WC_BAR=0` zusammen brachten 4,5 fps und froren den ganzen PC ein (Neustart nötig). VRAM-Hebel immer
    **einzeln** testen.
 9. Antworten an Moritz auf Deutsch.
+10. **Keine Autotests ohne Moritz' Okay** (seit 2026-12-01 abends). Eine abgebrochene Testkette ganz beenden:
+    `TaskStop` allein reicht nicht, die `bash`-Kette, `moritz-openworld`, `moritz-autotest` und `moritz-input` laufen
+    sonst weiter und starten das Spiel neu. Prozesse nach Befehlszeile suchen und beenden; nie ein Spiel, das
+    Moritz selbst gestartet hat (Elternprozess prüfen).
+11. Builds dürfen laufen, während das Spiel lädt oder Shader baut, aber nicht im Messfenster:
+    `E:\gta6\moritz-local\r16\build-pause.ps1` friert cargo/rustc/clippy-driver/link dort ein.
+12. Die Startskripte nehmen die im F1-Menü gespeicherten Zeilen `VICTORY_MENU_(CONSOLE|DLSS|S_RES|FRAMEGEN)`
+    bei jedem Start heraus; die Auflösung gehört also ins Profil (`--dlss quality` = 720p bei Series S).
+    Zum Testen geht auch `--set VICTORY_MENU_S_RES=540`.
 
 ---
 
@@ -389,10 +544,27 @@ aus dem Scan 2026-12-01 03:30: #4653 (Write-Watch nur neue Zeilen, `VICTORY_HEAP
 | 2026-12-01 11:06 | r22 + `CARD_AWAKE=1` | x16 | 12 / 12 / 12 | 10 / 10 / 10 | 140 / 148 / 142 | 1.140 / 2.397 / 522 | kein Gewinn |
 | 2026-12-01 11:30 | r22 + `THIN_THREADS=8` | x16 | 12 / 12 / 12 | 11 / 11 / 11 | 139 / 134 / 135 | 780 / 505 / 546 | **Bildzeit 82,8 / 82,9 / 79,8 ms** → ins Profil |
 | 2026-12-01 11:50 | r22 + `THIN_THREADS=10` | x16 | 11 / 12 / 12 | 11 / 10 / 10 | 149 / 144 / 139 | 246 / 676 / 829 | 87,2 / 85,8 / 84,2 ms, schlechter als 8 |
+| 2026-12-01 13:00 | r23 (ASK_WIDE als Schalter, aus) | x16 | 12 / 12 / 12 | 11 / 11 / 11 | 145 / 145 / 143 | 539 / 860 / 2.339 | Bildzeit 87,7 / 85,8 / 85,0 ms |
+| 2026-12-01 13:22 | r23 + `ASK_WIDE=1` | x16 | 12 / 12 / 12 | 11 / 10 / 11 | 141 / 147 / 140 | 295 / 581 / 1.141 | 85,0 / 85,5 / 84,7 ms, gleich |
+| 2026-12-01 13:43 | r23 + `SEND_FREE_FIRST=1` | x16 | 12 / 12 / 12 | 11 / 11 / 11 | 135 / 147 / 139 | 1.018 / 1.271 / 831 | 84,4 / 84,0 / 83,5 ms |
+| 2026-12-01 14:03 | r23 + `WIDE_THREADS=6` | x16 | 12 / 12 / 12 | 10 / 11 / 11 | 144 / 138 / 136 | – | 87,5 / 83,0 / 84,3 ms |
+| 2026-12-01 14:24 | r23 + `ASK_FIRST=1` | x16 | 12 / 12 / 12 | 11 / 11 / 11 | 141 / 144 / 141 | 662 / 612 / 1.817 | 84,9 / 87,1 / 84,6 ms; ein Bild 391 ms |
+| 2026-12-01 14:44 | r23 + `CARD_STEPS_LEARN=1` + `LATE_FILLS=1` | x16 | 12 / 12 / 12 | 10 / 11 / 11 | 109 / 105 / 102 | 1.736 / 383 / 341 | 89,4 / 87,6 / 86,4 ms; zusammen mit SEND_FREE_FIRST **Grafikfehler** |
+| 2026-12-01 15:00 | r23 + `SWEEP_AHEAD=1` | x16 | 12 / – / 12 | 11 / – / 11 | 139 / – / 141 | 502 / – / 1.040 | Lauf 2 nie gemessen (Absturz/Hänger) |
+| 2026-12-01 15:19 | r23 + `PRESENT_ASIDE=1` + `PACE=auto` | x16 | 10 / 10 / 10 | 10 / 10 / 10 | 108 / 106 / 107 | 1.424 / 422 / 1.614 | 100,1 ms, auf 10 fps gedeckelt |
+| 2026-12-01 15:39 | r23 + `FRAME_PACE=auto` + `PACE_AT_PRESENT=1` | x16 | 12 / 12 / 11 | 11 / 11 / 10 | 113 / 120 / 133 | 1.284 / 671 / 496 | 83,7 / 83,0 / 86,8 ms |
+| 2026-12-01 15:55 | r23 Bildprüfung je 1 Lauf: Basis / SEND_FREE / CARD_STEPS_LEARN / LATE_FILLS | x16 | 12 / 12 / 10 / 12 | 11 / 11 / 9 / 11 | 136 / 141 / 123 / 143 | 222 / 2.321 / 206 / 629 | 82,3 / 84,0 / 106,3 / 84,9 ms; alle einzeln sauber |
+| 2026-12-01 17:51 | r23 performance (Spiel-Log Moritz, 22 min) | x16 | 12 | 9 | (Median 79,6 ms) | 2.910 gesamt | 6.100 verdrängt/min, Fahren p95 bis 410 ms |
+| 2026-12-01 18:14 | r23 FG 2x + Limit 10 (Spiel-Log, 41 min) | x16 | 10–11 (echt) | 10 | (100 ms) | 5.064 gesamt | 4.900/min; Pflanzen 3–4 s weiß |
+| 2026-12-01 18:09 UTC | r23c 720p + `MIP_SKIP=1` (Spiel-Log, 24 min) | x16 | 13 | 9 | (Median 80,6 ms) | 3.901 gesamt | 5.000/min; Moritz: flüssiger, kein Unterschied sichtbar |
 
 ---
 
 ## 11. Offene Punkte und bekannte Probleme
+
+- Zickzack-/Rautenmuster in Spiegelungen und auf Wasser, Whirlpool kaputt, weiße Staubpartikel im Haus, kaputte
+  Spiegelungen an Autos (Raytracing-Durchgänge fallen weg): Abschnitt 0.2, Handtest 2026-12-01.
+- Neongrüne Bäume in der Ferne (LOD/Impostor) wieder gesehen (2026-12-01 18:05).
 
 - R19-Preload (2026-12-01): 89.071 Pipelines, 0 fehlerhaft, 12 min; zwei Compute-Shader übersetzen nicht
   (`shader does not translate`, 71883e40620a567a und 34992f2b65a789a5), ihre Dispatches fallen weg.

@@ -24,7 +24,18 @@
   log by [`scripts/moritz-playbench.py`](scripts/moritz-playbench.py) (frames a
   second, p95, and the textures that slot eviction let go and that were wanted
   again within 2 s, the white ones).
-- **Where it stands (round 22, 2026-12-01)**: 12 frames a second in the
+- **Where it stands (round 23c, 2026-12-01)**: still about 12 frames a second
+  in the open world. Round 23 tested eight switches (none gained a frame; three
+  of them together turned the picture black and magenta, so a switch now gets a
+  screenshot sheet before it goes into a profile). Round 23c adds
+  `VICTORY_MIP_SKIP=<n>`: large textures the title fills (512 texels a side and
+  up) are kept on the card without their first n levels, a quarter or a
+  sixteenth of their memory. The scene is drawn at 720p at most on the Series S
+  profile, where those levels are hardly ever sampled. The start profile
+  `moritz-start-r23c` uses 720p (it ran faster than 540p in play) and
+  `MIP_SKIP=2`. Next: textures by content (people at full size), the costliest
+  shaders, and refreshes that copy nothing (the handoff's section 0).
+- **Round 22**: 12 frames a second in the
   open world in all runs (frame median 80-83 ms, p95 134-139 ms). The card and
   the CPU are about level: the card waits some 16 ms a frame for the submitting
   thread, which works 68 ms of a 74 ms frame (a third of it buffer refreshes
