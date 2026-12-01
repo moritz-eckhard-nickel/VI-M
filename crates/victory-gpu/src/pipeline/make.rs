@@ -159,11 +159,24 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
 /// `safe`) skips `Skin`, `Hair`, and `ProbeTraceBvh` while keeping
 /// `CS_RaytraceVBuffer*` alive so water/specular reflection UAVs are never left
 /// uninitialized.
+///
+/// `VICTORY_RT_SKIP_DEAD=inputs` (Moritz's fork, round 25b) skips `Skin` and
+/// `Hair` only: the two that make geometry for the structure builder and write
+/// nothing a picture reads. `safe` on an RTX 2080 SUPER (round 24b, Moritz's
+/// play test of 2026-12-01) broke the shading everywhere: without
+/// `CS_ScreenProbes_TraceRays*_BVH` the screen probes keep what they held, as
+/// `left_out` says of `CS_ScreenProbes_ActivateRays`. Round 25 ran without any
+/// of it: the shading was better, and the submitting thread took 62 to 80 ms a
+/// frame where round 24b's took 48 to 52 (his two logs, other places in the
+/// world, so not a measurement of this switch alone).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeadRtPolicy {
     skip_dead: bool,
     skip_vbuffer: bool,
     skip_gather_copy: bool,
+    /// With `skip_dead`: the screen probes' BVH traces run all the same
+    /// (`VICTORY_RT_SKIP_DEAD=inputs`).
+    keep_probes: bool,
 }
 
 impl DeadRtPolicy {
@@ -179,15 +192,17 @@ impl DeadRtPolicy {
         } else {
             match mode.as_deref() {
                 Some("1") => (true, true),
-                Some("no_vbuffer" | "safe") => (true, false),
+                Some("no_vbuffer" | "safe" | "inputs") => (true, false),
                 _ => (false, false),
             }
         };
+        let keep_probes = skip_dead && mode.as_deref() == Some("inputs");
         let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
         Self {
             skip_dead,
             skip_vbuffer,
             skip_gather_copy,
+            keep_probes,
         }
     }
 
@@ -206,6 +221,7 @@ impl DeadRtPolicy {
                     skip_dead = policy.skip_dead,
                     skip_vbuffer = policy.skip_vbuffer,
                     skip_gather_copy = policy.skip_gather_copy,
+                    keep_probes = policy.keep_probes,
                     "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
                 );
             }
@@ -229,7 +245,7 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             Some(DeadRtKind::Hair) if policy.skip_dead => {
                 return Some("ray-tracing hair geometry pass without BVH, left out");
             }
-            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
+            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead && !policy.keep_probes => {
                 return Some("screen-probe BVH trace pass without BVH, left out");
             }
             Some(DeadRtKind::RaytraceVBuffer) if policy.skip_vbuffer => {
@@ -2986,6 +3002,7 @@ mod tests {
                 skip_dead: false,
                 skip_vbuffer: false,
                 skip_gather_copy: false,
+                keep_probes: false,
             }
         );
         assert_eq!(
@@ -2994,6 +3011,7 @@ mod tests {
                 skip_dead: false,
                 skip_vbuffer: false,
                 skip_gather_copy: false,
+                keep_probes: false,
             }
         );
         assert_eq!(
@@ -3002,6 +3020,7 @@ mod tests {
                 skip_dead: true,
                 skip_vbuffer: true,
                 skip_gather_copy: false,
+                keep_probes: false,
             }
         );
         assert_eq!(
@@ -3010,6 +3029,7 @@ mod tests {
                 skip_dead: true,
                 skip_vbuffer: false,
                 skip_gather_copy: false,
+                keep_probes: false,
             }
         );
         assert_eq!(
@@ -3018,6 +3038,17 @@ mod tests {
                 skip_dead: true,
                 skip_vbuffer: false,
                 skip_gather_copy: false,
+                keep_probes: false,
+            }
+        );
+        // `inputs`: the builder's geometry only, the probes' traces run
+        assert_eq!(
+            DeadRtPolicy::from_env(None, Some(s("inputs")), None),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_vbuffer: false,
+                skip_gather_copy: false,
+                keep_probes: true,
             }
         );
         assert_eq!(
@@ -3026,6 +3057,7 @@ mod tests {
                 skip_dead: false,
                 skip_vbuffer: false,
                 skip_gather_copy: true,
+                keep_probes: false,
             }
         );
         assert_eq!(
@@ -3034,6 +3066,7 @@ mod tests {
                 skip_dead: true,
                 skip_vbuffer: true,
                 skip_gather_copy: true,
+                keep_probes: false,
             }
         );
         assert_eq!(
@@ -3042,6 +3075,7 @@ mod tests {
                 skip_dead: false,
                 skip_vbuffer: false,
                 skip_gather_copy: false,
+                keep_probes: false,
             }
         );
         assert_eq!(
@@ -3050,6 +3084,7 @@ mod tests {
                 skip_dead: false,
                 skip_vbuffer: false,
                 skip_gather_copy: false,
+                keep_probes: false,
             }
         );
     }
@@ -3072,21 +3107,25 @@ mod tests {
             skip_dead: true,
             skip_vbuffer: true,
             skip_gather_copy: false,
+            keep_probes: false,
         };
         let skip_no_vbuffer = DeadRtPolicy {
             skip_dead: true,
             skip_vbuffer: false,
             skip_gather_copy: false,
+            keep_probes: false,
         };
         let gather_only = DeadRtPolicy {
             skip_dead: false,
             skip_vbuffer: false,
             skip_gather_copy: true,
+            keep_probes: false,
         };
         let default_off = DeadRtPolicy {
             skip_dead: false,
             skip_vbuffer: false,
             skip_gather_copy: false,
+            keep_probes: false,
         };
 
         let rt_skin = Pending::new_with(
@@ -3123,6 +3162,18 @@ mod tests {
             skip_no_vbuffer,
         );
         assert!(probes_safe.left_out.is_some());
+
+        // `inputs`: the builder's geometry is left out, the probes' traces run.
+        let inputs_only = DeadRtPolicy { keep_probes: true, ..skip_no_vbuffer };
+        for (name, out) in [
+            (&b"CSComputeSkinningRigidVelocity_1"[..], true),
+            (&b"CSGenerateHairVB"[..], true),
+            (&b"CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed"[..], false),
+            (&b"CS_RaytraceVBuffer_ShaderBinning_WithFar"[..], false),
+        ] {
+            let made = Pending::new_with(vec![shader("compute", name)], None, inputs_only);
+            assert_eq!(made.left_out.is_some(), out, "{}", String::from_utf8_lossy(name));
+        }
 
         let non_compute = Pending::new_with(
             vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],

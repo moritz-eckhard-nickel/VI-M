@@ -1,4 +1,4 @@
-# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25, 2026-12-01
+# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25b, 2026-12-01
 
 > **WICHTIG (2026-12-01 20:06):** GitHub hat am 2026-12-01 sowohl den Fork
 > `moritz-eckhard-nickel/VIctory-NVIDIA` als auch Upstream `trustno1-coder/VIctory-NVIDIA` gesperrt
@@ -30,8 +30,10 @@
 >   fps etwas höher, aber nicht angenehm, F1/fps-Anzeige hässlich, Start kam bei ihm mit 540p hoch.
 > - R25 nimmt `RT_SKIP_DEAD` raus, kürzt Texturen nur noch ab 2048 px um eine Stufe, lässt Menschen, Menü,
 >   Ladebildschirm und HUD voll, macht das Overlay schwarz, erzwingt 720p und hebt die Audio-Thread-Priorität.
-> - **R25 ist gebaut, aber nicht gespielt und nicht gemessen.** Der fps-Teil (stabile 20–30) braucht Messläufe,
->   für die Moritz' Okay fehlt (Abschnitt 7).
+> - **R25 hat Moritz am 2026-12-01 um 22:07 fünf Minuten gespielt** (Abschnitt 6b): Shading besser, aber im Haus
+>   noch falsch, Spiegelungen im Auto kaputt, Audio-Knackser maximal, mehr weiße Texturen, läuft schlecht.
+> - **R25b** (gleicher Branch `r25`, Profil `moritz-start-r25b.cmd`) ist die Antwort darauf, Abschnitt 6b.
+>   Noch nicht gespielt. Für „GPU-Last halbieren“ fehlt weiter die Messung pro Pipeline (Abschnitt 7, Punkt 0).
 
 > **Neuer Chat: Hier anfangen.** Diese Datei soll allein reichen. Das Nachschlagewerk mit allen alten Runden ist
 > `docs/moritz-handoff-final.md` (Abschnitte 1–11). Build-Hashes stehen in `E:\gta6\moritz-build\BUILD-INFO.md`.
@@ -123,7 +125,7 @@ Anschlag. Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Echte Gewi
 | `%LOCALAPPDATA%\victory` | Saves, `cache\` (Shader-Cache), `logs\`, `victory-settings.txt` |
 
 **Exes in `E:\gta6\gta6`:**
-- `victory.exe` = R25 (nach dem Build kopiert); Kopie `victory-r25.exe`.
+- `victory.exe` = R25b (nach dem Build kopiert); Kopie `victory-r25b.exe`. R25 liegt als `victory-r25.exe` daneben.
 - R24b liegt als `victory-r24b.exe` daneben.
 - R23c liegt als `victory-r23c.exe` daneben.
 - Ältere: `victory-r23.exe`, `victory-r22.exe`, `victory-r21.exe` …
@@ -137,7 +139,8 @@ Der Treiber-Shader-Cache ist nach Programmpfad geschlüsselt. Gespielt wird desh
 
 | Profil | Was |
 |---|---|
-| `moritz-start-r25.cmd` | **aktuell.** Series S 720p (`--dlss quality`), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=1` + `MIP_SKIP_MIN=2048`, `XMA_PRIORITY=2`; **kein** `RT_SKIP_DEAD` |
+| `moritz-start-r25b.cmd` | **aktuell.** Wie r25, aber `DSTORAGE_WORKERS=12` + `DSTORAGE_PRIORITY=-1`, `RT_SKIP_DEAD=inputs`, `MIP_SKIP=1` ab 512 px, kein `XMA_PRIORITY` (Abschnitt 6b) |
+| `moritz-start-r25.cmd` | R25 (mehr weiße Texturen, Audio schlecht). Series S 720p (`--dlss quality`), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=1` + `MIP_SKIP_MIN=2048`, `XMA_PRIORITY=2`; **kein** `RT_SKIP_DEAD` |
 | `moritz-start-r24b.cmd` | R24b (Shading kaputt, nicht mehr nehmen). Series S 720p (`--dlss quality` = Maximum der Series S), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=2`, `RT_SKIP_DEAD=safe` |
 | `moritz-start-r23c.cmd` | wie oben, ohne `RT_SKIP_DEAD` (für die R23c-Exe) |
 | `moritz-start-performance.cmd` | altes 540p-Profil (R22) |
@@ -263,10 +266,12 @@ Vergleich R23c (Log `...-180913-12728.log`, 540p, MIP_SKIP=1, 21,6 min): Median 
 4.682/min verdrängt. **R24b ist also bei fps gleich (Rauschen), bei der Optik schlechter.**
 
 Was der Log außerdem zeigt:
-- **MIP_SKIP spart praktisch kein VRAM.** Texturblöcke auf der Karte: ohne MIP_SKIP ~2.900 MB, Stufe 1 ~2.650 MB,
-  Stufe 2 ~2.700 MB. Der Texturtopf füllt sich immer bis zur Grenze (`dynamic_texture_cap` = Budget minus alles
-  andere minus 512 MB). Das Spiel streamt die meisten Texturen selbst schon klein; MIP_SKIP trifft vor allem die
-  wenigen voll geladenen (nahen) Texturen, also genau die, bei denen man es sieht.
+- **MIP_SKIP macht die Texturblöcke nicht kleiner, aber es schafft Platz in ihnen.** Texturblöcke auf der Karte:
+  ohne MIP_SKIP ~2.900 MB, Stufe 1 ~2.650 MB, Stufe 2 ~2.700 MB (belegt bleibt belegt). Die Kopien darin:
+  Stufe 1/2 ab 512 px 1,5–1,8 GB und „room“; R25 (Stufe 1 erst ab 2048 px) 2,4 GB und „no room, new textures
+  wait“. Folge: weiße Wieder-Uploads pro Minute (K) 80 (Stufe 2), 177 (Stufe 1), 295 (R25). **Die erste Fassung
+  dieses Absatzes („spart praktisch kein VRAM“) war falsch gelesen:** MIP_SKIP tauscht Schärfe gegen weiße
+  Texturen.
 - Die Karte ist voll, aber nicht mit Texturen: Budget ~6.950 MB, davon Render-Targets 1,4–1,6 GB, Kopien von
   Titel-Puffern 0,7 GB, Kartenkopien von Titelspeicher 0,56 GB, Fenster 0,25–0,45 GB, nicht gezählt 0,6–0,7 GB.
   Für Texturen bleiben ~2,6 GB. **3,4 GB Fenster auf Titelspeicher liegen im PC-RAM** (Bus-Hypothese, To-do 5).
@@ -299,6 +304,45 @@ Zehntausende, zieht `flat_pass` auch Welt-Texturen mit (dann `VICTORY_MIP_FULL_F
 
 Prüfung R25: siehe `E:\gta6\moritz-build\BUILD-INFO.md`, oberster Eintrag.
 
+## 6b. Moritz' Playtest R25 und was R25b daraus macht
+
+Log `victory-nvidia-play-20261201-210518-31316.log`, 22:07–22:12 Uhr, nur 4,2 min ab Minute 2 (alles Aufwärmphase
+nach neuer Exe): Median **11,0 fps**, Median-Bildzeit **98,8 ms**, 7.214 Texturen/min verdrängt, K 295/min.
+Karte 74–84 % belegt, **Submit-Thread 62–80 ms** (R24b: 48–52 ms): in dieser Sitzung bremste die CPU.
+
+Moritz: Shading besser, im Haus noch „all over the place“, Straße okay, Spiegelungen im Auto unbrauchbar,
+Audio-Knackser maximal, weiße Texturen häufiger, „er war noch am Shader compilen“.
+
+Was der Log dazu sagt:
+- **Shader im Spiel:** Der Preload lief 22:06 in ~40 s durch (4.165 Shader aus dem Cache, 4.423 Host-Pipelines), im
+  Spiel kamen nur ~15 neue. Was man merkt, sind die ersten Bindungen (2.918 in der ersten Spielminute) nach einer
+  neuen Exe. Die F2-Zeile „DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET“ meint die 2 nicht übersetzbaren
+  Compute-Shader und die absichtlich weggelassenen RT-Durchgänge, kein laufendes Kompilieren.
+- **Audio und Nachladen:** Seit R24 (#4639) laufen auf diesem PC **3 DirectStorage-Worker auf normaler Priorität**
+  statt 12 auf −1 (Logzeile „dstorage: workers“). Über sie laufen Texturen und `audio.rpf`. Der PR selbst nennt den
+  Preis: weniger Textur-Durchsatz. Verdacht: Audio-Streams warten hinter Textur-Anfragen. Das passt zeitlich
+  (Audio-Klagen erst ab R24b) und zu „mehr Verdrängung = mehr Knackser“, ist aber **nicht bewiesen**.
+  `VICTORY_XMA_PRIORITY=2` hat nicht geholfen.
+- **Weiße Texturen:** siehe korrigierter MIP_SKIP-Absatz in Abschnitt 6.
+- **CPU:** R24b ließ mit `RT_SKIP_DEAD=safe` auch `CSComputeSkinning*` und `CSGenerateHairVB` weg (Geometrie nur für
+  den BVH-Builder, der aus ist). R25 rechnet sie wieder. Die beiden Logs sind an anderen Orten entstanden, das ist
+  also ein Hinweis, keine Messung.
+- **Menschen-Ausnahme:** nur 128 Texturen wurden voll gehalten. `flat_pass` zieht also keine Welt-Texturen mit;
+  ob `skinned()` die Figuren trifft, ist damit aber auch nicht gezeigt.
+
+**R25b** (Code: `VICTORY_RT_SKIP_DEAD=inputs` in `pipeline/make.rs`; Profil `moritz-start-r25b`):
+
+| Was | Wert | Warum |
+|---|---|---|
+| `VICTORY_DSTORAGE_WORKERS=12`, `VICTORY_DSTORAGE_PRIORITY=-1` | wie R23c | Audio-Aussetzer, Nachladen |
+| `VICTORY_XMA_PRIORITY` | raus | half nicht |
+| `VICTORY_RT_SKIP_DEAD=inputs` | neu: nur Skinning/Haar für den Builder fallen weg, Screen-Probes laufen | CPU-Zeit von R24b ohne dessen kaputtes Licht |
+| `VICTORY_MIP_SKIP=1` ab 512 px | wie R23c | weniger weiße Texturen; diesen Stand fand Moritz optisch unauffällig |
+
+Einzeln zu testen (nicht im Profil): `--set VICTORY_AMBIENT_SPECULAR=1` (F1: REFLECTION ESTIMATE). Ohne ihn bekommen
+Spiegelungs-Strahlen, die nichts treffen, das Licht des Himmels, auch im Auto und im Haus (`ambient.rs`: 10–30 gegen
+0,01–0,1 im Raum). Das ist der wahrscheinlichste Grund für die Spiegelungen im Auto.
+
 ### Stand der Prüfung R24b
 
 - clippy `--workspace --all-targets -D warnings`: grün, mit und ohne `--all-features`.
@@ -315,7 +359,7 @@ Prüfung R25: siehe `E:\gta6\moritz-build\BUILD-INFO.md`, oberster Eintrag.
 
 **Vorher immer Moritz fragen, ob ein Test laufen darf.**
 
-0. **R25 anspielen lassen** (Profil `moritz-start-r25.cmd`) und nach Shading, Mips im Menü/Ladebildschirm,
+0. **R25b anspielen lassen** (Profil `moritz-start-r25b.cmd`; Moritz will Spielsitzungen statt Benchmarks) und nach Shading, Mips im Menü/Ladebildschirm,
    Gesichtern und Audio fragen. Danach, **mit Moritz' Okay**, die Messläufe für fps:
    - `VICTORY_CARD_METER=1` + `VICTORY_CARD_METER_PIPELINES=1` (Top-48-Pipelines nach GPU-Zeit, lief noch nie);
    - `nvidia-smi dmon -s pucvt` neben einem Lauf (Bus);
