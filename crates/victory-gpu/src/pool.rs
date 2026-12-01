@@ -115,10 +115,24 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
+    let normal = match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
         _ => SPARE,
-    }
+    };
+    normal.min(idle_blocks_cap())
+}
+
+/// The most empty blocks kept for reuse at any time (`VICTORY_POOL_IDLE_BLOCKS`,
+/// from [`SPARE`] up; unset: no cap). From vix0e0e/VIctory-LITE be4eeeb88: a full
+/// 8 GB card gives the blocks nothing holds back to Windows sooner.
+fn idle_blocks_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_POOL_IDLE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(usize::MAX, |n| n.max(SPARE))
+    })
 }
 
 /// Empty blocks let go to Windows, and their bytes, since the start (both
