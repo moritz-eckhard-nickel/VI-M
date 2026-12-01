@@ -1732,6 +1732,7 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    let first = first.max(skip_floor(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1755,6 +1756,61 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         base -= 1;
     }
     base
+}
+
+/// The levels every host copy of a large texture the title fills leaves out
+/// at the top (`VICTORY_MIP_SKIP=<n>`, 0 to 4; 0 by default): the scene is
+/// drawn at 540p or 720p, where a 2K or 4K texture's first level is hardly
+/// ever sampled, and the card's 8 GB are full (run R23: 2.9 GB in texture
+/// blocks, title memory windows read across the bus for want of room, 6,000
+/// textures let go a minute). Views of such a copy show it from its first
+/// level on ([`base_level`], `descriptor::host::from_base`), as copies made
+/// small for want of room ([`make_small`]) do.
+#[cfg(windows)]
+fn mip_skip() -> u32 {
+    static SKIP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| {
+        let skip = std::env::var("VICTORY_MIP_SKIP").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(4);
+        if skip > 0 {
+            tracing::info!(
+                skip,
+                min = mip_skip_min(),
+                "large textures the title fills are kept on the card without their first levels (VICTORY_MIP_SKIP)"
+            );
+        }
+        skip
+    })
+}
+
+/// The width or height from which on a texture loses levels to
+/// [`mip_skip`] (`VICTORY_MIP_SKIP_MIN`, 512 by default): small ones save
+/// little, and among them are the title's look-up and interface textures.
+#[cfg(windows)]
+fn mip_skip_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_MIP_SKIP_MIN").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).max(64)
+    })
+}
+
+/// The first level a host copy of the texture `desc` keeps under
+/// [`mip_skip`]: 0 when it is off or the texture is too small or has too
+/// few levels to lose any (one of 8 or more texels a side always stays).
+#[cfg(windows)]
+fn skip_floor(desc: &ResourceDesc) -> u32 {
+    skip_floor_with(desc, mip_skip(), mip_skip_min())
+}
+
+#[cfg(windows)]
+fn skip_floor_with(desc: &ResourceDesc, skip: u32, min: u64) -> u32 {
+    if skip == 0 || desc.width.max(u64::from(desc.height)) < min {
+        return 0;
+    }
+    let mut floor = skip.min(u32::from(desc.mip_levels).saturating_sub(1));
+    while floor > 0 && ((desc.width >> floor) < 8 || (u64::from(desc.height) >> floor) < 8) {
+        floor -= 1;
+    }
+    floor
 }
 
 /// The bytes of title memory a placed texture with the resource description
@@ -2539,6 +2595,10 @@ fn hosted_with(
             let first = wanted.min(viewed);
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
+            } else {
+                // No view known yet: the levels `VICTORY_MIP_SKIP` leaves out
+                // are left out all the same.
+                base = base_level(&r.desc, 0);
             }
             // Made small for want of room ([`make_small`]): from that level
             // on (a level the host can have as level 0, as `base` is).
@@ -10360,5 +10420,21 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mip_skip_leaves_out_top_levels_of_large_textures_only() {
+        // Off: nothing left out.
+        assert_eq!(skip_floor_with(&texture(2048, 2048, 71, 12), 0, 512), 0);
+        // Large: the levels asked for.
+        assert_eq!(skip_floor_with(&texture(2048, 2048, 71, 12), 1, 512), 1);
+        assert_eq!(skip_floor_with(&texture(4096, 1024, 71, 13), 2, 512), 2);
+        // Under the size line, or with one level: kept whole.
+        assert_eq!(skip_floor_with(&texture(256, 256, 71, 9), 2, 512), 0);
+        assert_eq!(skip_floor_with(&texture(2048, 2048, 71, 1), 2, 512), 0);
+        // Never past the levels it has, nor below 8 texels a side.
+        assert_eq!(skip_floor_with(&texture(1024, 1024, 71, 2), 3, 512), 1);
+        assert_eq!(skip_floor_with(&texture(1024, 16, 71, 11), 3, 512), 1);
     }
 }
