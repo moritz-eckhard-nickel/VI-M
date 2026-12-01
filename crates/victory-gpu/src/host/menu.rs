@@ -96,10 +96,12 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
-    "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
+    "THIS FORK ALWAYS STARTS AT 720 (DLSS QUALITY): SMALLER",
+    "SIZES ONLY WITH --SET VICTORY_S_RES_BELOW_720=1.",
 ];
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+/// The footer line of every menu page. It named upstream's repository, which GitHub took down
+/// on 2026-12-01; Moritz asked for his fork's name in the overlay (round 25).
+const REPO: &str = "MORITZ VICTORY FORK  R25  (8 GB BUILD, LOCAL ONLY)";
 const ADAPTER: &str = "VICTORY_ADAPTER";
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS";
@@ -964,7 +966,7 @@ impl Menu {
             crate::SettingsPadMode::MenuOnly => ("F1 / ESC / B: CLOSE", "D-PAD/ARROWS PICK OR CHANGE   A/ENTER APPLY"),
             crate::SettingsPadMode::Off => ("F1 / ESC: CLOSE", "UP/DOWN PICK   LEFT/RIGHT CHANGE (AUTO-SAVES)   ENTER APPLY"),
         };
-        c.text(pad_x, hdr_y, "VICTORY-NVIDIA SETTINGS", "Segoe UI", s(17, pct) as i32, true, theme::TEXT, shadow);
+        c.text(pad_x, hdr_y, "MORITZ VICTORY FORK  R25", "Segoe UI", s(17, pct) as i32, true, theme::TEXT, shadow);
         c.text_right(width as i32 - pad_x, hdr_y + s(3, pct) as i32, close_hint, "Consolas", s(12, pct) as i32, false, theme::MUTED, shadow);
         c.text(pad_x, hdr_y + s(23, pct) as i32, help, "Consolas", s(11, pct) as i32, false, theme::MUTED, shadow);
         c.fill_rect(pad_x as u32, div1_y, width.saturating_sub(pad_x as u32), div1_y + border, theme::DIVIDER);

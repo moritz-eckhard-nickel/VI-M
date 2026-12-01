@@ -706,6 +706,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
+    // Moritz's fork (round 25): a Series S start is never under the game's own 1280x720.
+    // Whatever asked for less (a profile's `--dlss performance`, a size or DLSS mode the F1
+    // menu saved, which sets the one from the other) starts at 720 with DLSS quality. On his
+    // 8 GB card 540 was no faster than 720 (round 23c: 720 came out 1.2 fps ahead, the card is
+    // not bound by pixels), only softer, and starts kept coming up at 540 from saved menu
+    // lines ("540 ist tabu", 2026-12-01). `VICTORY_S_RES_BELOW_720=1` (`--set`, or a line of
+    // the settings file) gives the smaller sizes back.
+    let below_720 = saved(&o.more, menu, "VICTORY_S_RES_BELOW_720", |_| true).is_some_and(|v| v == "1");
+    let s_res = if series_s && !below_720 { "720" } else { s_res };
     if series_s
         && dlss != "off"
         && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
@@ -2434,7 +2443,13 @@ mod tests {
         let mut o = options();
         assert_eq!(note(&o, "", None), None);
         (o.series_s, o.framegen, o.dlss) = (true, Some(2), "performance".to_owned());
+        // (this fork starts Series S at 720 whatever was asked: nothing is set back, round 25)
         let said = note(&o, "", None).unwrap();
+        assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+        // with the smaller sizes given back, the size set back is said too
+        let mut below = o.clone();
+        below.more = vec!["VICTORY_S_RES_BELOW_720=1".to_owned()];
+        let said = note(&below, "", None).unwrap();
         assert!(said.contains("FRAME GEN OFF") && said.contains("SERIES S PICTURE"), "{said}");
         assert_eq!(note(&o, "", Some(Path::new("x"))), None);
         // DLSS off chosen, at the game's own 720: only frame generation is lost
@@ -2487,7 +2502,8 @@ mod tests {
         assert!(series_s);
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
-        assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
+        // (the saved performance mode is 540 on Series S: this fork starts at 720, quality)
+        assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("quality"), Some("6")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
         // the Series S keeps 1,536 MB for render targets, not the layer's 3,072
         assert_eq!(get("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), Some("1536"));
@@ -2502,19 +2518,36 @@ mod tests {
     fn the_series_s_picture_sets_the_scene() {
         let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
         let s_menu = |more: &str| parse_menu(&format!("VICTORY_MENU_CONSOLE=series-s\r\n{more}"));
+        // In this fork a Series S start is never under 720 (round 25): a smaller size or a
+        // DLSS mode that means one starts at 720 with DLSS quality.
+        for more in [
+            "VICTORY_MENU_DLSS=balanced\r\n",
+            "VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n",
+            "VICTORY_MENU_DLSS=performance\r\n",
+            "VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=360\r\n",
+        ] {
+            let (s, _) = settings(&options(), &s_menu(more), Some(Path::new("x")));
+            assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("720"), "{more}");
+            assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"), "{more}");
+            assert_eq!(get(&s, "VICTORY_MENU_DLSS").as_deref(), Some("quality"), "{more}");
+        }
+        let mut o = options();
+        (o.series_s, o.dlss) = (true, "performance".to_owned());
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
+        // `VICTORY_S_RES_BELOW_720=1` gives the smaller sizes back, as upstream has them.
+        let below = |more: &str| s_menu(&format!("VICTORY_S_RES_BELOW_720=1\r\n{more}"));
         // not saved yet: the DLSS mode's size, and the mode as it was
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=balanced\r\n"), Some(Path::new("x")));
+        let (s, _) = settings(&options(), &below("VICTORY_MENU_DLSS=balanced\r\n"), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("626"));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("balanced"));
         // 540 with DLSS: its performance mode, whatever the DLSS line held
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
+        let (s, _) = settings(&options(), &below("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("performance"));
         assert_eq!(get(&s, "VICTORY_MENU_DLSS").as_deref(), Some("performance"));
         assert_eq!(get(&s, "VICTORY_FSR_PATH"), None);
         // 360 with DLSS: ultra performance
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality
-VICTORY_MENU_S_RES=360
-"), Some(Path::new("x")));
+        let (s, _) = settings(&options(), &below("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=360\r\n"), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("ultraperformance"));
         assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("360"));
         // no DLAA on Series S (its game stops at that scene size): 720 at quality, from the

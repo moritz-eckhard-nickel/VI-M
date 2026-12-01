@@ -1,4 +1,4 @@
-//! Smooth anti-aliased GDI canvas renderer (Vice City theme) for the F1 settings
+//! Smooth anti-aliased GDI canvas renderer (black theme in Moritz's fork, see `theme`) for the F1 settings
 //! menu (`menu.rs`), F2 advisor, and F3 stats panel (`panel.rs`), plus the legacy
 //! 5x7 glyph table kept for compatibility with upstream helpers and tests.
 
@@ -8,23 +8,29 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 /// RGB tuple (0..=255).
 pub(super) type Rgb = (u8, u8, u8);
 
-/// Refined Vice City color palette.
+/// The black palette of Moritz's fork (round 25). Upstream's "Vice City" plum, pink and cyan
+/// came in with the new F1 menu (round 24); Moritz, 2026-12-01: the fps counter and F1 are
+/// ugly, make them black again, as the dot-letter overlay of rounds up to 23 was: white on
+/// black. The names stay upstream's so that its drawing code merges unchanged: `PINK` and
+/// `CYAN` are the two accents (the selection mark and top line, and the values), both
+/// white here, and the status colours keep a little hue so that ON, changed and warning
+/// still read apart.
 pub(super) mod theme {
     use super::Rgb;
-    pub const BG: Rgb = (17, 13, 28);         // #110D1C deep twilight plum
-    pub const BORDER: Rgb = (58, 43, 82);     // #3A2B52 subtle card border
-    pub const DIVIDER: Rgb = (42, 32, 61);    // #2A203D section divider
-    pub const ROW_HI: Rgb = (35, 26, 56);     // #231A38 active row highlight
-    pub const GRAPH_BG: Rgb = (24, 18, 40);   // #181228 sparkline track
-    pub const PINK: Rgb = (255, 79, 163);     // #FF4FA3 Vice neon pink
-    pub const CYAN: Rgb = (92, 235, 255);     // #5CEBFF Vice electric cyan
-    pub const MINT: Rgb = (92, 255, 184);     // #5CFFB8 active / ON / FG
-    pub const AMBER: Rgb = (255, 184, 92);    // #FFB85C changed (*) / notice
-    pub const CORAL: Rgb = (255, 110, 140);   // #FF6E8C warning / dropped > 0
-    pub const TEXT: Rgb = (232, 226, 244);    // #E8E2F4 crisp off-white
-    pub const LABEL: Rgb = (198, 190, 218);   // #C6BEDA secondary label
-    pub const MUTED: Rgb = (146, 136, 172);   // #9288AC hints / OFF / footer
-    pub const SHADOW: Rgb = (5, 3, 10);       // #05030A 1px drop shadow
+    pub const BG: Rgb = (0, 0, 0);            // black
+    pub const BORDER: Rgb = (64, 64, 64);     // thin grey frame
+    pub const DIVIDER: Rgb = (44, 44, 44);    // section divider
+    pub const ROW_HI: Rgb = (30, 30, 30);     // active row highlight
+    pub const GRAPH_BG: Rgb = (14, 14, 14);   // sparkline track
+    pub const PINK: Rgb = (255, 255, 255);    // accent 1: selection mark, top line
+    pub const CYAN: Rgb = (255, 255, 255);    // accent 2: values, the fps line
+    pub const MINT: Rgb = (150, 230, 170);    // active / ON / FG
+    pub const AMBER: Rgb = (235, 200, 120);   // changed (*) / notice
+    pub const CORAL: Rgb = (240, 120, 120);   // warning / dropped > 0
+    pub const TEXT: Rgb = (240, 240, 240);    // off-white
+    pub const LABEL: Rgb = (200, 200, 200);   // secondary label
+    pub const MUTED: Rgb = (130, 130, 130);   // hints / OFF / footer
+    pub const SHADOW: Rgb = (0, 0, 0);        // 1px drop shadow
 }
 
 #[repr(C)]

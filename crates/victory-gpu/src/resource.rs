@@ -1941,7 +1941,7 @@ pub(crate) fn want_full(this: This) {
     }
     let n = FULL_TEXTURES.fetch_add(1, Relaxed) + 1;
     if n.is_power_of_two() {
-        tracing::info!(textures = n, "textures kept whole for the draws of VICTORY_MIP_FULL_SHADERS");
+        tracing::info!(textures = n, "textures kept whole under VICTORY_MIP_SKIP for the draws that read them (people, flat draws, VICTORY_MIP_FULL_SHADERS)");
     }
     let wanted = r.host.wanted.load(Relaxed);
     want_level(this, if wanted == u32::MAX { 0 } else { wanted });

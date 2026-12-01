@@ -777,31 +777,50 @@ pub(crate) fn is_skipped(this: This) -> bool {
 }
 
 /// Whether the textures the draws of the title pipeline `this` read stay
-/// whole under `VICTORY_MIP_SKIP` (`VICTORY_MIP_FULL_SHADERS=<hash,...>`:
-/// the 16-digit shader hashes of the pipelines that draw people, so faces,
-/// skin, hair and clothes keep their sharpest levels while the world loses
-/// them). Remembered for the last pipeline asked on each thread.
+/// whole under `VICTORY_MIP_SKIP`. Three kinds of pipeline, each with a
+/// switch of its own:
+///
+/// - those named by `VICTORY_MIP_FULL_SHADERS=<hash,...>` (16-digit shader
+///   hashes), as since round 24;
+/// - people (`VICTORY_MIP_FULL_PEOPLE=0`: not): pipelines whose vertices
+///   carry bone indices or weights (`GraphicsState::skinned`, what
+///   `make::Pending` calls a character), so skin, hair, eyes and clothes
+///   keep their sharpest levels while the world loses them. Round 24 had the
+///   mechanism but waited for hashes nobody had found; the vertex layout
+///   says it without any;
+/// - flat draws (`VICTORY_MIP_FULL_FLAT=0`: not): no depth test, no stencil
+///   (`GraphicsState::flat_pass`): loading screens, menus, the map, the HUD.
+///
+/// Remembered for the last pipeline asked on each thread.
 #[cfg(windows)]
 pub(crate) fn keeps_full(this: This) -> bool {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    /// The hashes named, then whether people's and flat draws' textures stay whole.
+    static ASKED: OnceLock<(Vec<String>, bool, bool)> = OnceLock::new();
     thread_local! {
         static LAST: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
     }
-    let hashes = HASHES.get_or_init(|| {
+    let (hashes, people, flat) = ASKED.get_or_init(|| {
         let hashes = parse_skip_hashes(&std::env::var("VICTORY_MIP_FULL_SHADERS").unwrap_or_default());
-        if !hashes.is_empty() {
-            tracing::info!(shaders = hashes.len(), "textures of these shaders' draws stay whole (VICTORY_MIP_FULL_SHADERS)");
-        }
-        hashes
+        let on = |name: &str| std::env::var_os(name).is_none_or(|v| v != "0");
+        let (people, flat) = (on("VICTORY_MIP_FULL_PEOPLE"), on("VICTORY_MIP_FULL_FLAT"));
+        tracing::info!(
+            shaders = hashes.len(),
+            people,
+            flat,
+            "under VICTORY_MIP_SKIP the textures of these draws stay whole: named shaders' (VICTORY_MIP_FULL_SHADERS), skinned meshes' (VICTORY_MIP_FULL_PEOPLE), draws' without depth or stencil (VICTORY_MIP_FULL_FLAT)"
+        );
+        (hashes, people, flat)
     });
-    if hashes.is_empty() || this.is_null() {
+    if this.is_null() || hashes.is_empty() && !people && !flat {
         return false;
     }
     let (last, full) = LAST.get();
     if last == this as usize {
         return full;
     }
-    let full = pipeline(this).shaders.iter().any(|shader| hashes.contains(&shader.hash));
+    let p = pipeline(this);
+    let full = p.shaders.iter().any(|shader| hashes.contains(&shader.hash))
+        || p.host.graphics.as_deref().is_some_and(|g| *people && g.skinned() || *flat && g.flat_pass());
     LAST.set((this as usize, full));
     full
 }

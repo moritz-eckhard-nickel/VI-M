@@ -203,6 +203,22 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether the draws are flat ones: no depth test and no stencil, and a
+    /// target. In the title that is what is laid over the picture rather
+    /// than placed in the world: the loading screens' pictures, the pause
+    /// menu and map, the HUD, and the passes over the screen
+    /// ([`GraphicsState::screen_pass`], which has no vertex input either;
+    /// the interface's quads have one). Under `VICTORY_MIP_SKIP` their
+    /// textures stay whole (`crate::pipeline::keeps_full`): they are shown
+    /// texel for pixel at the output's size, where a level left out is seen
+    /// at once (Moritz, 2026-12-01: the loading screens and the menu were
+    /// blurred in round 24b).
+    pub(crate) fn flat_pass(&self) -> bool {
+        (self.depth_format == DXGI_FORMAT_UNKNOWN
+            || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+            && self.targets.NumRenderTargets > 0
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///

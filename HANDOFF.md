@@ -1,4 +1,4 @@
-# HANDOFF: VIctory-NVIDIA auf 8 GB (Moritz), Stand R24b, 2026-12-01
+# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25, 2026-12-01
 
 > **WICHTIG (2026-12-01 20:06):** GitHub hat am 2026-12-01 sowohl den Fork
 > `moritz-eckhard-nickel/VIctory-NVIDIA` als auch Upstream `trustno1-coder/VIctory-NVIDIA` gesperrt
@@ -23,6 +23,15 @@
 >   - alle Runden-Branches R17–R24b.
 > - Gelöschte Refs kommen nie wieder. Moritz hat eine Kopie gemacht, trotzdem nichts davon löschen.
 > - Keine Worktrees, Branches, Exes, Spielstände oder Logs löschen ohne Moritz' ausdrückliches Okay.
+
+> **STAND R25 (2026-12-01, spät):** Branch `r25` im Worktree `E:\gta6\r25`, zweigt von `r24b` ab, nur lokal.
+> Profil `moritz-start-r25.cmd`. Was R25 ist und warum, steht in **Abschnitt 6a**. Kurz:
+> - Moritz' Urteil zu R24b: Shading komplett kaputt, Mips zu niedrig (Menü und Spiel matschig), Audio knackst,
+>   fps etwas höher, aber nicht angenehm, F1/fps-Anzeige hässlich, Start kam bei ihm mit 540p hoch.
+> - R25 nimmt `RT_SKIP_DEAD` raus, kürzt Texturen nur noch ab 2048 px um eine Stufe, lässt Menschen, Menü,
+>   Ladebildschirm und HUD voll, macht das Overlay schwarz, erzwingt 720p und hebt die Audio-Thread-Priorität.
+> - **R25 ist gebaut, aber nicht gespielt und nicht gemessen.** Der fps-Teil (stabile 20–30) braucht Messläufe,
+>   für die Moritz' Okay fehlt (Abschnitt 7).
 
 > **Neuer Chat: Hier anfangen.** Diese Datei soll allein reichen. Das Nachschlagewerk mit allen alten Runden ist
 > `docs/moritz-handoff-final.md` (Abschnitte 1–11). Build-Hashes stehen in `E:\gta6\moritz-build\BUILD-INFO.md`.
@@ -103,6 +112,7 @@ Anschlag. Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Echte Gewi
 | `E:\gta6\r22` | Worktree, Branch `r22` = **R23c** (= `origin/main` = `origin/moritz-low-vram`, `6aacd7900`) |
 | `E:\gta6\r24` | Worktree, Branch `r24` = R24 (`f99874941`), Basis für r24b |
 | `E:\gta6\r24b` | Worktree, Branch `r24b` = **R24b**, nur lokal (Push wegen DMCA-Sperre gescheitert) |
+| `E:\gta6\r25` | Worktree, Branch `r25` = **R25**, nur lokal, zweigt von `r24b` ab |
 | `E:\gta6\moritz-local\target` | Cargo-Target für Release-Build und Tests |
 | `E:\gta6\moritz-local\target-check` | Cargo-Target für clippy |
 | `E:\gta6\moritz-build` | `BUILD-INFO.md` (Exe-Hashes je Runde), `MERGED-PRS.md`, `pr-scan.ps1` |
@@ -113,7 +123,8 @@ Anschlag. Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Echte Gewi
 | `%LOCALAPPDATA%\victory` | Saves, `cache\` (Shader-Cache), `logs\`, `victory-settings.txt` |
 
 **Exes in `E:\gta6\gta6`:**
-- `victory.exe` = R24b (nach dem Build kopiert); Kopie `victory-r24b.exe`.
+- `victory.exe` = R25 (nach dem Build kopiert); Kopie `victory-r25.exe`.
+- R24b liegt als `victory-r24b.exe` daneben.
 - R23c liegt als `victory-r23c.exe` daneben.
 - Ältere: `victory-r23.exe`, `victory-r22.exe`, `victory-r21.exe` …
 
@@ -126,7 +137,8 @@ Der Treiber-Shader-Cache ist nach Programmpfad geschlüsselt. Gespielt wird desh
 
 | Profil | Was |
 |---|---|
-| `moritz-start-r24b.cmd` | **aktuell.** Series S 720p (`--dlss quality` = Maximum der Series S), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=2`, `RT_SKIP_DEAD=safe` |
+| `moritz-start-r25.cmd` | **aktuell.** Series S 720p (`--dlss quality`), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=1` + `MIP_SKIP_MIN=2048`, `XMA_PRIORITY=2`; **kein** `RT_SKIP_DEAD` |
+| `moritz-start-r24b.cmd` | R24b (Shading kaputt, nicht mehr nehmen). Series S 720p (`--dlss quality` = Maximum der Series S), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=2`, `RT_SKIP_DEAD=safe` |
 | `moritz-start-r23c.cmd` | wie oben, ohne `RT_SKIP_DEAD` (für die R23c-Exe) |
 | `moritz-start-performance.cmd` | altes 540p-Profil (R22) |
 | `moritz-start-framegen.cmd` | Frame Generation 2x |
@@ -240,6 +252,53 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 | LITE | Rest von `9f9de3100` | Ambient-Ersatz (bei uns aus), CAS-Schärfe (upstream hat sie) |
 | LITE | `e66dcc254` | riesiger Basis-Snapshot (Render-Scale, `TEXTURE_MAX_DIM` ≈ unser `MIP_SKIP`, Input-/Loader-Hooks) |
 
+### Moritz' Playtest R24b (2026-12-01, 21:24–21:38 Uhr, Log `victory-nvidia-play-20261201-192840-8960.log`)
+
+`playbench.py --from 2`, 11,8 min: fps Mittel 13,9, **Median 12,0**, 10 % 10,0, Median-Bildzeit **87,5 ms**,
+4.634 Texturen/min verdrängt, 945 gleich wieder gebraucht (K). Nur 3 von 696 Sekunden unter 8 fps (um 21:31,
+längstes Bild 627 ms, da war das F1-Menü offen), 7 Sekunden mit einem Bild über 200 ms. Keine Abstürze, kein
+Device Removed, kein `0x80070057`. Szene laut Log 1280x720, DLSS Quality.
+
+Vergleich R23c (Log `...-180913-12728.log`, 540p, MIP_SKIP=1, 21,6 min): Median 12,0 fps, Median-Bildzeit 83,2 ms,
+4.682/min verdrängt. **R24b ist also bei fps gleich (Rauschen), bei der Optik schlechter.**
+
+Was der Log außerdem zeigt:
+- **MIP_SKIP spart praktisch kein VRAM.** Texturblöcke auf der Karte: ohne MIP_SKIP ~2.900 MB, Stufe 1 ~2.650 MB,
+  Stufe 2 ~2.700 MB. Der Texturtopf füllt sich immer bis zur Grenze (`dynamic_texture_cap` = Budget minus alles
+  andere minus 512 MB). Das Spiel streamt die meisten Texturen selbst schon klein; MIP_SKIP trifft vor allem die
+  wenigen voll geladenen (nahen) Texturen, also genau die, bei denen man es sieht.
+- Die Karte ist voll, aber nicht mit Texturen: Budget ~6.950 MB, davon Render-Targets 1,4–1,6 GB, Kopien von
+  Titel-Puffern 0,7 GB, Kartenkopien von Titelspeicher 0,56 GB, Fenster 0,25–0,45 GB, nicht gezählt 0,6–0,7 GB.
+  Für Texturen bleiben ~2,6 GB. **3,4 GB Fenster auf Titelspeicher liegen im PC-RAM** (Bus-Hypothese, To-do 5).
+- GPU ~86 % belegt, Submit-Thread 48–50 ms, Bild 83–87 ms: in 720p bremst die Karte, die CPU steht kurz dahinter.
+- 2 Compute-Shader übersetzen nicht (`71883e40620a567a`, `34992f2b65a789a5`: „no wave32 lowering for this
+  wave64 program“). Das war in R23c genauso, ist also nicht neu.
+- Streamline meldet einmal „presentCommon() was not observed“ und für „ultra quality“ eine ungültige Größe.
+  Beides gab es schon in R23c.
+
+## 6a. Was R25 enthält (Branch `r25`, auf `r24b`)
+
+| Thema | Änderung | Wo |
+|---|---|---|
+| Shading | `VICTORY_RT_SKIP_DEAD` ist aus dem Profil raus. `safe` ließ `CS_ScreenProbes_TraceRays*_BVH` weg; die Proben behalten dann alte Werte. `make.rs` beschreibt denselben Fehler schon für `CS_ScreenProbes_ActivateRays` (Magenta-/Violettstich, kein fps-Gewinn). **Vermutung aus Code und Log, nicht per Bild bestätigt.** | `moritz-start-r25.ps1` |
+| Mips | Profil: `VICTORY_MIP_SKIP=1` + `VICTORY_MIP_SKIP_MIN=2048`. Nur 2K/4K-Texturen verlieren eine Stufe (4K → 2K, 2K → 1K), alles bis 1024 px bleibt voll. | Profil |
+| Menschen | `keeps_full()` hält Texturen von Pipelines mit `BLENDINDICES`/`BLENDWEIGHT` im Vertex-Layout voll (`VICTORY_MIP_FULL_PEOPLE`, an; `=0` aus). Damit ist die Hash-Suche für `VICTORY_MIP_FULL_SHADERS` nicht mehr nötig. Offen: Figuren, die über Mesh-Shader ohne Vertex-Layout gezeichnet werden, erkennt das nicht. | `pipeline.rs` |
+| Menü, Ladebildschirm, HUD | Texturen von Draws ohne Tiefentest und ohne Stencil bleiben voll (`GraphicsState::flat_pass`, `VICTORY_MIP_FULL_FLAT`, an; `=0` aus). | `pipeline/host.rs`, `pipeline.rs` |
+| Overlay | F1-Menü, F2, F3-Panel und fps-Zeile schwarz mit weißer Schrift statt Upstreams lila-pinkem „Vice City“-Theme. Titelzeile „MORITZ VICTORY FORK  R25“, Fußzeile statt des gesperrten GitHub-Links. | `host/font.rs` (`theme`), `host/menu.rs` |
+| 720p | Ein Series-S-Start ist nie unter 1280x720: kleinere gespeicherte Größen oder `--dlss performance` werden zu 720 + DLSS Quality. Zurück nur mit `--set VICTORY_S_RES_BELOW_720=1`. | `apps/victory/src/play.rs` (`settings`) |
+| Audio | Profil: `VICTORY_XMA_PRIORITY=2`. Der XMA-Decoder lief auf derselben Priorität wie ~15 Helfer-Threads auf 12 logischen Kernen (bekanntes Muster, #1970). **Ungetestet.** Zurück: `--set VICTORY_XMA_PRIORITY=1`. | Profil |
+
+Unverändert: der Shader-Übersetzer (`victory-shader`) und alle Cache-Schlüssel. Der erste Start baut nur
+Pipelines, **kein 55-Minuten-Preload**. `SHADER_SINK` und `GUARDED_UNIFORM` bleiben an; ist das Shading in R25
+immer noch falsch, sind sie die nächsten Verdächtigen (`--set VICTORY_SHADER_SINK=0`, dann
+`--set VICTORY_GUARDED_UNIFORM=0`; jedes Umschalten übersetzt alle Shader neu, ~55 min).
+
+Im Log prüfbar: „under VICTORY_MIP_SKIP the textures of these draws stay whole“ (Start) und „textures kept whole
+under VICTORY_MIP_SKIP for the draws that read them“ (Zähler in Zweierpotenzen). Steigt der Zähler in die
+Zehntausende, zieht `flat_pass` auch Welt-Texturen mit (dann `VICTORY_MIP_FULL_FLAT=0` testen).
+
+Prüfung R25: siehe `E:\gta6\moritz-build\BUILD-INFO.md`, oberster Eintrag.
+
 ### Stand der Prüfung R24b
 
 - clippy `--workspace --all-targets -D warnings`: grün, mit und ohne `--all-features`.
@@ -256,13 +315,20 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 
 **Vorher immer Moritz fragen, ob ein Test laufen darf.**
 
-1. **R24b anspielen lassen.**
+0. **R25 anspielen lassen** (Profil `moritz-start-r25.cmd`) und nach Shading, Mips im Menü/Ladebildschirm,
+   Gesichtern und Audio fragen. Danach, **mit Moritz' Okay**, die Messläufe für fps:
+   - `VICTORY_CARD_METER=1` + `VICTORY_CARD_METER_PIPELINES=1` (Top-48-Pipelines nach GPU-Zeit, lief noch nie);
+   - `nvidia-smi dmon -s pucvt` neben einem Lauf (Bus);
+   - Screenshot-Bogen R25 gegen R23c.
+   Ohne diese Zahlen sind 20–30 fps nicht planbar: die Karte braucht ~73 ms für ein 720p-Bild, und niemand weiß,
+   welche Pipelines die Zeit fressen.
+1. **(erledigt, Ergebnis in Abschnitt 6)** R24b anspielen lassen.
    - Moritz spielt, danach Log mit `playbench.py` gegen R23c vergleichen (R23c: 13 fps, Median-Bildzeit ~80 ms,
      verdrängt 5.000/min).
    - Auf Spiegelungen achten (`RT_SKIP_DEAD`) und auf neue Muster oder Farben (Shader-PRs).
    - Bei Bildfehlern einzeln zurücknehmen: `--set VICTORY_RT_SKIP_DEAD=0`, `--set VICTORY_SHADER_SINK=0`,
      `--set VICTORY_GUARDED_UNIFORM=0`.
-2. **Menschen-Shader finden → `VICTORY_MIP_FULL_SHADERS` füllen** (R25.1, Moritz' Hauptwunsch):
+2. **(in R25 anders gelöst: `VICTORY_MIP_FULL_PEOPLE` über das Vertex-Layout, Abschnitt 6a; die Hash-Suche unten nur noch, falls Gesichter trotzdem unscharf sind)** Menschen-Shader finden → `VICTORY_MIP_FULL_SHADERS` füllen:
    - Mit `VICTORY_CARD_METER_PIPELINES=1` (lief **noch nie**) die Pipelines eines Bildes mit Figur nah listen.
    - Kandidaten per `VICTORY_SKIP_PIPELINES=<hash>` ausblenden und mit Screenshot (`cu.ps1 -Shot`) prüfen, ob Haut,
      Haare, Augen oder Kleidung verschwinden.
