@@ -185,6 +185,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: SHOT_KEY, label: "SCREENSHOT KEY (OE)", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_ASPECT_RATIO", label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("native", "NATIVE"), ("stretch", "STRETCH (FILL)")], live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
@@ -457,6 +458,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        SHOT_KEY => [
+            "ON: THE OE KEY (LEFT OF AE) SAVES THE PICTURE AS A PNG IN",
+            "THE SHOTS FOLDER BESIDE THE LOGS, FOR SHOWING GRAPHICS",
+            "BUGS. ON UNLESS THE START HAD --NOSCREENSHOT.",
+        ],
         _ => [""; 3],
     }
 }
@@ -587,12 +593,86 @@ fn live(item: &Item) -> bool {
     item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
 }
 
+/// Moritz's fork (round 25c): screenshots by a key, for showing graphics bugs. Moritz,
+/// 2026-12-01: a switch in F1 that turns on a screenshot tool, the key O-umlaut, and the
+/// pictures where the one who looks into the bugs finds them. On unless the start had
+/// `--noscreenshot` or the menu turned it off (the same day: always on but for those two).
+const SHOT_KEY: &str = "VICTORY_SHOT_KEY";
+
+fn shot_key_on() -> &'static AtomicBool {
+    static ON: OnceLock<AtomicBool> = OnceLock::new();
+    ON.get_or_init(|| AtomicBool::new(std::env::var_os(SHOT_KEY).is_none_or(|v| v != "0")))
+}
+
+/// The key that takes one: `VICTORY_SHOT_VK=<virtual key code>` (hex with `0x`, or decimal),
+/// else 0xC0, `VK_OEM_3`: the O-umlaut key of a German keyboard, the grave accent of a US one.
+fn shot_vk() -> u16 {
+    static VK: OnceLock<u16> = OnceLock::new();
+    *VK.get_or_init(|| {
+        std::env::var("VICTORY_SHOT_VK")
+            .ok()
+            .and_then(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                match v.strip_prefix("0x") {
+                    Some(hex) => u16::from_str_radix(hex, 16).ok(),
+                    None => v.parse().ok(),
+                }
+            })
+            .filter(|vk| (1..255).contains(vk))
+            .unwrap_or(0xC0)
+    })
+}
+
+/// The folder the key's screenshots go to: `VICTORY_SHOT_DIR`, else `shots` in
+/// `VICTORY_HOME` or `%LOCALAPPDATA%\victory`, beside `logs`. Never in the repository: a
+/// picture of the game is the game's (`docs/asset-policy.md`).
+fn shot_dir() -> Option<std::path::PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    set("VICTORY_SHOT_DIR")
+        .or_else(|| set("VICTORY_HOME").map(|home| home.join("shots")))
+        .or_else(|| set("LOCALAPPDATA").map(|local| local.join("victory").join("shots")))
+}
+
+/// Screenshots asked for by the key since the start, and when the last one was.
+static SHOTS: Mutex<(u32, Option<std::time::Instant>)> = Mutex::new((0, None));
+
+/// The key was pressed: the next frame presented is saved (`crate::screenshot`).
+fn take_shot() {
+    let Some(dir) = shot_dir() else { return };
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(dir = %dir.display(), %error, "screenshot key: the folder could not be made");
+        return;
+    }
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let n = {
+        let mut shots = SHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        shots.0 += 1;
+        shots.1 = Some(std::time::Instant::now());
+        shots.0
+    };
+    let path = dir.join(format!("shot-{seconds}-{n:03}.png"));
+    tracing::info!(path = %path.display(), frame = crate::frame::current(), "screenshot key: the next frame is saved");
+    crate::screenshot::request(path);
+}
+
+/// What the line at the top says in place of the frame rate for two seconds after a
+/// screenshot, so that the key is seen to have worked; not in its first 400 ms, in which the
+/// frame that is saved is drawn.
+fn shot_notice() -> Option<String> {
+    let (n, at) = *SHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let since = at?.elapsed();
+    (since >= Duration::from_millis(400) && since < Duration::from_millis(2400)).then(|| format!("SHOT {n} SAVED"))
+}
+
 fn fps_line_on() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
 }
 
 fn fps_line() -> Option<String> {
+    if let Some(notice) = shot_notice() {
+        return Some(notice);
+    }
     if !fps_line_on().load(Ordering::Relaxed) {
         return None;
     }
@@ -674,9 +754,18 @@ fn watch_keys() {
             const REPEAT_DELAY: u32 = 30;
             const REPEAT_EVERY: u32 = 6;
             let mut held = [0u32; WATCHED.len()];
+            let mut shot_held = false;
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let ours = focused();
+                // The screenshot key (`SHOT_KEY`): once a press, not while the menu is open.
+                let shot = ours
+                    && shot_key_on().load(Ordering::Relaxed)
+                    && unsafe { GetAsyncKeyState(i32::from(shot_vk())) } < 0;
+                if shot && !shot_held && !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                    take_shot();
+                }
+                shot_held = shot;
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down {
@@ -1187,6 +1276,7 @@ impl Menu {
         match var {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
+            SHOT_KEY => shot_key_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             _ => {}

@@ -1,4 +1,4 @@
-# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25b, 2026-12-01
+# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25c, 2026-12-01
 
 > **WICHTIG (2026-12-01 20:06):** GitHub hat am 2026-12-01 sowohl den Fork
 > `moritz-eckhard-nickel/VIctory-NVIDIA` als auch Upstream `trustno1-coder/VIctory-NVIDIA` gesperrt
@@ -32,8 +32,10 @@
 >   Ladebildschirm und HUD voll, macht das Overlay schwarz, erzwingt 720p und hebt die Audio-Thread-Priorität.
 > - **R25 hat Moritz am 2026-12-01 um 22:07 fünf Minuten gespielt** (Abschnitt 6b): Shading besser, aber im Haus
 >   noch falsch, Spiegelungen im Auto kaputt, Audio-Knackser maximal, mehr weiße Texturen, läuft schlecht.
-> - **R25b** (gleicher Branch `r25`, Profil `moritz-start-r25b.cmd`) ist die Antwort darauf, Abschnitt 6b.
->   Noch nicht gespielt. Für „GPU-Last halbieren“ fehlt weiter die Messung pro Pipeline (Abschnitt 7, Punkt 0).
+> - **R25b** (Profil `moritz-start-r25b.cmd`) hat Moritz um 22:35 mit Messung gespielt: Audio „1a“, keine weißen
+>   Texturen, sieht sonst gut aus; Shading/Shader weiter kaputt, Texturen und Modelle laden erst sehr nah.
+> - **Die Messung hat den Engpass gezeigt: der PCIe-Bus, nicht Rechenlast** (Abschnitt 6c). **R25c** (Profil
+>   `moritz-start-r25c.cmd`) ist R25b plus Screenshot-Taste plus das „Bus-Paket“. Noch nicht gespielt.
 
 > **Neuer Chat: Hier anfangen.** Diese Datei soll allein reichen. Das Nachschlagewerk mit allen alten Runden ist
 > `docs/moritz-handoff-final.md` (Abschnitte 1–11). Build-Hashes stehen in `E:\gta6\moritz-build\BUILD-INFO.md`.
@@ -125,7 +127,7 @@ Anschlag. Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Echte Gewi
 | `%LOCALAPPDATA%\victory` | Saves, `cache\` (Shader-Cache), `logs\`, `victory-settings.txt` |
 
 **Exes in `E:\gta6\gta6`:**
-- `victory.exe` = R25b (nach dem Build kopiert); Kopie `victory-r25b.exe`. R25 liegt als `victory-r25.exe` daneben.
+- `victory.exe` = R25c (nach dem Build kopiert); Kopie `victory-r25c.exe`. R25b und R25 liegen als `victory-r25b.exe` / `victory-r25.exe` daneben.
 - R24b liegt als `victory-r24b.exe` daneben.
 - R23c liegt als `victory-r23c.exe` daneben.
 - Ältere: `victory-r23.exe`, `victory-r22.exe`, `victory-r21.exe` …
@@ -139,7 +141,8 @@ Der Treiber-Shader-Cache ist nach Programmpfad geschlüsselt. Gespielt wird desh
 
 | Profil | Was |
 |---|---|
-| `moritz-start-r25b.cmd` | **aktuell.** Wie r25, aber `DSTORAGE_WORKERS=12` + `DSTORAGE_PRIORITY=-1`, `RT_SKIP_DEAD=inputs`, `MIP_SKIP=1` ab 512 px, kein `XMA_PRIORITY` (Abschnitt 6b) |
+| `moritz-start-r25c.cmd` | **aktuell.** Wie r25b plus Bus-Paket: `CARD_WINDOWS_MB=2048`, `CARD_WINDOWS_LATE=1`, `MIP_SKIP=2` (Abschnitt 6c); Screenshot-Taste Ö |
+| `moritz-start-r25b.cmd` | Rückfall ohne Bus-Paket. Wie r25, aber `DSTORAGE_WORKERS=12` + `DSTORAGE_PRIORITY=-1`, `RT_SKIP_DEAD=inputs`, `MIP_SKIP=1` ab 512 px, kein `XMA_PRIORITY` (Abschnitt 6b) |
 | `moritz-start-r25.cmd` | R25 (mehr weiße Texturen, Audio schlecht). Series S 720p (`--dlss quality`), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=1` + `MIP_SKIP_MIN=2048`, `XMA_PRIORITY=2`; **kein** `RT_SKIP_DEAD` |
 | `moritz-start-r24b.cmd` | R24b (Shading kaputt, nicht mehr nehmen). Series S 720p (`--dlss quality` = Maximum der Series S), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=2`, `RT_SKIP_DEAD=safe` |
 | `moritz-start-r23c.cmd` | wie oben, ohne `RT_SKIP_DEAD` (für die R23c-Exe) |
@@ -343,6 +346,60 @@ Einzeln zu testen (nicht im Profil): `--set VICTORY_AMBIENT_SPECULAR=1` (F1: REF
 Spiegelungs-Strahlen, die nichts treffen, das Licht des Himmels, auch im Auto und im Haus (`ambient.rs`: 10–30 gegen
 0,01–0,1 im Raum). Das ist der wahrscheinlichste Grund für die Spiegelungen im Auto.
 
+## 6c. Die Messsitzung R25b (2026-12-01, 22:31–22:36) und R25c
+
+Moritz spielte ~3,5 min mit `VICTORY_CARD_METER_PIPELINES=1`, daneben `nvidia-smi dmon -s pucmt`
+(`E:\gta6\moritz-local\r16\dmon-r25b-20261201-223117.txt`). Log `victory-nvidia-play-20261201-213119-31248.log`.
+Die fps dieser Sitzung zählen nicht (Median 8, der Zeitmesser kostet; die 5-fps-Dips kamen daher).
+
+**Befund 1: Die Karte wartet auf den Bus.** In der Spielphase (162 s):
+
+| Größe | Wert |
+|---|---|
+| GPU „Auslastung“ (sm) | 80–99 % |
+| Leistungsaufnahme | 100–117 W (Mittel 96 W) von ~250 W |
+| Speicher-Controller | 3–7 % |
+| PCIe herein (rxpci) | 4–6,5 GB/s, Spitze 13 GB/s |
+| VRAM belegt (alle Prozesse) | 7,57 von 8,19 GB |
+
+Bei ~10 fps sind das 400–600 MB, die die Karte **pro Bild** aus dem PC-RAM liest. Hochgeladen werden nur ~50 MB
+pro Bild; der Rest sind Draws, die Vertices, Indizes und Konstanten aus „Fenstern“ auf Titelspeicher lesen.
+`shadow.rs` beschreibt dasselbe Bild schon für x4 (96 % belegt bei 120 W, 3–7 GB/s). x16 hat den Bus schneller
+gemacht, das Muster ist geblieben.
+
+**Befund 2: Kein teurer Einzel-Shader.** 85–114 ms Kartenzeit pro Bild verteilen sich auf 2.500–3.000 Bindungen
+von ~1.500 Pipelines. Die teuerste braucht 3,0 ms, die Top 80 zusammen ~59 ms; fast alles Mesh-Shader-Geometrie.
+„Die Top-5-Shader im Übersetzer optimieren“ (alter To-do 3) bringt deshalb wenig.
+
+**Befund 3: Warum die Fenster nicht auf der Karte liegen.** Log: „card room for windows window_card_mb=649“ und
+„copies whose GPU-visible side is system memory, alive 1153 (3856 MB): budget 2348 MB, cap 1507 MB“. Also scheitern
+1,5 GB nur an der Obergrenze von 649 MB (9 % des Budgets), 2,3 GB am Budget, weil Texturen den Rest füllen.
+
+**R25c = R25b + Bus-Paket** (nur Schalter, alle drei neu für diesen PC, gehören zusammen):
+
+| Schalter | Wirkung |
+|---|---|
+| `VICTORY_CARD_WINDOWS_MB=2048` | bis 2 GB Fenster in den VRAM statt 649 MB |
+| `VICTORY_CARD_WINDOWS_LATE=1` | (#3574, bisher aus) den Platz bekommen die Fenster, die in den meisten Bildern gelesen werden, nicht die ersten |
+| `VICTORY_MIP_SKIP=2` | macht den Platz frei; Menschen/Menü/Ladebildschirm/HUD bleiben voll |
+
+Erwartung: weniger rxpci, mehr Watt, kürzere GPU-Zeit. **Ungetestet.** Risiko: Texturen haben ~1,4 GB weniger
+Platz (weiße Texturen, „no room“), und wenn die Karte über ihr Budget gerät, lagert Windows aus (5 fps). Die
+Zulassung prüft Budget und `card_copy_fits`, sollte das also verhindern. Zurück: `moritz-start-r25b.cmd`.
+Auswertung danach: dmon (rxpci, W), „windows of title memory“ in der Zeile „card memory by owner“, die
+residency-Zeile (budget/cap), playbench.
+
+**Neu im Code (R25c):** Screenshot-Taste. Ö (`VK_OEM_3`, `VICTORY_SHOT_VK`) speichert das nächste Bild als PNG nach
+`%LOCALAPPDATA%\victory\shots` (`VICTORY_SHOT_DIR`); die fps-Zeile zeigt 2 s „SHOT n SAVED“. An, außer mit
+`--noscreenshot` oder F1 „SCREENSHOT KEY (OE)“ (`VICTORY_SHOT_KEY=0`). Die Bilder nie committen.
+
+**Offen aus Moritz' Rückmeldung:**
+- Shading/Shader „immer noch broken“: jetzt mit Screenshots eingrenzen. Kandidaten: `SHADER_SINK`,
+  `GUARDED_UNIFORM` (je ~55 min Preload), `VICTORY_AMBIENT_SPECULAR=1` für Spiegelungen.
+- Maus/Tastatur: „manches geht nicht, auch Q“. `bindings.ini`: `RB = Q`. Welche Aktionen fehlen, hat er noch
+  nicht gesagt: nachfragen.
+- Texturen/Modelle laden erst sehr nah.
+
 ### Stand der Prüfung R24b
 
 - clippy `--workspace --all-targets -D warnings`: grün, mit und ohne `--all-features`.
@@ -359,7 +416,7 @@ Spiegelungs-Strahlen, die nichts treffen, das Licht des Himmels, auch im Auto un
 
 **Vorher immer Moritz fragen, ob ein Test laufen darf.**
 
-0. **R25b anspielen lassen** (Profil `moritz-start-r25b.cmd`; Moritz will Spielsitzungen statt Benchmarks) und nach Shading, Mips im Menü/Ladebildschirm,
+0. **R25c anspielen lassen** (Profil `moritz-start-r25c.cmd`; Moritz will Spielsitzungen statt Benchmarks; dmon daneben, der Pipeline-Zeitmesser ist erledigt, Abschnitt 6c) und nach Shading, Mips im Menü/Ladebildschirm,
    Gesichtern und Audio fragen. Danach, **mit Moritz' Okay**, die Messläufe für fps:
    - `VICTORY_CARD_METER=1` + `VICTORY_CARD_METER_PIPELINES=1` (Top-48-Pipelines nach GPU-Zeit, lief noch nie);
    - `nvidia-smi dmon -s pucvt` neben einem Lauf (Bus);

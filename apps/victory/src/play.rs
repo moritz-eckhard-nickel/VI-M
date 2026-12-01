@@ -313,6 +313,11 @@ pub(crate) struct Play {
     /// (The default now; still taken.)
     #[arg(long)]
     no_framegen_ready: bool,
+    /// The screenshot key off (Moritz's fork: the O-umlaut key saves the picture as a
+    /// PNG in the `shots` folder beside the logs, on at every start but for this; F1
+    /// switches it while playing).
+    #[arg(long = "noscreenshot", alias = "no-screenshot")]
+    no_screenshot: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
     /// it, RTX 40 and later, else AMD FSR 3), dlss, fsr, or experimental fsr4 (2X at most).
     /// FSR 4 can use the SDK's PC FidelityFX upscaler. FSR 3
@@ -826,6 +831,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         } else {
             s.insert(k.clone(), v.clone());
         }
+    }
+    // `--noscreenshot`: over what the menu saved, under a `--set` of the switch itself.
+    if o.no_screenshot {
+        s.insert("VICTORY_SHOT_KEY".to_owned(), "0".to_owned());
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         let k = k.trim();
@@ -1956,6 +1965,9 @@ fn restart_args(o: &Play) -> String {
     if o.framegen_ready && !o.no_framegen_ready {
         args.push("--framegen-ready".to_owned());
     }
+    if o.no_screenshot {
+        args.push("--noscreenshot".to_owned());
+    }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
@@ -2160,6 +2172,7 @@ mod tests {
             framegen: None,
             framegen_ready: false,
             no_framegen_ready: false,
+            no_screenshot: false,
             fg_type: "auto".to_owned(),
             fps: 1000,
             more: Vec::new(),
@@ -2198,6 +2211,7 @@ mod tests {
             let o = Play {
                 framegen_ready: ready,
                 no_framegen_ready: disabled,
+                no_screenshot: false,
                 ..options()
             };
             set_restart(&mut settings, launcher, title, &o);
@@ -2578,6 +2592,24 @@ mod tests {
         let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
         assert!(!series_s);
         assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_FSR_PATH")), (Some("quality"), None));
+    }
+
+    #[test]
+    fn noscreenshot_turns_the_key_off_over_the_menu_and_survives_a_restart() {
+        // not asked: the switch is left alone (the layer's default is on)
+        let (s, _) = settings(&options(), &[], None);
+        assert_eq!(s.get("VICTORY_SHOT_KEY"), None);
+        assert!(!restart_args(&options()).contains("--noscreenshot"));
+        let mut o = options();
+        o.no_screenshot = true;
+        // over what the menu saved
+        let (s, _) = settings(&o, &parse_menu("VICTORY_SHOT_KEY=1\r\n"), None);
+        assert_eq!(s.get("VICTORY_SHOT_KEY").map(String::as_str), Some("0"));
+        assert!(restart_args(&o).contains("--noscreenshot"));
+        // a `--set` of the switch itself is the last word
+        o.more = vec!["VICTORY_SHOT_KEY=1".to_owned()];
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s.get("VICTORY_SHOT_KEY").map(String::as_str), Some("1"));
     }
 
     #[test]
