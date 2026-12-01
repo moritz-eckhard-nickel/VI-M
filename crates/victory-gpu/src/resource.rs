@@ -2848,7 +2848,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// title buffers not made yet and for render targets.
 #[cfg(windows)]
 fn queue_use(memory: Option<[u64; 4]>, used: u64) -> u64 {
-    counted_use(used, crate::pool::texture_room(), crate::shadow::card_room_kept() + targets_room_kept(memory))
+    counted_use(used, crate::pool::texture_room(), crate::shadow::queue_room_kept() + targets_room_kept(memory))
 }
 
 /// [`queue_use`] from its parts.
@@ -2979,7 +2979,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // a new block is asked for (pool.rs `texture_room`).
     let free_blocks = crate::pool::texture_room();
     let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
+        used.saturating_sub(free_blocks) + crate::shadow::queue_room_kept() + targets_room_kept(memory)
     });
     let why = first_upload_decision(
         memory,
@@ -3405,7 +3405,9 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
             budget,
             used,
             crate::pool::texture_room(),
-            crate::shadow::card_room_kept(),
+            // (with the room kept for windows, `VICTORY_CARD_WINDOWS_RESERVE_MB`: the line's
+            // "kept for card copies of title buffers" is both)
+            crate::shadow::queue_room_kept(),
             targets_room_kept(memory),
             room_line(budget),
             // What `room()` actually compares against, after the headroom
@@ -4071,7 +4073,7 @@ fn let_go_idle_at(aside: bool) {
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
+                + crate::shadow::queue_room_kept()
                 + targets_room_kept(memory);
             let line = refusal_line(budget);
             crate::host::vram_keep_below(budget, used, line)

@@ -1,4 +1,4 @@
-# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25d, 2026-12-01
+# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R26, 2026-12-01
 
 > **WICHTIG (2026-12-01 20:06):** GitHub hat am 2026-12-01 sowohl den Fork
 > `moritz-eckhard-nickel/VIctory-NVIDIA` als auch Upstream `trustno1-coder/VIctory-NVIDIA` gesperrt
@@ -24,7 +24,10 @@
 > - Gelöschte Refs kommen nie wieder. Moritz hat eine Kopie gemacht, trotzdem nichts davon löschen.
 > - Keine Worktrees, Branches, Exes, Spielstände oder Logs löschen ohne Moritz' ausdrückliches Okay.
 
-> **STAND R25 (2026-12-01, spät):** Branch `r25` im Worktree `E:\gta6\r25`, zweigt von `r24b` ab, nur lokal.
+> **STAND R26 (2026-12-01, nachts):** Branch `r26` im Worktree `E:\gta6\r25` (der Ordner heißt weiter r25),
+> zweigt von `r25` ab, nur lokal. Aktuell: Profil `moritz-start-r26.cmd`, Abschnitt 6e. Ungetestet.
+>
+> **STAND R25 (2026-12-01, spät):** Branch `r25`, zweigt von `r24b` ab, nur lokal.
 > Profil `moritz-start-r25.cmd`. Was R25 ist und warum, steht in **Abschnitt 6a**. Kurz:
 > - Moritz' Urteil zu R24b: Shading komplett kaputt, Mips zu niedrig (Menü und Spiel matschig), Audio knackst,
 >   fps etwas höher, aber nicht angenehm, F1/fps-Anzeige hässlich, Start kam bei ihm mit 540p hoch.
@@ -128,7 +131,7 @@ Anschlag. Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Echte Gewi
 | `%LOCALAPPDATA%\victory` | Saves, `cache\` (Shader-Cache), `logs\`, `victory-settings.txt` |
 
 **Exes in `E:\gta6\gta6`:**
-- `victory.exe` = R25c (nach dem Build kopiert); Kopie `victory-r25c.exe`. R25b und R25 liegen als `victory-r25b.exe` / `victory-r25.exe` daneben.
+- `victory.exe` = R26 (nach dem Build kopiert); Kopie `victory-r26.exe`. R25c liegt als `victory-r25c.exe` daneben. R25b und R25 liegen als `victory-r25b.exe` / `victory-r25.exe` daneben.
 - R24b liegt als `victory-r24b.exe` daneben.
 - R23c liegt als `victory-r23c.exe` daneben.
 - Ältere: `victory-r23.exe`, `victory-r22.exe`, `victory-r21.exe` …
@@ -142,7 +145,8 @@ Der Treiber-Shader-Cache ist nach Programmpfad geschlüsselt. Gespielt wird desh
 
 | Profil | Was |
 |---|---|
-| `moritz-start-r25d.cmd` | **aktuell.** Exe R25c; `CARD_WINDOWS_MB=1280` ohne LATE, `MIP_SKIP=2`, `AMBIENT_SPECULAR=1` (Abschnitt 6d) |
+| `moritz-start-r26.cmd` | **aktuell.** Exe R26: VRAM-Reserve für Fenster (`CARD_WINDOWS_RESERVE_MB=1280`), `CARD_WINDOWS_LATE=1`, `CARD_WINDOWS_PERCENT=90`, `MIP_SKIP=2`, `MIP_FULL_PEOPLE=0` (Abschnitt 6e) |
+| `moritz-start-r25d.cmd` | ohne Wirkung auf fps (Abschnitt 6e). Exe R25c; `CARD_WINDOWS_MB=1280` ohne LATE, `MIP_SKIP=2`, `AMBIENT_SPECULAR=1` (Abschnitt 6d) |
 | `moritz-start-r25c.cmd` | Bus-Paket mit LATE: wirkungslos (Abschnitt 6d). Wie r25b plus Bus-Paket: `CARD_WINDOWS_MB=2048`, `CARD_WINDOWS_LATE=1`, `MIP_SKIP=2` (Abschnitt 6c); Screenshot-Taste Ö |
 | `moritz-start-r25b.cmd` | Rückfall ohne Bus-Paket. Wie r25, aber `DSTORAGE_WORKERS=12` + `DSTORAGE_PRIORITY=-1`, `RT_SKIP_DEAD=inputs`, `MIP_SKIP=1` ab 512 px, kein `XMA_PRIORITY` (Abschnitt 6b) |
 | `moritz-start-r25.cmd` | R25 (mehr weiße Texturen, Audio schlecht). Series S 720p (`--dlss quality`), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=1` + `MIP_SKIP_MIN=2048`, `XMA_PRIORITY=2`; **kein** `RT_SKIP_DEAD` |
@@ -436,6 +440,32 @@ Was nicht passt, liest die Karte über den Bus. `nvidia-smi` zeigt 7,53 GB beleg
 **Was wirklich fehlt (Code, noch nicht gebaut):** Fenstern im VRAM Platz vor den Texturen reservieren und nur die
 gelesenen Bereiche der Fenster platzieren (53 % der Fenster-Bytes liegen überhaupt zwischen den Anfragen), und
 die Upload-Schlange beim Fahren (`VICTORY_TEXSPK_PASS_MS`, Standard 8).
+
+## 6e. R25d gespielt, und R26 (Branch `r26`, Worktree `E:\gta6\r25`)
+
+**R25d** (Moritz, 2026-12-01 23:16, nur 2,8 min ab Minute 2, vor allem Screenshots): Median 10 fps, 104,5 ms,
+rxpci 5,6 GB/s, 117 W. Auf der Karte lagen nur 274 MB Fenster trotz Obergrenze 1.280 MB: die Texturen füllen den
+Platz zuerst. `VICTORY_AMBIENT_SPECULAR=1` lief („stand-in for reflections“ im Log). Screenshots 23–47: Licht im
+Haus gleichmäßiger als in R25c, Vorhänge weiter überstrahlt, beim Fahren Straßen mit Textur und Markierungen;
+keine falschen Farben gesehen. Ob der Autolack besser ist, hat Moritz noch nicht gesagt.
+
+**R26, Code** (`shadow.rs`, `resource.rs`): `VICTORY_CARD_WINDOWS_RESERVE_MB=<n>` (Standard 0 = wie bisher).
+`window_room_kept()` = Reserve (höchstens `window_card_most`) minus was Fenster schon auf der Karte halten.
+Die Textur-Schlange zählt das wie den Platz für Kartenkopien und Render-Targets mit (`queue_room_kept()` an den
+vier Stellen: `queue_use`, erste Uploads, Raum-Zeile, Sweep), lässt den Platz also frei und räumt ihn frei. Die
+Fenster-Linie (`window_line`) zieht die eigene Reserve nicht ab.
+
+**R26, Profil `moritz-start-r26`:** wie r25d, dazu `CARD_WINDOWS_RESERVE_MB=1280`, `CARD_WINDOWS_MB=1280`,
+`CARD_WINDOWS_PERCENT=90` (sonst endet die Fenster-Linie bei 80 % des Budgets), `CARD_WINDOWS_LATE=1` (jetzt mit
+Platz sinnvoll: die meistgelesenen Fenster zuerst), `MIP_SKIP=2`, `MIP_FULL_PEOPLE=0` (Texturen haben nur noch
+~1,4 GB; Gesichter unschärfer). **Ungetestet.**
+
+Auswertung nach Moritz' Sitzung: „card room kept for windows ahead of textures“ (Start), in „card memory by owner“
+die Zeile „windows of title memory“ auf der Karte (Ziel ~1.280 MB statt 250–450), dmon rxpci und Watt,
+„no room, new textures wait“ gegen „room“, playbench.
+
+**Geleakter Spiel-Quellcode:** wird nicht benutzt (Moritz hat am 2026-12-01 zugestimmt: „Rockstars Zeug wollen wa
+nicht nutzen“). Lokale PRs und Forks sind Projektcode und bleiben Quelle.
 
 ### Stand der Prüfung R24b
 

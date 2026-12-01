@@ -1177,6 +1177,53 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// The bytes of the card's memory kept for windows' card sides ahead of textures
+/// (`VICTORY_CARD_WINDOWS_RESERVE_MB`; unset or 0, the default: none, as before), in bytes.
+///
+/// Moritz's fork, round 26. On an 8 GB card (RTX 2080 SUPER, budget 6.7 GB, Series S 720p,
+/// 2026-12-01) the card was 80 to 99 % "busy" at 100 to 117 of 250 W, its memory controller 3
+/// to 7 % busy, with 4 to 6.5 GB/s coming in over PCIe: it waits for the windows it reads
+/// from the PC's memory, 3.9 to 4.4 GB of them, while the card held 250 to 450 MB. Raising
+/// [`window_card_most`] alone did not help: a window goes to the card only while the card's
+/// use is under [`window_line`], and textures fill the card to their own line first; with
+/// `VICTORY_CARD_WINDOWS_LATE=1`, which gives the room to the windows read in the most
+/// frames, not one window was on the card (run of 22:55 that day), since by the time a
+/// window is due the card is full. The texture queue takes whatever room is there; it must
+/// be told to leave some.
+fn window_reserve() -> u64 {
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_CARD_WINDOWS_RESERVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if mb > 0 {
+            tracing::info!(mb, "card room kept for windows ahead of textures (VICTORY_CARD_WINDOWS_RESERVE_MB)");
+        }
+        mb << 20
+    })
+}
+
+/// What the texture queue leaves free for windows' card sides not made yet
+/// ([`window_reserve`]): the reserve, not more than windows may take at all
+/// ([`window_card_most`]), less what they hold. 0 without a reserve or without card copies.
+pub(crate) fn window_room_kept() -> u64 {
+    let reserve = window_reserve();
+    if reserve == 0 || !cards() {
+        return 0;
+    }
+    window_room_kept_of(reserve, window_card_most(), WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+}
+
+/// [`window_room_kept`] from its parts.
+fn window_room_kept_of(reserve: u64, most: u64, held: u64) -> u64 {
+    reserve.min(most).saturating_sub(held)
+}
+
+/// What the texture queue leaves free of the card's memory for what is not made yet: for
+/// card copies of title buffers ([`card_room_kept`]) and for windows ([`window_room_kept`]).
+/// The windows' own line ([`window_line`]) takes off the first only: their reserve is theirs.
+pub(crate) fn queue_room_kept() -> u64 {
+    card_room_kept() + window_room_kept()
+}
+
 /// Bytes alive of the card sides of ray-tracing arenas of title memory by address
 /// ([`by_address`]), held to their own most, not to [`window_card_most`]: they once were added to
 /// [`WINDOW_CARD_BYTES`] and took the windows' room.
@@ -12979,7 +13026,7 @@ mod window_tests {
     /// which was counted as the 16 bytes a piece of its hashes.
     #[test]
     fn card_room_kept_counts_the_twins() {
-        use super::{AtomicU64, card_before_bytes, card_hash_bytes, card_room_kept_of, reserve_card_copy_bytes};
+        use super::{AtomicU64, card_before_bytes, card_hash_bytes, card_room_kept_of, reserve_card_copy_bytes, window_room_kept_of};
         const KIB: u64 = 1 << 10;
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
@@ -13002,6 +13049,13 @@ mod window_tests {
         // Copies turned down give their room up too, and nothing wraps.
         assert_eq!(card_room_kept_of(most, 512 * MIB, 600 * MIB), 0);
         assert_eq!(card_room_kept_of(most, u64::MAX, u64::MAX), 0);
+        // The room kept for windows ahead of textures: the reserve, not more than windows
+        // may take at all, less what they hold; none once they hold it all.
+        assert_eq!(window_room_kept_of(1280 * MIB, 2048 * MIB, 0) >> 20, 1280);
+        assert_eq!(window_room_kept_of(1280 * MIB, 649 * MIB, 0) >> 20, 649);
+        assert_eq!(window_room_kept_of(1280 * MIB, 2048 * MIB, 400 * MIB) >> 20, 880);
+        assert_eq!(window_room_kept_of(1280 * MIB, 2048 * MIB, 1500 * MIB), 0);
+        assert_eq!(window_room_kept_of(0, 2048 * MIB, 0), 0);
         // A copy is made only while its sides and the twins stay within the most.
         let held = AtomicU64::new(1900 * MIB);
         assert!(!reserve_card_copy_bytes(&held, 64 * MIB, most - 128 * MIB));
