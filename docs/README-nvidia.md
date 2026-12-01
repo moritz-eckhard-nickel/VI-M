@@ -7,7 +7,7 @@ stalls at scene cuts.
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
 > title. VIctory-NVIDIA is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
-> See [docs/asset-policy.md](asset-policy.md).
+> See [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Where it stands
 

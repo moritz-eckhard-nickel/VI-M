@@ -2354,6 +2354,20 @@ mod tests {
     }
 
     #[test]
+    fn a_book_without_made_pipelines_is_preloaded() {
+        let dir = std::env::temp_dir().join(format!("victory-needs-pipelines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("adapters/gpu0")).unwrap();
+        // No book: nothing to make.
+        assert!(!needs_pipelines(&dir));
+        std::fs::write(dir.join("known-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(needs_pipelines(&dir));
+        std::fs::write(dir.join("adapters/gpu0/host-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(!needs_pipelines(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn without_nvidias_files_there_is_no_dlss() {
         let (s, _) = settings(&options(), &[], None);
         let get = |k: &str| s.get(k).map(String::as_str);
