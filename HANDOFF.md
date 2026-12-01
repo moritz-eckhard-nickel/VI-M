@@ -1,4 +1,4 @@
-# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25c, 2026-12-01
+# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R25d, 2026-12-01
 
 > **WICHTIG (2026-12-01 20:06):** GitHub hat am 2026-12-01 sowohl den Fork
 > `moritz-eckhard-nickel/VIctory-NVIDIA` als auch Upstream `trustno1-coder/VIctory-NVIDIA` gesperrt
@@ -35,7 +35,8 @@
 > - **R25b** (Profil `moritz-start-r25b.cmd`) hat Moritz um 22:35 mit Messung gespielt: Audio „1a“, keine weißen
 >   Texturen, sieht sonst gut aus; Shading/Shader weiter kaputt, Texturen und Modelle laden erst sehr nah.
 > - **Die Messung hat den Engpass gezeigt: der PCIe-Bus, nicht Rechenlast** (Abschnitt 6c). **R25c** (Profil
->   `moritz-start-r25c.cmd`) ist R25b plus Screenshot-Taste plus das „Bus-Paket“. Noch nicht gespielt.
+>   `moritz-start-r25c.cmd`) ist R25b plus Screenshot-Taste plus das „Bus-Paket“. Gespielt 22:55: **ohne
+>   Wirkung**, Abschnitt 6d. Aktuell ist das Profil `moritz-start-r25d.cmd` (gleiche Exe), ungetestet.
 
 > **Neuer Chat: Hier anfangen.** Diese Datei soll allein reichen. Das Nachschlagewerk mit allen alten Runden ist
 > `docs/moritz-handoff-final.md` (Abschnitte 1–11). Build-Hashes stehen in `E:\gta6\moritz-build\BUILD-INFO.md`.
@@ -141,7 +142,8 @@ Der Treiber-Shader-Cache ist nach Programmpfad geschlüsselt. Gespielt wird desh
 
 | Profil | Was |
 |---|---|
-| `moritz-start-r25c.cmd` | **aktuell.** Wie r25b plus Bus-Paket: `CARD_WINDOWS_MB=2048`, `CARD_WINDOWS_LATE=1`, `MIP_SKIP=2` (Abschnitt 6c); Screenshot-Taste Ö |
+| `moritz-start-r25d.cmd` | **aktuell.** Exe R25c; `CARD_WINDOWS_MB=1280` ohne LATE, `MIP_SKIP=2`, `AMBIENT_SPECULAR=1` (Abschnitt 6d) |
+| `moritz-start-r25c.cmd` | Bus-Paket mit LATE: wirkungslos (Abschnitt 6d). Wie r25b plus Bus-Paket: `CARD_WINDOWS_MB=2048`, `CARD_WINDOWS_LATE=1`, `MIP_SKIP=2` (Abschnitt 6c); Screenshot-Taste Ö |
 | `moritz-start-r25b.cmd` | Rückfall ohne Bus-Paket. Wie r25, aber `DSTORAGE_WORKERS=12` + `DSTORAGE_PRIORITY=-1`, `RT_SKIP_DEAD=inputs`, `MIP_SKIP=1` ab 512 px, kein `XMA_PRIORITY` (Abschnitt 6b) |
 | `moritz-start-r25.cmd` | R25 (mehr weiße Texturen, Audio schlecht). Series S 720p (`--dlss quality`), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=1` + `MIP_SKIP_MIN=2048`, `XMA_PRIORITY=2`; **kein** `RT_SKIP_DEAD` |
 | `moritz-start-r24b.cmd` | R24b (Shading kaputt, nicht mehr nehmen). Series S 720p (`--dlss quality` = Maximum der Series S), kein FG, kein Limit, `MNK=1`, `SCREEN_WAIT_MS=0`, `KEEP_SHOWN=2`, `THIN_THREADS=8`, `MIP_SKIP=2`, `RT_SKIP_DEAD=safe` |
@@ -399,6 +401,41 @@ residency-Zeile (budget/cap), playbench.
 - Maus/Tastatur: „manches geht nicht, auch Q“. `bindings.ini`: `RB = Q`. Welche Aktionen fehlen, hat er noch
   nicht gesagt: nachfragen.
 - Texturen/Modelle laden erst sehr nah.
+
+## 6d. Moritz' Sitzung R25c (2026-12-01, 22:55–23:05) und R25d
+
+Log `victory-nvidia-play-20261201-215443-4796.log`, dmon `dmon-r25c-20261201-225442.txt`, 22 Screenshots in
+`%LOCALAPPDATA%\victory\shots` (die Taste funktioniert).
+
+**Das Bus-Paket hat nicht gewirkt.** 7,2 min ab Minute 2: Median 11,0 fps, 97,7 ms, 9.279 verdrängt/min.
+dmon: 112 W im Mittel, rxpci 6,1 GB/s (R25b: 4–6,5), Karte 80 % belegt, Submit-Thread 65 ms.
+- Grund: mit `VICTORY_CARD_WINDOWS_LATE=1` lag **kein Fenster** im VRAM (Zeile „card memory by owner“ nennt
+  auf der Karte keine Fenster mehr, 4.353 MB im PC-RAM). Spät platzierte Fenster brauchen in dem Moment Platz
+  unter `window_line`; die Karte war da schon zu 96 % voll mit Texturen. LATE taugt auf 8 GB nur, wenn den
+  Fenstern Platz reserviert wird (Code: `window_line` ist durch die Texturlinie `room_line` gedeckelt).
+- Texturkopien 2.358 MB trotz MIP_SKIP=2: 8.192+ Texturen wurden voll gehalten (`MIP_FULL_PEOPLE`/`MIP_FULL_FLAT`).
+  Eine der beiden Ausnahmen greift viel breiter als gedacht (Verdacht: Meshes mit Knochen sind auch Pflanzen und
+  Fahrzeuge). Einzeln prüfen: `--set VICTORY_MIP_FULL_PEOPLE=0` bzw. `--set VICTORY_MIP_FULL_FLAT=0`.
+
+**Rechnung, warum 8 GB nicht reichen:** Budget 6,7 GB. Fest: Render-Targets 1,33 + Titel-Puffer 0,69 +
+Kartenkopien 0,55 + Sonstiges 0,77 = 3,34 GB. Dazu Texturen 2,4–3,1 GB und Fenster 4,35 GB: zusammen ~10 GB.
+Was nicht passt, liest die Karte über den Bus. `nvidia-smi` zeigt 7,53 GB belegt, davon ~1 GB andere Programme
+(Browser, Vesktop, Medal): die schließen bringt Budget.
+
+**Screenshots (Auswahl):**
+- 002 gegen 003–005: Licht im Haus schwankt zwischen fast schwarz und hell mit Gelbstich; 004/005 weiße Punkte
+  (Staub ohne Textur); 007/008 Vorhänge und Fenster überstrahlt.
+- 012–016 beim Fahren: Straße ohne Textur (glatt beige, keine Markierungen), Autos als grobe graue Modelle. Im
+  Stand (011, 017–022) scharf. Das ist die Upload-Schlange, die bei ~10 fps nicht nachkommt.
+- 017/018: Autolack matt grau, keine Spiegelung der Umgebung.
+- Keine falschen Farben, keine Zickzack-Muster, keine schwarzen Flächen in diesen Bildern.
+
+**R25d** (gleiche Exe, Profil `moritz-start-r25d`): `CARD_WINDOWS_LATE` raus, `CARD_WINDOWS_MB=1280`,
+`MIP_SKIP=2`, neu `VICTORY_AMBIENT_SPECULAR=1` (Spiegelungen). Ungetestet.
+
+**Was wirklich fehlt (Code, noch nicht gebaut):** Fenstern im VRAM Platz vor den Texturen reservieren und nur die
+gelesenen Bereiche der Fenster platzieren (53 % der Fenster-Bytes liegen überhaupt zwischen den Anfragen), und
+die Upload-Schlange beim Fahren (`VICTORY_TEXSPK_PASS_MS`, Standard 8).
 
 ### Stand der Prüfung R24b
 
