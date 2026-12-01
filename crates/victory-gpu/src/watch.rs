@@ -1767,7 +1767,8 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
-        let Some((_, pages)) = writes(from, to, true) else {
+        let pages = if ask_lines() { writes_by_lines(from, to) } else { writes(from, to, true).map(|(_, pages)| pages) };
+        let Some(pages) = pages else {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -1803,6 +1804,64 @@ impl Tracked {
         }
         ranges
     }
+}
+
+/// Whether a [`Tracked::take`] asks about its range a line of the guards'
+/// notes (64 blocks, a word of [`PUBLISHED`]) at a time, the lines nothing
+/// wrote since an asking noted them apart from the rest
+/// (`VICTORY_HEAP_ASK_LINES`, on; `=0` off: the range in one asking, as
+/// before).
+///
+/// A round of the descriptor heaps' records ([`crate::descriptor::sync_heaps`])
+/// asked about all of a heap each time: one hold of it all ([`Asking`]), and
+/// walks over all its lines, every stripe's lock taken beside the title's
+/// write faults, for the few blocks a round finds written. 28 ms a frame of
+/// "asking" for 327 blocks.
+///
+/// What a line known by its bits answers is what [`writes`] of it answers,
+/// from the journal and with nothing guarded again. A write after the look
+/// leaves its block open and unpublished: the next take asks about its line.
+fn ask_lines() -> bool {
+    crate::toggled!("VICTORY_HEAP_ASK_LINES")
+}
+
+/// [`writes`]' pages of view memory `[from, to)` ([`ask_lines`]): of each run
+/// of lines alike, known by their bits or not, one asking, in order.
+fn writes_by_lines(from: usize, to: usize) -> Option<Vec<(usize, u64)>> {
+    let whole = || writes(from, to, true).map(|(_, pages)| pages);
+    if !light() {
+        return whole();
+    }
+    crate::heap_hooks::tell_watch();
+    let (first, last) = (from / BLOCK, to.div_ceil(BLOCK));
+    let known = |word: usize| {
+        let these = in_word(word * 64, first, last);
+        PUBLISHED.word(word) & !BESIDE.word(word) & these == these
+    };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut word = first / 64;
+    while word * 64 < last {
+        let alike = known(word);
+        let mut past = word + 1;
+        while past * 64 < last && known(past) == alike {
+            past += 1;
+        }
+        runs.push(((word * 64 * BLOCK).max(from), (past * 64 * BLOCK).min(to)));
+        word = past;
+    }
+    if runs.len() < 2 {
+        return whole();
+    }
+    let mut pages = Vec::new();
+    for (start, end) in runs {
+        match writes(start, end, true) {
+            Some((_, found)) => pages.extend(found),
+            // (What the runs before guarded again is noted in the journal,
+            // which the whole range's asking reads.)
+            None => return whole(),
+        }
+    }
+    Some(pages)
 }
 
 /// Guarded blocks of view memory.
