@@ -1281,10 +1281,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         i = k;
     }
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run_all(&pieces[i..k], &mut asked, &mut written);
-    }
+    let (asked, written) = ask_runs(&pieces, &runs, runs.len() >= ask_wide_min());
     let ahead = merged(asked);
     note_hot(&written);
     let mut j = journal_mut();
@@ -1297,6 +1294,53 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
     bump_ahead_gen();
+}
+
+/// The runs of [`ask_once`] (`(i, k, first, last)`: `pieces[i..k]` asked as one), each by
+/// [`ask_run_all`]: what was asked and the pages found written. `wide` ([`ask_wide_min`]):
+/// the runs are spread over the threads kept for refreshes
+/// ([`crate::shadow::wide_each_scoped`]), the submitting thread taking its share.
+fn ask_runs(
+    pieces: &[(usize, usize)],
+    runs: &[(usize, usize, usize, usize)],
+    wide: bool,
+) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    if wide {
+        let out: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)> = Mutex::new((Vec::new(), Vec::new()));
+        crate::shadow::wide_each_scoped(runs.len(), 1, &|lo, hi| {
+            let (mut asked, mut written) = (Vec::new(), Vec::new());
+            for &(i, k, ..) in &runs[lo..hi] {
+                ask_run_all(&pieces[i..k], &mut asked, &mut written);
+            }
+            let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+            o.0.extend(asked);
+            o.1.extend(written);
+        });
+        return out.into_inner().unwrap_or_else(|e| e.into_inner());
+    }
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(i, k, ..) in runs {
+        ask_run_all(&pieces[i..k], &mut asked, &mut written);
+    }
+    (asked, written)
+}
+
+/// `VICTORY_ASK_WIDE=<n>` (off by default, `1` = 2): a submission's one asking ([`ask_once`])
+/// with at least `n` runs is spread over the threads kept for refreshes. Each run is one
+/// `GetWriteWatch` that resets what it found (30-70 us whatever the range), the runs lie apart
+/// (no page in two), and each thread has its own answer buffer ([`FOUND`]) and refusals
+/// ([`REFUSED`]); what they find is noted in the journal together, as before.
+///
+/// Why: on the i5-10400F (6 cores, 12 threads) the asking was 8.7-9.1 ms a frame of the
+/// submitting thread, one kernel call after the other (profile 2026-12-01: `ask_once` 11.6 %
+/// of `Host::submit`), and that thread sets the frame.
+fn ask_wide_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| match std::env::var("VICTORY_ASK_WIDE").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        None | Some(0) => usize::MAX,
+        Some(1) => 2,
+        Some(n) => n,
+    })
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -5998,6 +6042,48 @@ mod tests {
             VirtualFree(unwatched as *mut _, 0, MEM_RELEASE);
             VirtualFree(b as *mut _, 0, MEM_RELEASE);
             VirtualFree(a as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// [`super::ask_runs`] on several threads finds what it finds on one: separate watched
+    /// regions, a run each, some pages written; each run asked and reset (asked again, nothing).
+    #[test]
+    fn ask_runs_spread_over_threads_finds_what_one_thread_finds() {
+        const REGIONS: usize = 6;
+        let regions: Vec<usize> = (0..REGIONS)
+            .map(|_| unsafe {
+                VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize)
+            .collect();
+        assert!(regions.iter().all(|&r| r != 0));
+        let mut sorted = regions.clone();
+        sorted.sort_unstable();
+        let pieces: Vec<(usize, usize)> = sorted.iter().map(|&r| (r / PAGE, r / PAGE + 4)).collect();
+        let runs: Vec<(usize, usize, usize, usize)> = (0..REGIONS).map(|i| (i, i + 1, pieces[i].0, pieces[i].1)).collect();
+        for wide in [true, false, true] {
+            // Reset, then write page 1 and 3 of every other region.
+            let _ = super::ask_runs(&pieces, &runs, false);
+            let mut want: Vec<usize> = Vec::new();
+            for &r in sorted.iter().step_by(2) {
+                unsafe {
+                    ((r + PAGE) as *mut u8).write_volatile(1);
+                    ((r + 3 * PAGE) as *mut u8).write_volatile(2);
+                }
+                want.extend([r / PAGE + 1, r / PAGE + 3]);
+            }
+            let (asked, written) = super::ask_runs(&pieces, &runs, wide);
+            let mut got: Vec<usize> = written.iter().map(|&(page, _)| page).collect();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "wide={wide}");
+            let mut asked = asked;
+            asked.sort_unstable();
+            assert_eq!(asked, pieces, "wide={wide}: every run asked once");
+            let (_, again) = super::ask_runs(&pieces, &runs, wide);
+            assert!(again.is_empty(), "wide={wide}: the asking reset what it found");
+        }
+        for r in regions {
+            unsafe { VirtualFree(r as *mut _, 0, MEM_RELEASE) };
         }
     }
 
