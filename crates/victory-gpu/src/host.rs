@@ -1802,11 +1802,13 @@ fn create() -> anyhow::Result<Host> {
         // Streamline is given the device (DLSS, `VICTORY_DLSS`); for frame
         // generation (`VICTORY_FRAMEGEN`) the direct queue is made through
         // its device proxy.
+        prio::process_class();
         let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
             Some(queue) => queue,
             None => device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: prio::drawing_queue(),
                     ..Default::default()
                 })
                 .context("CreateCommandQueue(DIRECT)")?,
@@ -7394,6 +7396,7 @@ pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
 mod card_steps;
+mod prio;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 #[cfg(feature = "diagnostics")]
