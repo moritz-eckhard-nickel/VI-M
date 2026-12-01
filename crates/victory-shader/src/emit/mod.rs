@@ -474,6 +474,29 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// Which programs get [`bitcode`]'s sink (`Module::sink`): reads of constant
+/// buffers, and of buffers and images in a program that stores to no memory,
+/// moved down to the block that first needs them, so the host holds fewer
+/// values at once. `VICTORY_SHADER_SINK`: unset or `3` mesh and pixel
+/// programs, `1` mesh programs only (their registers bind first), `0` none,
+/// `2` every program. Exact like the clean-up, and part of the translation
+/// (the shader cache keys on it).
+pub fn shader_sink() -> u8 {
+    static SINK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SINK.get_or_init(|| parse_shader_sink(std::env::var("VICTORY_SHADER_SINK").ok().as_deref()))
+}
+
+/// `VICTORY_SHADER_SINK`'s value; mesh and pixel programs when it is unset
+/// or unreadable. Pure, for testing.
+fn parse_shader_sink(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 3,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -2334,6 +2357,15 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    #[test]
+    fn the_sink_switch_parses_or_takes_mesh_and_pixel_programs() {
+        assert_eq!(parse_shader_sink(None), 3);
+        assert_eq!(parse_shader_sink(Some("0")), 0);
+        assert_eq!(parse_shader_sink(Some("1")), 1);
+        assert_eq!(parse_shader_sink(Some(" 2 ")), 2);
+        assert_eq!(parse_shader_sink(Some("on")), 3);
     }
 
     #[test]
