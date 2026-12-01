@@ -14977,6 +14977,13 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// The grain of [`Batch::flush`]'s parallel check-and-copy pass (`VICTORY_MANY_CHUNK=<n>`,
+/// 64 by default, 1 to 1024).
+fn many_chunk() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_MANY_CHUNK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).clamp(1, 1024))
+}
+
 impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
@@ -15487,7 +15494,10 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
-        const MANY_CHUNK: usize = 64;
+        // Grain of the parallel pass that checks no-ops alongside copies (`VICTORY_MANY_CHUNK`,
+        // 64 by default). Upstream #1556 measured 8 better on a 6-core CPU (clustered dirty spans
+        // steal evenly); the fork runs a 6-core i5-10400F, so it is a switch to measure here.
+        let many_chunk = many_chunk();
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
@@ -15576,7 +15586,7 @@ impl Batch {
                     crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
                 }
                 let ahead_snap = &self.ahead_snap;
-                let grain = refresh_grain(if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() });
+                let grain = refresh_grain(if check_noop { many_chunk } else { crate::shadow::wide_chunk() });
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
