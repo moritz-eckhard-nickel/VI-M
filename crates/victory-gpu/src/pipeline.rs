@@ -217,6 +217,9 @@ impl Shader {
                         tracing::warn!(
                             stage = self.stage,
                             hash = %self.hash,
+                            // (round 27: which program it is, to name it in
+                            // `VICTORY_WAVE_FOLDED_SKIP` or `VICTORY_LEAVE_OUT`)
+                            name = %program_name(&self.container),
                             error = %e,
                             ms,
                             "shader does not translate; its pipelines' draws are dropped"
@@ -750,6 +753,22 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
                 None
             }
         })
+        .collect()
+}
+
+/// The first program name a container holds, for a log line: the text from the first `CS_`,
+/// `PS_`, `VS_` or `MS_` on, as far as it is letters, digits and underscores (80 at most);
+/// "?" if there is none. The names are the title's, in its containers' reflection data.
+fn program_name(container: &[u8]) -> String {
+    let at = container
+        .windows(3)
+        .position(|w| matches!(w, b"CS_" | b"PS_" | b"VS_" | b"MS_"));
+    let Some(at) = at else { return "?".to_owned() };
+    container[at..]
+        .iter()
+        .take(80)
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .map(|&b| b as char)
         .collect()
 }
 
