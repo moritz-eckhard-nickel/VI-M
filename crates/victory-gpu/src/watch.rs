@@ -54,16 +54,30 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Skips redundant `BTreeMap` (`Journal::written`) insertions when
+/// `sync_epochs` is active by swapping directly in `WRITTEN_EPOCHS`, and
+/// honors `ahead_gap()` in `ask_once` (`VICTORY_WATCH_FAST_JOURNAL=1`; off by
+/// default).
+fn fast_journal_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_FAST_JOURNAL"))
+}
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.insert(page, now).unwrap_or(0);
+        let before = if self.sync_epochs && fast_journal_on() && page < PageEpochs::MAX_PAGES {
+            WRITTEN_EPOCHS.swap(page, now)
+        } else {
+            let prev = self.written.insert(page, now).unwrap_or(0);
+            if self.sync_epochs {
+                WRITTEN_EPOCHS.set(page, now);
+            }
+            prev
+        };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::backreads::journal_note(page);
-        if self.sync_epochs {
-            WRITTEN_EPOCHS.set(page, now);
-        }
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -361,6 +375,93 @@ impl PageEpochs {
         // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
         let leaf = unsafe { &*leaf_ptr };
         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+    }
+
+    /// Exclusive-writer swap: returns the previous epoch for `page` and stores
+    /// `now` with Release ordering (no CAS needed under `JOURNAL` write lock).
+    fn swap(&self, page: usize, now: u64) -> u64 {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        let l0 = page >> Self::L0_SHIFT;
+        let Some(slot0) = self.0.get(l0) else {
+            return 0;
+        };
+        let mut mid_ptr = slot0.load(Acquire);
+        if mid_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new(
+                [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L1_LEN],
+            ));
+            match slot0.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => mid_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    mid_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `mid_ptr` is non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+        let slot1 = &mid[l1];
+        let mut leaf_ptr = slot1.load(Acquire);
+        if leaf_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => leaf_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    leaf_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `leaf_ptr` is non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        let slot = &leaf[page & (Self::L2_LEN - 1)];
+        let prev = slot.load(Relaxed);
+        slot.store(now, Release);
+        prev
+    }
+
+    fn all_within_slice(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last {
+            return true;
+        }
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    if w != 0 && w > taken[page - first].max(ranged) {
+                        return false;
+                    }
+                    page += 1;
+                }
+            }
+        }
+        true
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -981,7 +1082,7 @@ fn ahead_runs(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        while k < pieces.len() && pieces[k].0 <= last + gap && last.max(pieces[k].1) - first <= AHEAD_MAX {
+        while k < pieces.len() && pieces[k].0 <= last.saturating_add(gap) && last.max(pieces[k].1) - first <= AHEAD_MAX {
             last = last.max(pieces[k].1);
             k += 1;
         }
@@ -1270,6 +1371,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
+        let gap = if fast_journal_on() { ahead_gap() } else { AHEAD_GAP };
         while k < pieces.len()
             && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
@@ -1946,8 +2048,14 @@ fn new_in(j: &Journal, known: bool, first: usize, last: usize, taken: &[u64], ra
     if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    if ranged == 0 && taken.contains(&0) {
+        return false;
+    }
+    if j.sync_epochs && fast_journal_on() {
+        WRITTEN_EPOCHS.all_within_slice(first, last, taken, ranged)
+    } else {
+        j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    }
 }
 
 /// [`nothing_new`] of many ranges, each `(start, end, taken, ranged)` with

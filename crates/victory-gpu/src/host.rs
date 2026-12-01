@@ -14003,6 +14003,7 @@ impl HostList {
                         (started, len)
                     } else if wide_fills() {
                         batch.fills.push((dst, src, len));
+                        batch.fill_bytes = batch.fill_bytes.saturating_add(len);
                         bytes += len as u64;
                         continue;
                     } else {
@@ -14012,7 +14013,7 @@ impl HostList {
                     }
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
+                    let mut started = std::time::Instant::now();
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
@@ -14020,6 +14021,9 @@ impl HostList {
                     batch.fill();
                     if free {
                         batch.title_written();
+                    }
+                    if copies_fills_fast_on() {
+                        started = std::time::Instant::now();
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
@@ -14544,6 +14548,8 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// Total bytes across `fills` (O(1) threshold check for `VICTORY_COPIES_FILLS_FAST=1`).
+    fill_bytes: usize,
     /// One CPU copy waiting for the next step, so adjacent copies in this
     /// and the next list can be made by one `copy_mapped` call.
     copy: Option<(usize, usize, usize)>,
@@ -14982,6 +14988,15 @@ mod written_spans_tests {
     }
 }
 
+/// Enables byte-balanced parallel `Batch::fill()` (>= 256 KiB or >= 96 fills,
+/// splitting large fills into 128 KiB disjoint chunks), range-filtered `CARDED`
+/// lookup in `shadow::send_copied`, and non-double-counted `Step::Placed`
+/// timing (`VICTORY_COPIES_FILLS_FAST=1`; off by default).
+fn copies_fills_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COPIES_FILLS_FAST"))
+}
+
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
 /// lists name them).
@@ -15038,6 +15053,7 @@ impl Batch {
         self.forwards.clear();
         self.kept.clear();
         self.fills.clear();
+        self.fill_bytes = 0;
         self.forwards.clear();
         self.kept.clear();
         self.ahead.clear();
@@ -15528,7 +15544,69 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        let total_bytes = std::mem::take(&mut self.fill_bytes);
+        if copies_fills_fast_on() && (self.fills.len() >= FEW || total_bytes >= (256 << 10)) {
+            const CHUNK_BYTES: usize = 128 << 10;
+            thread_local! {
+                static FILL_SCRATCH: std::cell::RefCell<(Vec<(usize, usize, usize)>, Vec<(usize, usize)>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            }
+            FILL_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let (ref mut pieces, ref mut tasks) = *scratch;
+                pieces.clear();
+                tasks.clear();
+                let mut task_start = 0usize;
+                let mut task_bytes = 0usize;
+                for &(dst, src, len) in &self.fills {
+                    if len == 0 {
+                        continue;
+                    }
+                    if len > CHUNK_BYTES {
+                        if task_start < pieces.len() {
+                            tasks.push((task_start, pieces.len()));
+                            task_bytes = 0;
+                        }
+                        let mut off = 0usize;
+                        while off < len {
+                            let take = (len - off).min(CHUNK_BYTES);
+                            let idx = pieces.len();
+                            pieces.push((dst + off, src + off, take));
+                            tasks.push((idx, idx + 1));
+                            off += take;
+                        }
+                        task_start = pieces.len();
+                    } else {
+                        if task_start < pieces.len() && task_bytes + len > CHUNK_BYTES {
+                            tasks.push((task_start, pieces.len()));
+                            task_start = pieces.len();
+                            task_bytes = 0;
+                        }
+                        pieces.push((dst, src, len));
+                        task_bytes += len;
+                    }
+                }
+                if task_start < pieces.len() {
+                    tasks.push((task_start, pieces.len()));
+                }
+                let pieces = &*pieces;
+                let tasks = &*tasks;
+                if tasks.len() > 1 {
+                    crate::shadow::wide_each_scoped(tasks.len(), 1, &|lo, hi| {
+                        for &(p_lo, p_hi) in &tasks[lo..hi] {
+                            for &(dst, src, len) in &pieces[p_lo..p_hi] {
+                                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                            }
+                        }
+                    });
+                } else {
+                    for &(dst, src, len) in pieces {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                }
+            });
+            self.fills.clear();
+        } else if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
