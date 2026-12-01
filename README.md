@@ -10,37 +10,36 @@
 
 ## What this fork is (moritz-low-vram)
 
-- **Goal**: a stable frame rate on an 8 GB card first, a clean picture second.
-- **Test PC**: GeForce RTX 2080 SUPER 8 GB, Core i5-10400F, 32 GB RAM,
-  Windows 11; the title's Xbox Series build v1.0.2.1, Series S profile, DLSS
-  Performance, no frame generation. Measured with one recorded play-through
-  (the cell after the first cutscene), always on the same PC.
-- **Where it stands (round 15, 2026-11-30)**: 12.2 / 12.6 frames a second
-  (median of the layer's own 5 s count), up from 11-12 for rounds 3 to 14. No
-  black artifacts in the cell in the last screenshot runs (one picture every
-  0.1 to 0.5 s).
-- **What holds it back**:
-  - The card is GPU-bound, but much of that is waiting: on the test PC the card
-    trained its PCIe link at Gen3 **x4** instead of x16, drew about 120 of
-    250 W and its memory controller was 6 % busy while 3-7 GB/s came over the
-    bus. That is the test PC's hardware, not the code.
-  - Until round 15 an 8 GB card got no room for the title's memory windows on
-    the card at all (the line was an 8 GiB budget; Windows reports 7,219 MB for
-    a 2080 SUPER), so every draw read them over the bus. This fork's own fix
-    gives 8 GB cards the same 9 % share (649 MB here).
-- **How it is made**: every round merges the new upstream pull requests that
-  apply cleanly (Linux/Proton/Wine and AMD/FSR ones left out), picks fixes from
-  other forks where they help an 8 GB card, runs the test suites, builds, and
-  measures with the same recording before anything is pushed. A pull request
-  that fails our tests or deletes newer upstream code is taken out again.
+- **Goal**: on an 8 GB card, first a picture without white or gray textures,
+  then 20 frames a second held in the open world (40 with frame generation 2x).
+- **Test PC**: GeForce RTX 2080 SUPER 8 GB (PCIe Gen3 x16 since 2026-11-30;
+  x4 before, so older numbers do not compare), Core i5-10400F, 32 GB RAM,
+  Windows 11. Series S profile, DLSS Performance, no frame generation, mouse
+  and keyboard.
+- **Measured only in the open world**: the save after the prologue
+  (`bench-nach-prolog`), either the scripted bench or a play session whose
+  log [`scripts/moritz-playbench.py`](scripts/moritz-playbench.py) reads
+  (frames a second per minute, and the textures that slot eviction let go and
+  that were wanted again within 2 s, the white ones).
+- **Where it stands (round 18b, 2026-12-01)**: 10-13 frames a second in the
+  open world (median frame 74-96 ms), CPU-bound: the submitting thread takes
+  about 108 ms a frame, a third of it buffer refreshes that copy nothing; the
+  card is about 82 % busy. The card's memory is full (6.7 of 6.9 GB).
+- **Learned the hard way**: pull requests measured at 30+ fps on 12-16 GB cards
+  can hurt here. Round 18 took three of them out again: #4493 and #4509
+  (texture hash turns every 64th frame, new textures cold: up to 4 s late at
+  15 fps) and #4506 (sampled-slot marks off, which on 8 GB cards also turns off
+  the only eviction that can free textures shaders pick by index). Moving all
+  buffers out of the card's memory froze the whole PC.
+- **How it is made**: every round merges new upstream pull requests that apply
+  cleanly (no Linux/Proton/Wine, no AMD/FSR), runs the tests and clippy, builds,
+  and measures in the open world before anything is pushed.
 - **Not in this fork**: anything with the title's bytes or machine code (Rule 1
-  of [docs/asset-policy.md](docs/asset-policy.md)): the LOD/engine patch #3817,
-  Belobug's output and frame-interval patches at title offsets, and the
-  debug-assertion patch of victory-amd. Ray tracing stays off.
-- The round-by-round log, in German, is
-  [docs/moritz-low-vram-handoff.md](docs/moritz-low-vram-handoff.md). The
-  launch and autotest scripts used for the measurements are kept outside the
-  repository.
+  of [docs/asset-policy.md](docs/asset-policy.md)), for example the LOD/engine
+  patch #3817. Nothing is sent back upstream as pull requests.
+- **Start here**: [docs/moritz-handoff-final.md](docs/moritz-handoff-final.md)
+  (German: state, rules, the test, the plan). Round by round:
+  [docs/moritz-low-vram-handoff.md](docs/moritz-low-vram-handoff.md).
 
 ---
 

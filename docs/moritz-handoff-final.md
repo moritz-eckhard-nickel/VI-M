@@ -1,13 +1,22 @@
-# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 18 (2026-11-30, 23:45)
+# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 18b (2026-12-01)
+
+> **Neuer Chat? Hier anfangen.** Lies dieses Dokument ganz, dann `E:\gta6\moritz-build\BUILD-INFO.md`
+> (oberster Eintrag). Arbeits-Worktree: `E:\gta6\r18` (Branch `r18`; für die nächste Runde einen neuen
+> Worktree von `moritz-low-vram` anlegen). Der erste Schritt ist Abschnitt 9, Schritt 0.
 
 Dieses Dokument ersetzt als Einstieg alle älteren Notizen. Die Runden im Detail stehen in
 `docs/moritz-low-vram-handoff.md`, Build-Hashes in `E:\gta6\moritz-build\BUILD-INFO.md`.
 
-**Die zwei Ziele, in dieser Reihenfolge gleichzeitig:**
+**Die zwei Ziele, gleichzeitig, aber fps wiegen mehr:**
 
-1. **Grafikfehler weg.** Vor allem weiße oder graue Texturen und Gesichter, die nicht oder spät laden.
-   Schwarze Flecken sind seit Runde 16 weg.
-2. **20 fps stabil** in der offenen Welt, ohne Frame Generation. Danach mit FG 2x etwa 40 gezeigte fps.
+1. **20 fps stabil** in der offenen Welt, ohne Frame Generation. Danach FG 2x mit etwa 40 gezeigten fps.
+2. **Grafikfehler weg**, parallel dazu: weiße oder graue Texturen und Gesichter, Low-Poly, spätes Laden.
+
+**Zusammenhang:** Die Karte ist voll, also werden Texturen ständig verdrängt und neu geladen (R17: ~9.000
+pro Minute). Das kostet CPU (Hashing, Kopieren, Prüfen) und Bus-Bandbreite, und genau die fehlt dem
+Submit-Thread. Weniger Verdrängen bringt deshalb beides. Der größere Teil der Bildzeit liegt aber in der
+Puffer-Verwaltung: R18 lief ganz ohne Eviction und kam in schweren Minuten trotzdem nur auf 10,5–12,7 fps.
+20 fps brauchen also vor allem CPU-Arbeit (Abschnitt 9, Ziel B). Bevorzugt werden Fixes, die beides treffen.
 
 **Gemessen wird nur noch mit dem Open-World-Test** (`bench-nach-prolog`, siehe Abschnitt 5). Kein
 Zellen-Test, kein Prolog-Autotest, keine anderen Szenen.
@@ -18,12 +27,11 @@ Zellen-Test, kein Prolog-Autotest, keine anderen Szenen.
 
 | Was | Stand |
 |---|---|
-| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = `9031159f6` (R18) |
-| Exe | `E:\gta6\gta6\victory.exe` = R18 (SHA-256 `36b12c02…912f6`), Kopie `victory-r18.exe`; Vorgänger `victory-r17b.exe`, `victory-r17.exe`, `victory-r16b.exe` |
-| Tests R18 | 2.936 bestanden, 0 rot; clippy `-D warnings` mit und ohne `--all-features` grün |
-| Im Spiel getestet | **R18 noch nicht.** Der erste Start (Preload aller Shader) wurde um 23:36 abgebrochen. Die Pipeline-Bibliothek ist leer, der nächste Start baut deshalb automatisch weiter. |
-| Letzte Messung offene Welt | R16b, PCIe **x4**: 8,6 / 9,2 / 9,0 fps Median, p95 164–183 ms. Bei **x16** gibt es noch keine Open-World-Messung. |
-| Im Spiel beobachtet (R17, x16) | ~10–12 fps, Median 83–96 ms pro Bild; schwere Stellen 6–8 fps. Weiße Texturen da, schwarze Flecken weg. |
+| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R18b (Hash siehe BUILD-INFO) |
+| Exe | `E:\gta6\gta6\victory.exe` = R18b, Kopie `victory-r18b.exe`; Vorgänger `victory-r18.exe` (schlecht, nicht benutzen), `victory-r17b.exe`, `victory-r16b.exe` |
+| R18b | R18 **ohne** #4493, #4509, #4506 (siehe 8.1), Exit-Fix (4 s statt 15 s, Wächter schreibt ins Log), Startprofil wieder wie R17b, `pause` in den `.cmd` nur noch bei Fehler |
+| Im Spiel getestet | R18 (2026-12-01, 00:45–00:57): **schlechter als R17b**: Gesichter weiß und zurück, Körper weiß, Low-Poly nah und fern, Baum 5 s bis zur Farbe, Licht im Haus kaputt, Musik ruckelte in der Verfolgungsjagd. R18b noch nicht gespielt. |
+| Letzte Messung offene Welt | R18 (Spiel-Log, x16): Median 13 fps, 10 % 10 fps, Median-Bildzeit 74 ms; schwere Minuten 10,5–12,7 fps (88–107 ms). R17 (Spiel-Log, x16): Median 10 fps, 10 % 8, 96 ms. R16b (Bench, x4): 8,6–9,2. |
 | Engpass | **CPU**: Der Submit-Thread braucht ~108 ms pro Bild; die GPU ist dabei nur ~82 % belegt. |
 | VRAM | Voll: 6,1 von 6,9 GB Budget im Spiel; etwa 10.000 gezeigte Texturen pro Minute werden verdrängt. |
 
@@ -109,19 +117,69 @@ Unterschiede unter etwa 1 fps gelten als Rauschen; das zeigte auch Issue #3199.
 - Zeile `memory now`: Kartenbelegung gegen das Budget.
 - Optional `-Bilder`: Bilder alle 0,5 s nach `E:\gta6\moritz-local\shots\…`. Nur ansehen, **nie committen**.
 
-**Zuerst** (noch nicht gemacht): R18 in der offenen Welt bei x16 messen (Warm + 3 Läufe). Das ist die neue
-Basis. Zum Vergleich einmal `victory-r16b.exe` mit `MORITZ_VICTORY` messen, falls die Zeit reicht.
+**Spiel-Log als Bench (Moritz' Wunsch: „ist n besseres Benchmark“).** Moritz spielt 10–20 min in der
+offenen Welt und notiert Uhrzeit und Eindruck. Gemessen wird aus dem Log:
+
+```powershell
+python E:\gta6\moritz-local\r16\playbench.py --from 2      # neuestes Log, ab Minute 2 (Menü weg)
+python E:\gta6\moritz-local\r16\playbench.py <log> --from 2
+```
+
+Das Skript liegt auch im Repo als `scripts/moritz-playbench.py`. Es gibt fps, Median- und p95-Bildzeit je
+Minute aus, dazu K, M und die Zahl verdrängter Texturen. Log-Zeiten sind UTC, Moritz' Uhr ist UTC+1.
+**Wichtig:** Steht „verdrängt“ bei 0 und die Karte voll, ist die Eviction blockiert. Genau das war der
+R18-Fehler. Die Zeile `the last look: … N not to be taken (a slot shaders pick by index shows them)`
+zeigt, wie viele Texturen per Index gesperrt sind.
+
+**Zuerst:** R18b spielen (Spiel-Log) oder benchen; das ist die neue Basis bei x16.
 
 ---
+
+### 5b. Open-World-Autotest (für Chat 2 zu bauen)
+
+Moritz will einen Autotest, der **nur** in der offenen Welt misst und ohne ihn läuft. Prolog-, Zellen- und
+`testenv`-Läufe sind abgeschafft.
+
+- **Start:** Schnappschuss `bench-nach-prolog` zurücklegen (`moritz-save.ps1 -Restore`). Spiel starten,
+  im Menü „Fortsetzen“. Der Spielstand beginnt **im Haus**.
+- **Kalibrieren:** Der Weg aus dem Haus ins Freie wird **einmal automatisch** gesucht und als Aufnahme
+  gespeichert (`inputsec-*.txt`, Format von `moritz-autotest.ps1 -Record`). Danach wird er bei jedem
+  Lauf abgespielt.
+  - Am besten mit Computer-Use (Bildschirmfotos und Tastatur/Maus über die Desktop-App; die Rechte hat
+    Moritz gegeben): Bild ansehen, Taste und Richtung wählen, prüfen, ob die Tür näher kommt.
+  - Grenzwert „draußen“: Draws im Fenstertitel deutlich höher als drinnen (offene Welt ~8.000–8.700,
+    Haus weniger) oder ein Bildvergleich.
+  - Notfalls kalibriert Moritz einmal mit: F8 als Sync-Punkt, F9 stoppt die Aufnahme.
+- **Messen:** Draußen 90–120 s feste Bewegung abspielen (umsehen, laufen, umdrehen, ein Stück fahren,
+  wenn es geht). Dann `playbench.py` auf das Log anwenden und eine Zeile in `inputsesults.txt`
+  schreiben: fps Median, 10 %, p95, K, verdrängt pro Minute.
+- **Wiederholen:** 3 Läufe pro Build bzw. Schalter, vorher ein Warm-Lauf. Ist der Weg kaputt (Draws bleiben
+  niedrig, Figur steckt), den Lauf abbrechen und neu kalibrieren statt falsch zu messen.
+- Bilder (`-Bilder`) bleiben nur lokal unter `E:\gta6\moritz-local\shots` und werden nie committet.
+
+### 5c. Dauerbetrieb: immer weitermachen
+
+- Nach jeder Runde direkt die nächste anfangen, nicht nur berichten. Ein Limit-Reset oder der stündliche
+  Scan heißt: die offene Runde zu Ende bauen, dann weiter.
+- **Stündlich Upstream scannen:** `E:\gta6\moritz-build\pr-scan.ps1` (nur lesen, Probe-Merge gegen HEAD).
+  Übernommen wird nur, was fps oder Grafikfehler auf 8 GB verbessert. Danach Spieltest bzw. Autotest;
+  was nicht besteht, fliegt wieder raus (wie #4493, #4509, #4506 in R18b).
+- Eigene Fixes sind ausdrücklich erwünscht, wo Logs, Profiler oder Autotest einen Engpass zeigen. Jeweils
+  mit Messung davor und danach.
+- Jede Runde mit voller Pipeline: Tests, clippy, Build, Doku (dieses Dokument, BUILD-INFO, Tabelle in 10),
+  Kopie nach `E:\gta6\gta6`, Fork-Push, kurzer Bericht an Moritz.
+- Nichts davon, während Moritz spielt (Regel 5).
 
 ## 6. Start, Preload und Shader-Cache
 
 - **Spielen:** `E:\gta6\gta6\moritz-start-performance.cmd`; Frame Generation: `moritz-start-framegen.cmd`.
   Weitere Schalter anhängen: `moritz-start-performance.cmd --set NAME=WERT`.
-- Das Performance-Profil heißt seit R18 intern `performance-r18` und setzt zusätzlich (nur lokal, im Skript):
-  `VICTORY_WAVE_FOLDED=1`, `VICTORY_WATER_LIGHT=0`, `VICTORY_TEXBACK_SAME=1`, `VICTORY_TEXTURE_TURN_SPREAD=1`,
-  `VICTORY_CLOSE_LEAN=2`, `VICTORY_STORE_BESIDE=1`. Quelle: Issue #3199 (RTX 2070 SUPER 8 GB, PCIe 3:
-  15,9 → 17,4 fps, p95 90 → 73 ms) und #4491 (+6 % fps). **Bei uns noch nicht gemessen.**
+- Das Performance-Profil ist seit R18b wieder das von R17b: Series S, DLSS Performance, `VICTORY_MNK=1`,
+  `VICTORY_SCREEN_WAIT_MS=0`. Den Satz aus Issue #3199 (`VICTORY_WAVE_FOLDED=1`, `VICTORY_WATER_LIGHT=0`,
+  `VICTORY_TEXBACK_SAME=1`, `VICTORY_TEXTURE_TURN_SPREAD=1`, `VICTORY_CLOSE_LEAN=2`) und
+  `VICTORY_STORE_BESIDE=1` (#4491) hatte R18 als `performance-r18` drin. Dabei war das Licht im Haus kaputt.
+  Diese Schalter nur noch einzeln per `--set` testen.
+- Die `.cmd`-Starter halten das Konsolenfenster (`pause`) nur noch bei einem Fehler-Exitcode offen.
 - **Preload:** Der erste Start einer neuen Exe baut vor dem Spiel alle Shader und Pipelines. Mit
   `--preload-all` sind es alle bekannten Pipelines (~75.000; zuletzt 75.034 gebaut, 0 fehlerhaft,
   1,2 GB Bibliothek), sonst nur die zuletzt benutzten. `-Preload` erzwingt den Preload, `-NoPreload`
@@ -150,7 +208,8 @@ Basis. Zum Vergleich einmal `victory-r16b.exe` mit `MORITZ_VICTORY` messen, fall
 | 16 / 16b | Bildfehler: schwarze Flächen, Schatten-Punktgitter; Hänger-Fix im #3475-Port; neuer Bench | schwarze Flecken weg; offene Welt 8,6–9,2 fps (x4) |
 | — | PCIe auf x16 umgebaut (Moritz, vor Ort) | Gen3 x16 bestätigt |
 | 17 | upstream/main (386 Commits) + 87 PRs; 8 Testfixes; Preload-all | im Spiel ~10–12 fps, weiße Texturen |
-| 18 | R17-Fixes, upstream e1251c319, 9 PRs für Texturen und CPU; Profil aus #3199 | gepusht, **nicht gespielt** |
+| 18 | R17-Fixes, upstream e1251c319, 9 PRs für Texturen und CPU; Profil aus #3199 | gespielt: deutlich mehr Weiß und Low-Poly, Licht kaputt |
+| 18b | #4493, #4509, #4506 wieder raus; Profil wie R17b; Exit-Fix | gebaut, getestet, **nicht gespielt** |
 
 R18 im Einzelnen:
 - **R17-Fixes:** Slot-Eviction-Grenze wieder an der Linie der Textur-Queue (#3918; der Merge hatte fest 85 % genommen);
@@ -166,6 +225,18 @@ R18 im Einzelnen:
 - **#4242:** Kartenkopien von Titel-Puffern hören an der Linie der Textur-Queue auf; in R17 belegten sie 486 MB.
 - **#4319:** Speicher wird abseits der List-Threads vorbereitet.
 - **Ausgelassen:** #4454 (Konflikt mit der 8-GB-Aufnahmelogik des Forks).
+
+**R18b nahm drei davon wieder heraus**, nach dem Spieltest:
+- **#4493** (Hash-Runde jedes 64. statt 8. Bild) und **#4509** (neue Texturen kalt). Bei 15 fps sind 64 Bilder
+  gut 4 s: Texturen, die über eine andere Sicht geschrieben werden, kamen so spät. Die Folge waren
+  wechselnde Gesichter und ein Baum, der seine Farbe erst nach 5 s bekam.
+- **#4506** (Marks aus). Ohne Marks ist auch die Sampled-Eviction aus, und dann gab die Slot-Eviction
+  **nichts** mehr frei: 0 Texturen in 12 min. 21.492 von 27.304 untätigen Texturen waren gesperrt, weil
+  Shader sie per Index lesen. Die Karte lag bei 6.679 von 6.928 MB, alles Neue blieb weiß oder grob.
+- **Lehre:** Upstream-PRs werden fast immer auf 12–16-GB-Karten bei 30+ fps gemessen. Alles, was in Bildern
+  zählt (alle N Bilder) oder Eviction und Speicherplatz ändert, muss bei uns erst im Spieltest bestehen.
+- Das Licht im Haus war sehr wahrscheinlich der Satz aus #3199 (`WAVE_FOLDED=1`, `WATER_LIGHT=0` u. a.). Er
+  ist aus dem Profil genommen und darf nur noch einzeln per `--set` getestet werden.
 
 ---
 
@@ -194,8 +265,9 @@ R18 im Einzelnen:
 | `VICTORY_SMALL_WHEN_FULL=1` | Absturz 0x80070057 „host command list did not close“ nach 2 min → im Fork aus |
 | Alle Puffer im RAM | 4,5 fps, **PC eingefroren** → verboten |
 | `LEVELS_ON_DEMAND=0`, `POOL_SMALL=0` (#3199: 6,6 statt 7,8–8,4 GB) | im Fork schon Standard |
-| Sampled-Marks und Sampled-Eviction aus (#4506, R18) | **ungetestet** |
-| Kartenkopien unter der Queue-Linie (#4242, R18) | **ungetestet**; sollte bis zu ~0,5 GB für Texturen freigeben |
+| Sampled-Marks und Sampled-Eviction aus (#4506, R18) | **katastrophal**: Eviction gibt nichts frei, alles weiß/Low-Poly → in R18b zurückgenommen |
+| Hash-Runde 64 / neue Texturen kalt (#4493, #4509, R18) | Texturen bis 4 s zu spät, Gesichter flackern → in R18b zurückgenommen |
+| Kartenkopien unter der Queue-Linie (#4242, R18) | noch drin, Wirkung allein nicht gemessen; sollte bis ~0,5 GB für Texturen freigeben |
 
 ### 8.2 FPS: CPU-gebunden
 
@@ -226,13 +298,14 @@ Jeder Schritt wird mit dem Open-World-Bench gemessen: 3 Läufe, vorher Warm. Ein
 nicht mindestens ~1 fps oder klar weniger weiße Texturen bringt (K und M), fliegt wieder raus.
 
 ### Schritt 0: Basis (zuerst, ohne Code)
-1. R18 starten, Preload zu Ende laufen lassen (`moritz-start-performance.cmd --preload-all`), danach
-   einmal kurz spielen und schauen, ob weiße Flächen weniger geworden sind.
-2. Bench Warm + 3 Läufe mit R18 = **neue Basis bei x16**. Eintragen in `BUILD-INFO.md` und die Tabelle unten.
-3. Gegenprobe mit dem Profil ohne den #3199-Satz (`-Set` mit `…=0`, bzw. den Werten von vorher), damit
-   klar ist, was der Satz bei uns bringt. `VICTORY_WAVE_FOLDED=1` einzeln prüfen; Shader-Fehler sind möglich.
+1. R18b starten (`moritz-start-performance.cmd --preload-all`), den Preload zu Ende laufen lassen, dann
+   10–20 min offene Welt spielen. Mit `playbench.py` auswerten und Moritz' Notizen danebenlegen. Das Bild
+   muss mindestens so gut sein wie R17b, sonst zuerst #4242 als Verdacht herausnehmen.
+2. Die Werte als **neue Basis bei x16** in `BUILD-INFO.md` und die Tabelle unten eintragen.
+3. Erst danach die #3199-Schalter einzeln prüfen. `VICTORY_STORE_BESIDE=1` zuerst, denn es betrifft nur
+   CPU-Schreibwege. `WAVE_FOLDED` und `WATER_LIGHT` nur mit Blick auf das Licht im Haus.
 
-### Ziel A: Grafikfehler weg
+### Ziel A: Grafikfehler weg (parallel zu B)
 1. **R18 messen:** K und M aus der Eviction-Zeile, VRAM aus `memory now`. Erwartung durch #4506 und #4242:
    K sinkt deutlich.
 2. Sind noch weiße Flächen da, die Hebel **einzeln** testen:
@@ -248,7 +321,7 @@ nicht mindestens ~1 fps oder klar weniger weiße Texturen bringt (K und M), flie
    `crate::descriptor::evictable_slots` und `resource::slot_evict`. Ziel: K ≈ 0.
 4. Gesichter extra prüfen: Sie hängen an `VICTORY_RECHECK_ALIASED=1` (doppelt gemappte Seiten).
 
-### Ziel B: 20 fps stabil
+### Ziel B: 20 fps stabil (Vorrang)
 1. **Profilieren statt raten:** Upstream #4341 mergen (`VICTORY_PROFILE=1`: gefaltete Stacks der benannten
    Threads neben dem Log, sauber mergebar) und #4376 (Ruckel- und Flacker-Zeile `smoothness:`, sauber).
    Einen Bench-Lauf mit Profiler machen; die FPS dieses Laufs nicht werten.
@@ -256,7 +329,7 @@ nicht mindestens ~1 fps oder klar weniger weiße Texturen bringt (K und M), flie
    billiger werden oder ganz entfallen: Memo pro Bereich (`VICTORY_RANGE_MEMO`, `shadow.rs` um
    `range_memo`), Write-Watch-Ergebnis pro Submission wiederverwenden, Flushes zusammenlegen. Erwartung:
    −20 ms.
-3. **Write-Watch (14,5 ms):** `VICTORY_STORE_BESIDE=1` (schon im Profil) messen; `VICTORY_ASK_FIRST` prüfen.
+3. **Write-Watch (14,5 ms):** `VICTORY_STORE_BESIDE=1` einzeln messen; `VICTORY_ASK_FIRST` prüfen.
 4. **Vorbereitungs-Thread (114 ms):** auf mehr Kerne verteilen; `VICTORY_JOIN_PARTS` und die Slot-Teile
    prüfen. Der i5-10400F hat 6 Kerne und 12 Threads.
 5. **Rückkopieren (62 ms auf eigenem Thread):** blockiert es den Submit? Die Zahlen „settles“ ansehen.
@@ -278,18 +351,29 @@ nicht mindestens ~1 fps oder klar weniger weiße Texturen bringt (K und M), flie
 | Datum | Build / Schalter | PCIe | Median fps | 10 % | p95 ms | K (weiß, /90 s) | Notiz |
 |---|---|---|---|---|---|---|---|
 | 2026-11-30 17:51 | r16b lockfix | x4 | 9,0 / 8,6 / 9,2 | 8,2 / 7,3 / 8,3 | 164 / 183 / 165 | – | letzte Bench-Messung |
-| _offen_ | r18 performance-r18 | x16 | | | | | neue Basis |
+| 2026-11-30 21:44 | r17 performance (Spiel-Log, 15 min) | x16 | 10,0 | 8,0 | (Median 96 ms) | ~190/min | ~8.900 verdrängt/min |
+| 2026-12-01 00:45 | r18 performance-r18 (Spiel-Log, 11 min) | x16 | 13,0 | 10,0 | (Median 74 ms) | 0 | **Eviction tot**, alles weiß/Low-Poly |
+| _offen_ | r18b performance | x16 | | | | | neue Basis |
 
 ---
 
 ## 11. Offene Punkte und bekannte Probleme
 
-- R18 ist nicht gespielt und nicht gemessen; der Preload ist unvollständig.
-- Die R18-Exe enthält den #3199-Satz nur über das lokale Startskript, nicht im Code. Wird der Satz zum
-  Standard, gehört er nach `apps/victory/src/play.rs` (`SETTINGS`), mit Test.
+- R18b ist nicht gespielt. Die Übersetzung hat sich gegenüber R18 geändert (Marks wieder an), deshalb
+  baut der erste Start alle Shader neu (`--preload-all`).
+- **Schließen:** Es hing bis zu ~20 s (3–4 s Anhalten plus 15 s Abbau). R18b wartet 4 s. Musste der
+  Wächter hart beenden, steht `victory reap: … ended it outright` am Ende des Play-Logs. Taucht das oft auf,
+  hängt der Abbau von Streamline oder dem Treiber; dann `VICTORY_EXIT_WAIT_MS` und die DLL-Reihenfolge prüfen.
+- Musik-Ruckeln (YouTube Music) bei hoher Last: Das ist die CPU (6 Kerne voll). `VICTORY_HELPER_PRIORITY`
+  prüfen, und ob unsere Threads über „normal“ laufen.
+- DeepSeek über `moritz-opencode`: Der erste echte Auftrag lief nach 60 s ohne Fortschritt in einen
+  Timeout. Den Status mit `opencode_status` prüfen, bevor wieder delegiert wird.
 - `VICTORY_SMALL_WHEN_FULL=1` stürzt ab (0x80070057). Die Ursache ist nicht untersucht.
 - Der LOD-Patch (#3817) ist zurückgestellt: lokal ohne FPS-Gewinn, nur zur Orientierung, nie pushen.
 - Schwarzes Einblenden beim Drehen (~1 s, Video 1:53), Verdacht Ambient-Ersatz: seit R16 nicht mehr gemeldet,
   aber nicht als behoben belegt.
+- Wackliger Test: `host::refresh_tests::only_what_differs_goes_up` (victory-gpu) fällt etwa jedes vierte
+  Mal; die geänderten Bereiche kommen dann in drei Stücken statt in einem, die Gesamtmenge stimmt. Er wird
+  einzeln wiederholt, bevor jemand ihn als echten Fehler wertet.
 - Upstream-CI auf `main` ist teils rot (nicht unser Problem). Upstream-Tests, die der Fork anders hat, sind
   in R17 angepasst (Commit `952780208`).
