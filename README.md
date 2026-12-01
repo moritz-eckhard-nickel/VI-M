@@ -17,14 +17,20 @@
   Windows 11. Series S profile, DLSS Performance, no frame generation, mouse
   and keyboard.
 - **Measured only in the open world**: the save after the prologue
-  (`bench-nach-prolog`), either the scripted bench or a play session whose
-  log [`scripts/moritz-playbench.py`](scripts/moritz-playbench.py) reads
-  (frames a second per minute, and the textures that slot eviction let go and
-  that were wanted again within 2 s, the white ones).
-- **Where it stands (round 18b, 2026-12-01)**: 10-13 frames a second in the
-  open world (median frame 74-96 ms), CPU-bound: the submitting thread takes
+  (`bench-nach-prolog`, which starts out on the stilt house's deck), by an
+  autotest that plays itself (start, menu, a camera turn to the land side, two
+  minutes of fixed movement; a run whose way out does not reach the open-world
+  draw count is not counted) or by a play session. Both are read from the play
+  log by [`scripts/moritz-playbench.py`](scripts/moritz-playbench.py) (frames a
+  second, p95, and the textures that slot eviction let go and that were wanted
+  again within 2 s, the white ones).
+- **Where it stands (round 19, 2026-12-01)**: 12-13 frames a second in the
+  open world in all runs (p95 132-141 ms), CPU-bound: the submitting thread takes
   about 108 ms a frame, a third of it buffer refreshes that copy nothing; the
-  card is about 82 % busy. The card's memory is full (6.7 of 6.9 GB).
+  card is about 82 % busy. The card's memory is full. Round 19 merged upstream's
+  main and keeps a slot's last texture while a new one uploads
+  (`VICTORY_KEEP_SHOWN=2`): the gray stand-in was shown 42 % less often, at the
+  same frame rate.
 - **Learned the hard way**: pull requests measured at 30+ fps on 12-16 GB cards
   can hurt here. Round 18 took three of them out again: #4493 and #4509
   (texture hash turns every 64th frame, new textures cold: up to 4 s late at

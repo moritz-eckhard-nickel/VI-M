@@ -1,4 +1,4 @@
-# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 18b (2026-12-01)
+# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 19 (2026-12-01)
 
 > **Neuer Chat? Hier anfangen.** Lies dieses Dokument ganz, dann `E:\gta6\moritz-build\BUILD-INFO.md`
 > (oberster Eintrag). Arbeits-Worktree: `E:\gta6\r18` (Branch `r18`; für die nächste Runde einen neuen
@@ -27,11 +27,11 @@ Zellen-Test, kein Prolog-Autotest, keine anderen Szenen.
 
 | Was | Stand |
 |---|---|
-| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R18b (Hash siehe BUILD-INFO) |
-| Exe | `E:\gta6\gta6\victory.exe` = R18b, Kopie `victory-r18b.exe`; Vorgänger `victory-r18.exe` (schlecht, nicht benutzen), `victory-r17b.exe`, `victory-r16b.exe` |
-| R18b | R18 **ohne** #4493, #4509, #4506 (siehe 8.1), Exit-Fix (4 s statt 15 s, Wächter schreibt ins Log), Startprofil wieder wie R17b, `pause` in den `.cmd` nur noch bei Fehler |
-| Im Spiel getestet | R18 (2026-12-01, 00:45–00:57): **schlechter als R17b**: Gesichter weiß und zurück, Körper weiß, Low-Poly nah und fern, Baum 5 s bis zur Farbe, Licht im Haus kaputt, Musik ruckelte in der Verfolgungsjagd. R18b noch nicht gespielt. |
-| Letzte Messung offene Welt | R18 (Spiel-Log, x16): Median 13 fps, 10 % 10 fps, Median-Bildzeit 74 ms; schwere Minuten 10,5–12,7 fps (88–107 ms). R17 (Spiel-Log, x16): Median 10 fps, 10 % 8, 96 ms. R16b (Bench, x4): 8,6–9,2. |
+| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R19 (Hash siehe BUILD-INFO) |
+| Exe | `E:\gta6\gta6\victory.exe` = R19, Kopie `victory-r19.exe`; Vorgänger `victory-r18b.exe`, `victory-r18.exe` (schlecht), `victory-r17b.exe` |
+| R19 | Open-World-Autotest (`moritz-openworld.ps1`, Abschnitt 5); upstream/main 7d93ee075 (35 Commits); #4341 Profiler (nur Diagnose-Build), #4376 Flacker-Zeile, #4644 (nur Schalter, Standard gleich), #1938 (14-fps-Lock mit FG/Reflex); Profil + `VICTORY_KEEP_SHOWN=2` (#4602) |
+| Im Spiel getestet | R18 (2026-12-01, 00:45–00:57): schlechter als R17b (weiß, Low-Poly, Licht im Haus). R18b und R19 **nicht gespielt**, nur Autotest. Bei R19 auf kurz falsche Texturen achten (`KEEP_SHOWN=2` zeigt bis zu ~10 Bilder die alte Textur statt grau; aus mit `--set VICTORY_KEEP_SHOWN=1`). |
+| Letzte Messung offene Welt | Autotest R19: 13 / 12 / 12 fps, 10 % 10–11, p95 132–141 ms. R18b: 12,0 / 12,0 / 12,0 (Basis x16). Grauer Platzhalter mit `KEEP_SHOWN=2` −42 %. |
 | Engpass | **CPU**: Der Submit-Thread braucht ~108 ms pro Bild; die GPU ist dabei nur ~82 % belegt. |
 | VRAM | Voll: 6,1 von 6,9 GB Budget im Spiel; etwa 10.000 gezeigte Texturen pro Minute werden verdrängt. |
 
@@ -86,76 +86,54 @@ aus, macht Claude die Aufgabe selbst.
 
 ---
 
-## 5. Der einzige Test: offene Welt
+## 5. Der einzige Test: offene Welt (Autotest `moritz-openworld.ps1`)
 
-Schnappschuss `bench-nach-prolog`: Spielstand direkt nach dem Prolog in der offenen Welt. Der Bench legt den
-Spielstand zurück, startet das Spiel, geht über das Menü auf „Fortsetzen“, wartet, bis die Szene steht
-(Draws), lässt 45 s ruhen und bewegt sich dann 90 s lang: umsehen, laufen, umdrehen.
+Schnappschuss `bench-nach-prolog`. **Er beginnt nicht im Haus**, sondern draußen auf der oberen Veranda des
+Stelzenhauses: Nach dem Laden kommt ~25 s eine Einführungsaufnahme vom Wasser, dann lehnt die Figur am Geländer
+neben der Leiter. Kamera Richtung Land: 8.700–10.100 Draws, Richtung Wasser: 4.500–6.000.
 
 ```powershell
 cd E:\gta6\gta6
-# 1) Einmal Cache füllen (neuer Build oder neues Profil), zählt nicht:
-.\moritz-bench.ps1 -Scenes bench-nach-prolog -Warm
-# 2) Messen, immer 3 Läufe:
-.\moritz-bench.ps1 -Scenes bench-nach-prolog -Runs 3 -Tag 'r18'
-# A/B eines Schalters:
-.\moritz-bench.ps1 -Scenes bench-nach-prolog -Runs 3 -Set 'VICTORY_STORE_BESIDE=0' -Tag 'r18 ohne beside'
+.\moritz-openworld.ps1 -Warm -Runs 3 -Tag 'r19'                 # neuer Build: 1 Vorlauf + 3 Läufe
+.\moritz-openworld.ps1 -Runs 3 -Set 'VICTORY_KEEP_SHOWN=2' -Tag 'r19'   # A/B, immer nur ein Schalter
 ```
 
-Ergebnisse stehen in `inputs\bench-<zeit>.md` (Median, 10 %, min, p95, p99, längstes Bild, Draws) und
-`inputs\results.txt`. Während des Laufs Maus und Tastatur nicht anfassen; F11 bricht ab.
+Pro Lauf: Spielstand zurück → Spiel (Profil performance, Shader aus dem Cache, Start in Sekunden) → Menü
+(Grundaufnahme `rec-*.txt`) → Sync „Szene geladen“ (≥ 600 Draws) → 30 s Ruhe (Einführungsaufnahme) → Weg aus
+`inputs\weg-haus.txt` → Sync „draußen“ (Schwelle im Kopf der Datei, `# draussen=7000`; nicht erreicht in 60 s:
+**WEG HAENGT**, Lauf nicht gewertet, Serie bricht ab) → 10 s Ruhe → 120 s feste Bewegung (Rundumblick, laufen,
+umdrehen, schnelle Drehung; nach ~30 s ohne Eingabe käme die Kinokamera) → Spiel zu →
+`playbench.py --window <Start> <Ende>` über genau das Messfenster (UTC aus `MORITZ_MEASURE_MARK`, geschrieben
+vom Player an der Zeile `R` und am Ende) → Zeile `OW <tag>, Lauf i/n | WERTE: …` in `inputs
+esults.txt`:
+fps Median, 10 %, p95 (Median der Sekunden-p95), Median-Bildzeit, **K** (verdrängt und < 2 s wieder gebraucht =
+sichtbar grau/weiß), wieder gemacht, verdrängt pro Minute. Daneben schreibt der Player wie bisher seine Zeile
+mit `Log 5-s` (p99, längstes Bild, preparing).
 
-**Ziel „20 fps stabil“, über 3 Läufe:** Median ≥ 20 fps, 10 %-Wert ≥ 17 fps, p95 ≤ 70 ms, keine Bilder über 250 ms.
-Unterschiede unter etwa 1 fps gelten als Rauschen; das zeigte auch Issue #3199.
+- **Der Weg:** Die Figur ist schon draußen; ein Weg die Treppen hinunter bis zur Straße existiert
+  (oberes Deck → unteres Deck → Seitensteg → vorderer Steg → Treppe an der Hauswand → Hof am Kanal), aber
+  sie bleibt an Geländern hängen, und ab Spawn nachgespielt hing er schon an der ersten Treppe. Ein solcher Weg
+  misst je nach Build an verschiedenen Orten. `weg-haus.txt` dreht deshalb nur die Kamera +2100 px (1200 px
+  ≈ 90°) Richtung Land. Wer unten auf der Straße messen will: `weg-haus.txt` mit F8/F9 neu aufnehmen.
+- **Kalibrier-Helfer:** `E:\gta6\moritz-local
+16\cu.ps1` (lokal): Bild des Spielfensters (`-Shot`) und
+  Eingaben per SendInput wie der Player (`-Do "K 87 17 3000; M 30 0 20; H 87 17 16 42 4000"`, `-Log` schreibt
+  Aufnahmezeilen). Computer-Use erreicht das Spielfenster nicht (`request_access` findet victory.exe nicht).
+  Bilder liegen unter `E:\gta6\moritz-local\shots` und werden **nie committet**.
+- **Ziel „20 fps stabil“, über 3 Läufe:** Median ≥ 20, 10 % ≥ 17, p95 ≤ 70 ms, keine Bilder über 250 ms.
+  Unterschiede unter ~1 fps sind Rauschen (die drei R18b-Läufe lagen alle bei 12,0).
+- **Verdrängt = 0 bei voller Karte** heißt: Eviction blockiert (der R18-Fehler).
 
-**Grafikfehler messen, ebenfalls nur in diesem Lauf**, aus dem Play-Log (`%LOCALAPPDATA%\victory\logs\…`):
-
-- Zeile `textures let go with their slots under pressure (VICTORY_SLOT_EVICT), since the start: N textures …,
-  M made again (K of them within 2 s …)`. **K** ist die Zahl der Texturen, die verdrängt und sofort wieder
-  gebraucht wurden, also sichtbar grau oder weiß. **M** pro Minute ist das Verdrängen insgesamt. Gemessen wird
-  die Differenz zwischen Anfang und Ende der 90 s.
-- Zeile `memory now`: Kartenbelegung gegen das Budget.
-- Optional `-Bilder`: Bilder alle 0,5 s nach `E:\gta6\moritz-local\shots\…`. Nur ansehen, **nie committen**.
-
-**Spiel-Log als Bench (Moritz' Wunsch: „ist n besseres Benchmark“).** Moritz spielt 10–20 min in der
-offenen Welt und notiert Uhrzeit und Eindruck. Gemessen wird aus dem Log:
+**Spiel-Log als Bench** (wenn Moritz spielt; dann nichts bauen und nichts testen, Regel 5):
 
 ```powershell
-python E:\gta6\moritz-local\r16\playbench.py --from 2      # neuestes Log, ab Minute 2 (Menü weg)
-python E:\gta6\moritz-local\r16\playbench.py <log> --from 2
+python E:\gta6\moritz-local
+16\playbench.py --from 2      # neuestes Log, ab Minute 2
+python E:\gta6\moritz-local
+16\playbench.py <log> --window 2026-12-01T01:44:55Z 2026-12-01T01:47:14Z
 ```
 
-Das Skript liegt auch im Repo als `scripts/moritz-playbench.py`. Es gibt fps, Median- und p95-Bildzeit je
-Minute aus, dazu K, M und die Zahl verdrängter Texturen. Log-Zeiten sind UTC, Moritz' Uhr ist UTC+1.
-**Wichtig:** Steht „verdrängt“ bei 0 und die Karte voll, ist die Eviction blockiert. Genau das war der
-R18-Fehler. Die Zeile `the last look: … N not to be taken (a slot shaders pick by index shows them)`
-zeigt, wie viele Texturen per Index gesperrt sind.
-
-**Zuerst:** R18b spielen (Spiel-Log) oder benchen; das ist die neue Basis bei x16.
-
----
-
-### 5b. Open-World-Autotest (für Chat 2 zu bauen)
-
-Moritz will einen Autotest, der **nur** in der offenen Welt misst und ohne ihn läuft. Prolog-, Zellen- und
-`testenv`-Läufe sind abgeschafft.
-
-- **Start:** Schnappschuss `bench-nach-prolog` zurücklegen (`moritz-save.ps1 -Restore`). Spiel starten,
-  im Menü „Fortsetzen“. Der Spielstand beginnt **im Haus**.
-- **Kalibrieren:** Der Weg aus dem Haus ins Freie wird **einmal automatisch** gesucht und als Aufnahme
-  gespeichert (`inputsec-*.txt`, Format von `moritz-autotest.ps1 -Record`). Danach wird er bei jedem
-  Lauf abgespielt.
-  - Am besten mit Computer-Use (Bildschirmfotos und Tastatur/Maus über die Desktop-App; die Rechte hat
-    Moritz gegeben): Bild ansehen, Taste und Richtung wählen, prüfen, ob die Tür näher kommt.
-  - Grenzwert „draußen“: Draws im Fenstertitel deutlich höher als drinnen (offene Welt ~8.000–8.700,
-    Haus weniger) oder ein Bildvergleich.
-  - Notfalls kalibriert Moritz einmal mit: F8 als Sync-Punkt, F9 stoppt die Aufnahme.
-- **Messen:** Draußen 90–120 s feste Bewegung abspielen (umsehen, laufen, umdrehen, ein Stück fahren,
-  wenn es geht). Dann `playbench.py` auf das Log anwenden und eine Zeile in `inputsesults.txt`
-  schreiben: fps Median, 10 %, p95, K, verdrängt pro Minute.
-- **Wiederholen:** 3 Läufe pro Build bzw. Schalter, vorher ein Warm-Lauf. Ist der Weg kaputt (Draws bleiben
-  niedrig, Figur steckt), den Lauf abbrechen und neu kalibrieren statt falsch zu messen.
-- Bilder (`-Bilder`) bleiben nur lokal unter `E:\gta6\moritz-local\shots` und werden nie committet.
+Das Skript liegt auch im Repo als `scripts/moritz-playbench.py`. Log-Zeiten sind UTC, Moritz' Uhr ist UTC+1.
 
 ### 5c. Dauerbetrieb: immer weitermachen
 
@@ -197,7 +175,7 @@ Moritz will einen Autotest, der **nur** in der offenen Welt misst und ohne ihn l
 
 ---
 
-## 7. Was bisher geschah (Kurzfassung R1–R18)
+## 7. Was bisher geschah (Kurzfassung R1–R19)
 
 | Runde | Inhalt | Ergebnis |
 |---|---|---|
@@ -209,7 +187,8 @@ Moritz will einen Autotest, der **nur** in der offenen Welt misst und ohne ihn l
 | — | PCIe auf x16 umgebaut (Moritz, vor Ort) | Gen3 x16 bestätigt |
 | 17 | upstream/main (386 Commits) + 87 PRs; 8 Testfixes; Preload-all | im Spiel ~10–12 fps, weiße Texturen |
 | 18 | R17-Fixes, upstream e1251c319, 9 PRs für Texturen und CPU; Profil aus #3199 | gespielt: deutlich mehr Weiß und Low-Poly, Licht kaputt |
-| 18b | #4493, #4509, #4506 wieder raus; Profil wie R17b; Exit-Fix | gebaut, getestet, **nicht gespielt** |
+| 18b | #4493, #4509, #4506 wieder raus; Profil wie R17b; Exit-Fix | Autotest 12,0 fps (neue Basis x16), nicht gespielt |
+| 19 | Open-World-Autotest; upstream/main 7d93ee075; #4341 (Profiler), #4376, #4644 (Schalter), #1938; `KEEP_SHOWN=2` im Profil | Autotest 12–13 fps, Platzhalter −42 % |
 
 R18 im Einzelnen:
 - **R17-Fixes:** Slot-Eviction-Grenze wieder an der Linie der Textur-Queue (#3918; der Merge hatte fest 85 % genommen);
@@ -297,7 +276,15 @@ hat Luft.
 Jeder Schritt wird mit dem Open-World-Bench gemessen: 3 Läufe, vorher Warm. Ein Schalter pro Lauf. Was
 nicht mindestens ~1 fps oder klar weniger weiße Texturen bringt (K und M), fliegt wieder raus.
 
-### Schritt 0: Basis (zuerst, ohne Code)
+### Schritt 0: Basis — erledigt (R18b 12,0 fps, R19 12–13 fps, Abschnitt 10)
+
+Nächste Schalter-Tests auf R19 (je 3 Läufe, einzeln): `VICTORY_WAIT_RESIDENT=textures` (#4644),
+`VICTORY_OFF_LINE=1` (#4654; `RELAY_COPY` ist schon an), `VICTORY_AHEAD_NORMAL=1` (#4644). Kandidaten für R20
+aus dem Scan 2026-12-01 03:30: #4653 (Write-Watch nur neue Zeilen, `VICTORY_HEAP_ASK_LINES`), #4682
+(Rücklesen parallel, ohne Doppelte), #1556 (`MANY_CHUNK = 8` für 6 Kerne), #2881, #4655, #4639, #4635
+(Konflikt in host.rs). #4643 (Recheck öfter, „alle N Bilder“) erst nach Spieltest.
+
+### Schritt 0 (alt): Basis
 1. R18b starten (`moritz-start-performance.cmd --preload-all`), den Preload zu Ende laufen lassen, dann
    10–20 min offene Welt spielen. Mit `playbench.py` auswerten und Moritz' Notizen danebenlegen. Das Bild
    muss mindestens so gut sein wie R17b, sonst zuerst #4242 als Verdacht herausnehmen.
@@ -353,11 +340,19 @@ nicht mindestens ~1 fps oder klar weniger weiße Texturen bringt (K und M), flie
 | 2026-11-30 17:51 | r16b lockfix | x4 | 9,0 / 8,6 / 9,2 | 8,2 / 7,3 / 8,3 | 164 / 183 / 165 | – | letzte Bench-Messung |
 | 2026-11-30 21:44 | r17 performance (Spiel-Log, 15 min) | x16 | 10,0 | 8,0 | (Median 96 ms) | ~190/min | ~8.900 verdrängt/min |
 | 2026-12-01 00:45 | r18 performance-r18 (Spiel-Log, 11 min) | x16 | 13,0 | 10,0 | (Median 74 ms) | 0 | **Eviction tot**, alles weiß/Low-Poly |
-| _offen_ | r18b performance | x16 | | | | | neue Basis |
+| 2026-12-01 02:34 | r18b performance (Autotest) | x16 | 12,0 / 12,0 / 12,0 | 11 / 10 / 11 | 139 / 143 / 141 | 374 / 514 / 688 | **neue Basis**; verdrängt 5.700–6.700/min; Platzhalter 220–231 Tsd. |
+| 2026-12-01 02:54 | r18b + `KEEP_SHOWN=2` | x16 | 12 / 13 / 12 | 11 / 11 / 11 | 138 / 133 / 139 | 990 / 976 / 3.615 | Platzhalter **121–138 Tsd. (−42 %)** → ins Profil |
+| 2026-12-01 03:56 | r19 performance (mit `KEEP_SHOWN=2`) | x16 | 13 / 12 / 12 | 11 / 11 / 10 | 132 / 141 / 140 | 2.120 / 1.833 / 653 | upstream 7d93ee075 + #4341 #4376 #4644 #1938; verdrängt 7.000–7.900/min |
 
 ---
 
 ## 11. Offene Punkte und bekannte Probleme
+
+- R19-Preload (2026-12-01): 89.071 Pipelines, 0 fehlerhaft, 12 min; zwei Compute-Shader übersetzen nicht
+  (`shader does not translate`, 71883e40620a567a und 34992f2b65a789a5), ihre Dispatches fallen weg.
+- Beim Schließen (2026-12-01 01:16) stand `victory reap: … could not end it` im Log, der Prozess war trotzdem weg.
+- Im Haus sieht man durch die Scheibe weiß gesprenkelte Flächen; am Himmel hinter Bäumen ein Punktgitter
+  (Bilder der Kalibrierung, nur lokal unter `E:\gta6\moritz-local\shots\cal-*`).
 
 - R18b ist nicht gespielt. Die Übersetzung hat sich gegenüber R18 geändert (Marks wieder an), deshalb
   baut der erste Start alle Shader neu (`--preload-all`).
