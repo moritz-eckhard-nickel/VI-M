@@ -496,6 +496,9 @@ struct Lower<'a> {
     /// block, flushed together under one `waveIsFirstLane` guard so back-to-back
     /// texture fetches stay unsplit.
     block_marks: Vec<V>,
+    /// Whether the program stores or atomically changes an image, buffer or global memory
+    /// (#4712: early-Z for a pixel shader whose only UAV is the sampled marks).
+    writes_uavs: bool,
     /// Whether this pixel shader emitted a real pixel discard (`pixel_mask`,
     /// conditional done export, or `LaneExit::End` without a done export),
     /// distinct from `abort_block`'s loop-cap safety exit.
@@ -1856,6 +1859,7 @@ impl<'a> Lower<'a> {
             marked_slots: HashMap::new(),
             pending_marks: Vec::new(),
             block_marks: Vec::new(),
+            writes_uavs,
             emitted_real_discard: false,
             strides: HashMap::new(),
             edges: HashMap::new(),
