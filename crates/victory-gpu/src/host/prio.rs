@@ -34,7 +34,7 @@ pub(crate) fn process_class() {
     let status = unsafe {
         let gdi = LoadLibraryA(c"gdi32.dll".as_ptr().cast());
         match GetProcAddress(gdi, c"D3DKMTSetProcessSchedulingPriorityClass".as_ptr().cast()) {
-            Some(f) => std::mem::transmute::<_, SetClass>(f)(GetCurrentProcess(), class),
+            Some(f) => std::mem::transmute::<unsafe extern "system" fn() -> isize, SetClass>(f)(GetCurrentProcess(), class),
             None => -1,
         }
     };
