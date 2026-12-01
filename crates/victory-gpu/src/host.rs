@@ -14768,9 +14768,10 @@ fn sift_spans(
     spans
 }
 
-/// Start the largest texture first in this CPU worker batch, leaving every
-/// other job in its original order. The byte count is an estimate: even a
-/// large texture may already be current. No GPU command list is reordered.
+/// Promote the largest texture or buffer span to the front of this CPU worker
+/// batch, leaving every other job in its original order. The byte count is an
+/// estimate: even a large range may already be current. No GPU command list is
+/// reordered.
 fn largest_first<T>(jobs: &mut [T], bytes: impl Fn(&T) -> usize) {
     let Some((first, rest)) = jobs.split_first() else { return };
     let (mut best, mut size) = (0, bytes(first));
@@ -15380,6 +15381,11 @@ impl Batch {
         if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(due, due_bytes);
         }
+        // Start the longest dirty buffer span first so a >= 1 MiB copy fans out
+        // across helpers at once rather than trailing the batch (upstream #4488).
+        if self.front_dirty.len() > 1 {
+            largest_first(&mut self.front_dirty, |&(_, from, to)| to - from);
+        }
         let dirty = &self.front_dirty;
         let spans = &self.spans;
         if due.is_empty() && inline_refresh(dirty.len(), dirty.iter().map(|&(idx, _, _)| &*spans[idx].0)) {
@@ -15458,6 +15464,9 @@ impl Batch {
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
             return;
+        }
+        if due.len() > 1 {
+            largest_first(&mut due, |&(_, from, to)| to - from);
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each_scoped(due.len(), crate::shadow::wide_chunk(), &|lo, hi| {
@@ -15675,6 +15684,9 @@ impl Batch {
                     self.ensure_ahead_snap();
                 }
                 let ahead_snap = &self.ahead_snap;
+                if !check_noop && self.refreshes.len() > 1 {
+                    largest_first(&mut self.refreshes, |&(_, from, to)| to - from);
+                }
                 let grain = refresh_grain(if check_noop { many_chunk } else { crate::shadow::wide_chunk() });
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
