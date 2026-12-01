@@ -1,5 +1,15 @@
 # HANDOFF: VIctory-NVIDIA auf 8 GB (Moritz), Stand R24b, 2026-12-01
 
+> **WICHTIG (2026-12-01 20:06):** GitHub hat am 2026-12-01 sowohl den Fork
+> `moritz-eckhard-nickel/VIctory-NVIDIA` als auch Upstream `trustno1-coder/VIctory-NVIDIA` gesperrt
+> („Repository unavailable due to DMCA takedown“, HTTP 403).
+> - Der Push von R24b ist **gescheitert**. R24b existiert **nur lokal**: Branch `r24b` im Worktree `E:\gta6\r24b`,
+>   HEAD siehe `git log`.
+> - Der stündliche PR-Scan gegen Upstream geht nicht mehr.
+> - Die Lite-Forks waren zu dem Zeitpunkt noch erreichbar (nur lesen).
+> - **Nicht** eigenmächtig woanders hochladen oder die Sperre umgehen. Was mit dem Code passiert, entscheidet Moritz.
+>   Wo unten „Fork-Push“ oder `origin/moritz-r24b` steht, gilt bis dahin: nur lokal committen.
+
 > **Neuer Chat: Hier anfangen.** Diese Datei soll allein reichen. Das Nachschlagewerk mit allen alten Runden ist
 > `docs/moritz-handoff-final.md` (Abschnitte 1–11). Build-Hashes stehen in `E:\gta6\moritz-build\BUILD-INFO.md`.
 > Mit Moritz wird **Deutsch** geredet: locker, direkt, ohne Floskeln.
@@ -77,7 +87,7 @@ Anschlag. Schalter-Feintuning brachte in R22/R23 höchstens 2–3 ms. Echte Gewi
 | `E:\gta6\VIctory-NVIDIA` | Haupt-Checkout (Remotes: `origin` Fork, `upstream`, `lite`, `lite2`, `razda`, `amd`, `foxhound`; nur `origin` darf pushen) |
 | `E:\gta6\r22` | Worktree, Branch `r22` = **R23c** (= `origin/main` = `origin/moritz-low-vram`, `6aacd7900`) |
 | `E:\gta6\r24` | Worktree, Branch `r24` = R24 (`f99874941`), Basis für r24b |
-| `E:\gta6\r24b` | Worktree, Branch `r24b` = **R24b**, gepusht als `origin/moritz-r24b` (nicht `main`!) |
+| `E:\gta6\r24b` | Worktree, Branch `r24b` = **R24b**, nur lokal (Push wegen DMCA-Sperre gescheitert) |
 | `E:\gta6\moritz-local\target` | Cargo-Target für Release-Build und Tests |
 | `E:\gta6\moritz-local\target-check` | Cargo-Target für clippy |
 | `E:\gta6\moritz-build` | `BUILD-INFO.md` (Exe-Hashes je Runde), `MERGED-PRS.md`, `pr-scan.ps1` |
@@ -184,14 +194,14 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 - `VICTORY_SKIP_PIPELINES` gibt es seit R24 auch im Release-Build. Damit lassen sich Pipelines zum Identifizieren
   ausblenden.
 
-### R24b (Branch `r24b`, Push nach `origin/moritz-r24b`): alles Brauchbare aus den beiden Lite-Forks
+### R24b (Branch `r24b`, nur lokal): alles Brauchbare aus den beiden Lite-Forks
 
 | Commit | Herkunft | Inhalt | Standard |
 |---|---|---|---|
 | `a8a32a66d` | lite2 (enthonyaraujo) `ae76423b3` | Residency-/Speicher-Diagnose (`HostMemorySnapshot`, `room_terms` mit 8 Werten), `use_texture_pool(...)`: reservierte (gekachelte) Texturen bleiben gekachelt, auch wenn der Pool an ist | an, ändert kein Bild |
 | `13a8221d8` | LITE (vix0e0e) `9f9de3100`, nur dieser Teil | `VICTORY_MAX_ANISO=1..16`: Obergrenze für anisotrope Filterung der Konsolen-Sampler | 16 = unverändert |
 | `415096b40` | LITE `be4eeeb88`, nur dieser Teil | `VICTORY_POOL_IDLE_BLOCKS=<n>`: höchstens n leere Pool-Blöcke zur Wiederverwendung behalten | ungesetzt = keine Grenze |
-| (dieser Commit) | eigener | Test `reserved_texture_is_tiled_even_with_texture_pool_on` an die Signatur `host_texture_as(…, alias)` angepasst | – |
+| `edecbc2c8` | eigener | Test `reserved_texture_is_tiled_even_with_texture_pool_on` an die Signatur `host_texture_as(…, alias)` angepasst | – |
 
 **Im Profil:** `VICTORY_RT_SKIP_DEAD=safe` (Upstream-Code `ac24e23ba`, war schon drin):
 - Ohne `VICTORY_BVH_BUILDER` fallen tote Raytracing-Durchgänge weg: BVH-Skinning, Haar-BVH, BVH-Proben.
@@ -303,7 +313,9 @@ Das Skript gibt fps, 10 %, p95, Bildzeit und verdrängte Texturen pro Minute aus
 
 - Build, clippy (beide Varianten) und Tests sind grün (Abschnitt 6).
 - R24b ist nach `E:\gta6\gta6` kopiert, aber **noch nicht gestartet**. Der erste Start ist ein Preload von ~55 min.
-- Den Branch `moritz-r24b` gibt es nur im Fork, **nicht** auf `main`. Wie er nach `main` kommt: Abschnitt 7, Punkt 9.
+- R24b liegt **nur lokal** (Branch `r24b`). Der Push nach `origin/moritz-r24b` ist gescheitert, weil Fork und Upstream
+  per DMCA gesperrt sind (Kasten oben). Wie es weitergeht, entscheidet Moritz.
+- Kein stündlicher PR-Scan mehr möglich, solange Upstream gesperrt ist.
 - BUILD-INFO hat einen R24b-Eintrag.
 - README und `docs/moritz-handoff-final.md` sind für R24/R24b noch **nicht** nachgezogen. Bis dahin ist diese Datei
   die Quelle.
