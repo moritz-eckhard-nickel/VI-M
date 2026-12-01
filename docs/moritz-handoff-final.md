@@ -1,7 +1,7 @@
-# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 19 (2026-12-01)
+# Handoff: VIctory-NVIDIA auf 8 GB, Stand nach Runde 21 (2026-12-01)
 
 > **Neuer Chat? Hier anfangen.** Lies dieses Dokument ganz, dann `E:\gta6\moritz-build\BUILD-INFO.md`
-> (oberster Eintrag). Arbeits-Worktree: `E:\gta6\r18` (Branch `r18`; für die nächste Runde einen neuen
+> (oberster Eintrag). Arbeits-Worktree: `E:\gta6\r21` (Branch `r21`; für die nächste Runde einen neuen
 > Worktree von `moritz-low-vram` anlegen). Der erste Schritt ist Abschnitt 9, Schritt 0.
 
 Dieses Dokument ersetzt als Einstieg alle älteren Notizen. Die Runden im Detail stehen in
@@ -27,12 +27,12 @@ Zellen-Test, kein Prolog-Autotest, keine anderen Szenen.
 
 | Was | Stand |
 |---|---|
-| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R19 (Hash siehe BUILD-INFO) |
-| Exe | `E:\gta6\gta6\victory.exe` = R19, Kopie `victory-r19.exe`; Vorgänger `victory-r18b.exe`, `victory-r18.exe` (schlecht), `victory-r17b.exe` |
+| Code | Fork `moritz-eckhard-nickel/VIctory-NVIDIA`, Branches `moritz-low-vram` und `main` = R21 (Hash siehe BUILD-INFO) |
+| Exe | `E:\gta6\gta6\victory.exe` = R21, Kopie `victory-r21.exe`; Vorgänger `victory-r20.exe`, `victory-r19.exe`, `victory-r18b.exe`, `victory-r18.exe` (schlecht) |
 | R19 | Open-World-Autotest (`moritz-openworld.ps1`, Abschnitt 5); upstream/main 7d93ee075 (35 Commits); #4341 Profiler (nur Diagnose-Build), #4376 Flacker-Zeile, #4644 (nur Schalter, Standard gleich), #1938 (14-fps-Lock mit FG/Reflex); Profil + `VICTORY_KEEP_SHOWN=2` (#4602) |
 | Im Spiel getestet | R18 (2026-12-01, 00:45–00:57): schlechter als R17b (weiß, Low-Poly, Licht im Haus). R18b und R19 **nicht gespielt**, nur Autotest. Bei R19 auf kurz falsche Texturen achten (`KEEP_SHOWN=2` zeigt bis zu ~10 Bilder die alte Textur statt grau; aus mit `--set VICTORY_KEEP_SHOWN=1`). |
-| Letzte Messung offene Welt | Autotest R19: 13 / 12 / 12 fps, 10 % 10–11, p95 132–141 ms. R18b: 12,0 / 12,0 / 12,0 (Basis x16). Grauer Platzhalter mit `KEEP_SHOWN=2` −42 %. |
-| Engpass | **CPU**: Der Submit-Thread braucht ~108 ms pro Bild; die GPU ist dabei nur ~82 % belegt. |
+| Letzte Messung offene Welt | Autotest R21: 11 / 12 / 12 fps, p95 116–139 ms; R20 12 (4 Läufe); R19 13 / 12 / 12; R18b 12,0 (Basis x16). Grauer Platzhalter mit `KEEP_SHOWN=2` −42 %. Karte 85–89 % belegt (R20: 94–97 %), Abschnitt 8.2a. |
+| Engpass | **CPU und GPU fast gleichauf** (Abschnitt 8.2a): Submit-Thread ~60 ms + Rückkopieren 25–30 ms pro Bild, Karte 85–89 % belegt. 20 fps brauchen beide Seiten halbiert. |
 | VRAM | Voll: 6,1 von 6,9 GB Budget im Spiel; etwa 10.000 gezeigte Texturen pro Minute werden verdrängt. |
 
 ---
@@ -175,7 +175,7 @@ Das Skript liegt auch im Repo als `scripts/moritz-playbench.py`. Log-Zeiten sind
 
 ---
 
-## 7. Was bisher geschah (Kurzfassung R1–R19)
+## 7. Was bisher geschah (Kurzfassung R1–R21)
 
 | Runde | Inhalt | Ergebnis |
 |---|---|---|
@@ -188,6 +188,8 @@ Das Skript liegt auch im Repo als `scripts/moritz-playbench.py`. Log-Zeiten sind
 | 17 | upstream/main (386 Commits) + 87 PRs; 8 Testfixes; Preload-all | im Spiel ~10–12 fps, weiße Texturen |
 | 18 | R17-Fixes, upstream e1251c319, 9 PRs für Texturen und CPU; Profil aus #3199 | gespielt: deutlich mehr Weiß und Low-Poly, Licht kaputt |
 | 18b | #4493, #4509, #4506 wieder raus; Profil wie R17b; Exit-Fix | Autotest 12,0 fps (neue Basis x16), nicht gespielt |
+| 20 | #4653, #4655, `VICTORY_MANY_CHUNK` (#1556 als Schalter) | 12 fps, gleich |
+| 21 | #4532, #4712 (Early-Z für Sampled-Marks), #4682 | 11–12 fps; Karte 8 % weniger belegt |
 | 19 | Open-World-Autotest; upstream/main 7d93ee075; #4341 (Profiler), #4376, #4644 (Schalter), #1938; `KEEP_SHOWN=2` im Profil | Autotest 12–13 fps, Platzhalter −42 % |
 
 R18 im Einzelnen:
@@ -247,6 +249,20 @@ R18 im Einzelnen:
 | Sampled-Marks und Sampled-Eviction aus (#4506, R18) | **katastrophal**: Eviction gibt nichts frei, alles weiß/Low-Poly → in R18b zurückgenommen |
 | Hash-Runde 64 / neue Texturen kalt (#4493, #4509, R18) | Texturen bis 4 s zu spät, Gesichter flackern → in R18b zurückgenommen |
 | Kartenkopien unter der Queue-Linie (#4242, R18) | noch drin, Wirkung allein nicht gemessen; sollte bis ~0,5 GB für Texturen freigeben |
+
+### 8.2a Neu seit x16: CPU und GPU fast gleichauf (2026-12-01)
+
+Die Frame-Zeile im Play-Log hat eine Karten-Uhr (`the card's clock per frame`). R20: Karte zu **94–97 %** mit
+unserer Arbeit belegt, der Submit-Thread wartet nur 2 ms pro Bild auf sie; deshalb brachten alle CPU-Schalter
+(`WAIT_RESIDENT`, `OFF_LINE`, `STORE_BESIDE`, `MANY_CHUNK`) nichts. R21 (#4712, Early-Z für Shader mit
+Sampled-Marks) senkte die Belegung auf **85–89 %**; jetzt wartet die Karte 8–11 ms pro Bild auf den Submit-Thread.
+Beide Seiten brauchen etwa 75–85 ms pro Bild: **20 fps brauchen beide halbiert.** Die Tabelle unten ist der
+CPU-Pfad aus R17 (x4) und gilt in der Größenordnung weiter (R20: preparing 58–60 ms, copying back 25–30 ms,
+Kopien 57 MB pro Bild, 5.100 von ~6.000 Refreshes kopieren nichts). Nächster Schritt: Profiler (#4341,
+Diagnose-Build, `VICTORY_PROFILE=1`).
+
+**Shader-Übersetzer geändert = langer Preload:** R21 (#4712) übersetzte alle ~26.000 Shader neu, Preload 55,6 min
+(R19 ohne Übersetzer-Änderung: 12 min). PRs, die den Übersetzer ändern, gebündelt in eine Runde nehmen.
 
 ### 8.2 FPS: CPU-gebunden
 
@@ -343,6 +359,12 @@ aus dem Scan 2026-12-01 03:30: #4653 (Write-Watch nur neue Zeilen, `VICTORY_HEAP
 | 2026-12-01 02:34 | r18b performance (Autotest) | x16 | 12,0 / 12,0 / 12,0 | 11 / 10 / 11 | 139 / 143 / 141 | 374 / 514 / 688 | **neue Basis**; verdrängt 5.700–6.700/min; Platzhalter 220–231 Tsd. |
 | 2026-12-01 02:54 | r18b + `KEEP_SHOWN=2` | x16 | 12 / 13 / 12 | 11 / 11 / 11 | 138 / 133 / 139 | 990 / 976 / 3.615 | Platzhalter **121–138 Tsd. (−42 %)** → ins Profil |
 | 2026-12-01 03:56 | r19 performance (mit `KEEP_SHOWN=2`) | x16 | 13 / 12 / 12 | 11 / 11 / 10 | 132 / 141 / 140 | 2.120 / 1.833 / 653 | upstream 7d93ee075 + #4341 #4376 #4644 #1938; verdrängt 7.000–7.900/min |
+| 2026-12-01 04:17 | r19 + `WAIT_RESIDENT=textures` | x16 | 12 / 12 / 13 | 11 / 11 / 11 | 135 / 144 / 134 | 610 / 1.553 / 884 | kein Gewinn (Listen warten hier nur ~0,2 s) |
+| 2026-12-01 04:36 | r19 + `OFF_LINE=1` | x16 | 12 / 13 / 12 | 11 / 11 / 11 | 137 / 132 / 138 | 750 / 819 / 1.699 | kein Gewinn |
+| 2026-12-01 05:34 | r20 (#4653, #4655, `MANY_CHUNK` als Schalter) | x16 | 12 / 12 / 12 / 12 | 11 / 11 / 10 / 11 | 142 / 137 / 145 / 140 | 1.051 / 1.376 / 473 / 1.280 | gleich; Karte 94–97 % belegt |
+| 2026-12-01 06:00 | r20 + `STORE_BESIDE=1` | x16 | 12 / 12 / 12 | 11 / 11 / 11 | 138 / 135 / 144 | 131 / 466 / 686 | kein fps-Gewinn |
+| 2026-12-01 06:21 | r20 + `MANY_CHUNK=8` | x16 | 12 / 12 / 12 | 11 / 10 / 11 | 140 / 148 / 143 | 1.097 / 802 / 1.979 | eher schlechter, bleibt 64 |
+| 2026-12-01 08:13 | r21 (#4532, #4712 Early-Z, #4682) | x16 | 11 / 12 / 12 | 10 / 10 / 10 | 138 / 139 / 116 | 1.159 / 357 / 1.504 | Karte **85–89 %** statt 94–97 %, jetzt wartet die Karte 8–11 ms/Bild auf den Submit-Thread; Moritz (zugeschaut): kaum weiße Texturen, Haus in der Einführungsaufnahme ~1,5 s bis vollständig |
 
 ---
 
