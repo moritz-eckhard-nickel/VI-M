@@ -262,11 +262,46 @@ pub(crate) fn is_kept() -> bool {
     KEPT.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Monotonic generation bumped under the exclusive `JOURNAL` lock whenever
+/// `Journal::ahead` is modified. Lets callers reuse a cached snapshot across
+/// flushes with a single atomic load and zero locks/copies while `ahead` is
+/// unchanged (e.g. throughout a submission with `KEPT` active).
+static AHEAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn bump_ahead_gen() {
+    AHEAD_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// Snapshot of the current `ahead` page ranges into a reusable buffer so
 /// batched `nothing_new_with` checks avoid locking [`JOURNAL`] or allocating.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
     out.clear();
     out.extend_from_slice(&journal().ahead);
+}
+
+/// Generation-checked [`ahead_snapshot_into`]: returns immediately with zero
+/// locks and zero copies when `Journal::ahead` has not changed since
+/// `*cached_gen` was recorded.
+pub(crate) fn ahead_snapshot_cached(out: &mut Vec<(usize, usize)>, cached_gen: &mut u64) {
+    ahead_snapshot_with_gen(&AHEAD_GEN, out, cached_gen);
+}
+
+fn ahead_snapshot_with_gen(
+    gen_counter: &std::sync::atomic::AtomicU64,
+    out: &mut Vec<(usize, usize)>,
+    cached_gen: &mut u64,
+) {
+    let current = gen_counter.load(std::sync::atomic::Ordering::Acquire);
+    if *cached_gen == current && current != 0 {
+        return;
+    }
+    let j = journal();
+    let after = gen_counter.load(std::sync::atomic::Ordering::Acquire);
+    out.clear();
+    out.extend_from_slice(&j.ahead);
+    *cached_gen = after;
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
@@ -1002,6 +1037,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
+    bump_ahead_gen();
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -1152,6 +1188,7 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
+        bump_ahead_gen();
     }
 }
 
@@ -1259,6 +1296,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    bump_ahead_gen();
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -1458,6 +1496,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    bump_ahead_gen();
 }
 
 /// `VICTORY_GUARD_FIRST` (on unless `0`): before a flush's updates are
@@ -1503,6 +1542,7 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
+        bump_ahead_gen();
     }
 }
 
@@ -1833,6 +1873,7 @@ pub(crate) fn nothing_new_with(
 /// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
 /// entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
 /// without cloning.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn nothing_new_single(
     start: usize,
     end: usize,
@@ -8139,5 +8180,26 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+
+    #[test]
+    fn ahead_snapshot_cached_reuses_until_gen_bumps() {
+        let local_gen = std::sync::atomic::AtomicU64::new(1);
+        let mut snap = Vec::new();
+        let mut cached = 0u64;
+        super::ahead_snapshot_with_gen(&local_gen, &mut snap, &mut cached);
+        assert_eq!(cached, 1, "initial cached snapshot must record initial generation");
+
+        // Sentinel entry proves a fast-path hit does not clear/re-copy `snap`.
+        snap.push((0xdead_beef, 0xdead_bef0));
+        super::ahead_snapshot_with_gen(&local_gen, &mut snap, &mut cached);
+        assert_eq!(cached, 1);
+        assert_eq!(snap.last().copied(), Some((0xdead_beef, 0xdead_bef0)));
+
+        // Bumping the generation invalidates the cache and refreshes from `JOURNAL`.
+        local_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::ahead_snapshot_with_gen(&local_gen, &mut snap, &mut cached);
+        assert_eq!(cached, 2);
+        assert_ne!(snap.last().copied(), Some((0xdead_beef, 0xdead_bef0)));
     }
 }
