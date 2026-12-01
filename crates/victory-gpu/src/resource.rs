@@ -9841,7 +9841,7 @@ float4 lit() : SV_Target { return 1.0; }
         // SAFETY: 56 bytes in ResourceDesc layout.
         let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
         let before = crate::pool::summaries().map(|(t, _)| (t.held, t.resting));
-        let tex = host_texture_as(&desc, 0, std::ptr::null(), true).expect("reserved texture created");
+        let tex = host_texture_as(&desc, 0, std::ptr::null(), true, None).expect("reserved texture created").0;
         let tiled = crate::tiles::Tiled::make(&host.device, &tex, u32::from(desc.mip_levels));
         assert!(tiled.is_some(), "reserved texture must remain CreateReservedResource when pool is enabled");
         drop(tiled);
