@@ -40,6 +40,11 @@
 //!   and either a covering barrier or shader return after, with no intervening
 //!   stores, atomics, resource/lane calls, or control-flow edges.
 //!
+//! - `Module::sink`, outside those bits (`emit::shader_sink()`): reads of
+//!   constant buffers, and of buffers and images in a program that stores to
+//!   no memory, moved down to the block that first needs them, so that fewer
+//!   values are held at once.
+//!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -4023,6 +4028,202 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+/// Where an instruction's result is read: by another instruction, or at
+/// the end of a block (a join's value from that block, a branch's
+/// condition).
+#[derive(Clone, Copy)]
+enum Reader {
+    Inst(u32),
+    End(usize),
+}
+
+/// The calls a sunk read may pass: outputs, which no read of memory sees.
+const OUTPUTS: [&str; 6] = [
+    "storeOutput",
+    "storePatchConstant",
+    "storeVertexOutput",
+    "storePrimitiveOutput",
+    "emitIndices",
+    "setMeshOutputCounts",
+];
+
+/// The reads of memory a sunk read may be: none takes a derivative.
+const SUNK_READS: [&str; 5] = [
+    "rawBufferLoad",
+    "bufferLoad",
+    "textureLoad",
+    "sampleLevel",
+    "textureGather",
+];
+
+impl Module {
+    /// Moves reads of constant buffers and, in a program that stores to no
+    /// memory, of buffers and images, with the casts and fields taken of
+    /// them, down to the block where their result is first needed: the
+    /// nearest block every reader's block is dominated by, before its first
+    /// reader there. Never into a loop the value was not computed in. The
+    /// console's code reads early to hide the wait on a wave64 part, and
+    /// the host keeps each result in a register until its last reader, far
+    /// down (a foliage mesh program: 65 of the 174 values live at once).
+    /// Exact: nothing the program stores is read, a constant buffer cannot
+    /// change, and a read that runs on fewer paths reads the same value.
+    /// One walk, readers before what they read. Returns how many moved.
+    pub(crate) fn sink(&mut self) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        // The blocks of each natural loop, one set per header.
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for &b in &tree.order {
+            for &h in successors(self.blocks[b].term).iter() {
+                if !dominates(&tree.idom, h, b) {
+                    continue;
+                }
+                let at = match loops.iter().position(|l| l.0 == h) {
+                    Some(at) => at,
+                    None => {
+                        let mut blocks = vec![false; n];
+                        blocks[h] = true;
+                        loops.push((h, blocks));
+                        loops.len() - 1
+                    }
+                };
+                let mut stack = vec![b];
+                while let Some(x) = stack.pop() {
+                    if !loops[at].1[x] {
+                        loops[at].1[x] = true;
+                        stack.extend(tree.preds[x].iter().copied());
+                    }
+                }
+            }
+        }
+        let mut depth = vec![0usize; n];
+        for &b in &tree.order[1..] {
+            depth[b] = depth[tree.idom[b]] + 1;
+        }
+        let name = |f: usize| {
+            let name = &self.funcs[f].name;
+            name.strip_prefix("dx.op.").unwrap_or(name)
+        };
+        let stores = tree.order.iter().any(|&b| {
+            self.blocks[b].body.iter().any(|&i| match &self.insts[i as usize].op {
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                Op::Call(f, _) => {
+                    let f = *f as usize;
+                    effects[f] == Effect::Writes && !OUTPUTS.iter().any(|o| name(f).starts_with(o))
+                }
+                _ => false,
+            })
+        });
+        let sunk: Vec<bool> = (0..self.funcs.len())
+            .map(|f| match effects[f] {
+                Effect::Pure => name(f).starts_with("cbufferLoadLegacy"),
+                Effect::Reads => !stores && SUNK_READS.iter().any(|r| name(f).starts_with(r)),
+                _ => false,
+            })
+            .collect();
+        let movable = |op: &Op| match op {
+            Op::Cast(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => sunk[*f as usize],
+            _ => false,
+        };
+        let mut home = vec![usize::MAX; self.insts.len()];
+        let mut readers: Vec<Vec<Reader>> = vec![Vec::new(); self.insts.len()];
+        // Read on an edge from a block the entry does not reach: stays.
+        let mut pinned = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                home[i as usize] = b;
+            }
+            for &i in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[i as usize].op {
+                    for &(v, from) in inc {
+                        if let V::Inst(j) = v {
+                            readers[j as usize].push(Reader::End(from));
+                            pinned[j as usize] |= tree.idom[from] == usize::MAX;
+                        }
+                    }
+                }
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        readers[j as usize].push(Reader::Inst(i));
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(j), ..)) = blk.term {
+                readers[j as usize].push(Reader::End(b));
+            }
+        }
+        let common = |mut a: usize, mut b: usize| {
+            while depth[a] > depth[b] {
+                a = tree.idom[a];
+            }
+            while depth[b] > depth[a] {
+                b = tree.idom[b];
+            }
+            while a != b {
+                a = tree.idom[a];
+                b = tree.idom[b];
+            }
+            a
+        };
+        let mut moved = 0;
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.clone().iter().rev() {
+                if !movable(&self.insts[i as usize].op)
+                    || readers[i as usize].is_empty()
+                    || pinned[i as usize]
+                {
+                    continue;
+                }
+                let at = |r: &Reader| match *r {
+                    Reader::Inst(u) => home[u as usize],
+                    Reader::End(e) => e,
+                };
+                let rs = &readers[i as usize];
+                let mut to = rs[1..].iter().fold(at(&rs[0]), |t, r| common(t, at(r)));
+                while loops.iter().any(|l| l.1[to] && !l.1[b]) {
+                    to = tree.idom[to];
+                }
+                let first = |body: &[u32]| {
+                    rs.iter()
+                        .filter_map(|r| match *r {
+                            Reader::Inst(u) if home[u as usize] == to => {
+                                body.iter().position(|&x| x == u)
+                            }
+                            _ => None,
+                        })
+                        .min()
+                        .unwrap_or(body.len())
+                };
+                if to == b {
+                    let body = &mut self.blocks[b].body;
+                    let cur = body.iter().position(|&x| x == i).unwrap();
+                    let pos = first(body.as_slice());
+                    if pos <= cur + 1 {
+                        continue;
+                    }
+                    body.remove(cur);
+                    body.insert(pos - 1, i);
+                } else {
+                    self.blocks[b].body.retain(|&x| x != i);
+                    let pos = first(self.blocks[to].body.as_slice());
+                    self.blocks[to].body.insert(pos, i);
+                    home[i as usize] = to;
+                }
+                moved += 1;
+            }
+        }
+        moved
     }
 }
 
@@ -8666,5 +8867,99 @@ mod tests {
             k.m.cast(k.b, Cast::ZExt, c, i32t)
         });
         assert!(!ops.iter().any(|o| matches!(o, Op::Bin(Bin::Add, _, _))));
+    }
+
+    /// Where an instruction is: the block whose body holds it.
+    fn home(m: &Module, v: V) -> Option<usize> {
+        let V::Inst(i) = v else { return None };
+        (0..m.blocks.len()).find(|&b| m.blocks[b].body.contains(&i))
+    }
+
+    /// `b` -> `head` (a loop of eight passes that leaves from its head) ->
+    /// `exit`. Returns the head, the exit and the counter.
+    fn counted(m: &mut Module, b: usize) -> (usize, usize, V) {
+        let i32t = m.int(32);
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let (head, exit) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(head));
+        let count = m.phi(head, i32t);
+        let next = m.bin(head, Bin::Add, count, one);
+        let eight = m.i32(8);
+        let more = m.cmp(head, pred::IULT, next, eight);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, b), (next, head)]);
+        m.terminate(exit, Term::Ret);
+        (head, exit, count)
+    }
+
+    /// The kit with a constant buffer read and a mesh output.
+    fn sink_kit() -> (Kit, V, V) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let out = k.m.function("dx.op.storeVertexOutput.i32", fty, Some(Attr::NoUnwind), false);
+        (k, cb, out)
+    }
+
+    #[test]
+    fn reads_go_down_to_the_block_that_needs_them() {
+        let (Kit { mut m, b, reads, .. }, cb, out) = sink_kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let (float, i32t) = (m.float(), m.int(32));
+        let c = m.call(b, cb, vec![one, two]);
+        let r = m.call(b, reads, vec![one, two]);
+        let f = m.cast(b, Cast::UiToFp, r, float);
+        let back = m.cast(b, Cast::FpToUi, f, i32t);
+        let early = m.call(b, reads, vec![two, one]);
+        let go = m.cmp(b, pred::NE, early, one);
+        let (then, exit) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(go, then, exit));
+        let sum = m.bin(then, Bin::Add, c, back);
+        m.call(then, out, vec![sum, one]);
+        m.terminate(then, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        assert_eq!(m.sink(), 4);
+        for v in [c, r, f, back] {
+            assert_eq!(home(&m, v), Some(then), "{v:?} is read where it is needed");
+        }
+        assert_eq!(home(&m, early), Some(b), "the branch reads it");
+        let V::Inst(s) = sum else { unreachable!() };
+        let order: Vec<u32> = m.blocks[then].body.clone();
+        let at = |v: V| {
+            let V::Inst(i) = v else { unreachable!() };
+            order.iter().position(|&x| x == i).unwrap()
+        };
+        assert!(at(r) < at(f) && at(f) < at(back) && at(back) < at(sum));
+        assert_eq!(order.iter().position(|&x| x == s), Some(order.len() - 2));
+        m.write();
+    }
+
+    #[test]
+    fn reads_stay_out_of_loops_and_where_memory_is_stored() {
+        let (Kit { mut m, b, reads, writes, .. }, cb, _) = sink_kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.call(b, cb, vec![one, two]);
+        let r = m.call(b, reads, vec![one, two]);
+        let first = m.bin(b, Bin::Add, one, two);
+        let (head, exit, count) = counted(&mut m, b);
+        let sum = m.bin(head, Bin::Add, count, r);
+        let sum = m.bin(head, Bin::Add, sum, c);
+        m.call(head, writes, vec![sum, first]);
+        let late = m.call(b, cb, vec![two, two]);
+        let late_read = m.call(b, reads, vec![two, two]);
+        let after = m.bin(exit, Bin::Add, late, late_read);
+        m.call(exit, writes, vec![after, one]);
+        assert_eq!(m.sink(), 2);
+        // Not into the loop: to the end of the block before it.
+        assert_eq!(home(&m, r), Some(b));
+        assert_eq!(home(&m, c), Some(b));
+        assert_eq!(m.blocks[b].body.last(), Some(&match c {
+            V::Inst(i) => i,
+            _ => unreachable!(),
+        }));
+        assert_eq!(home(&m, late), Some(exit), "a constant buffer cannot change");
+        assert_eq!(home(&m, late_read), Some(b), "the program stores to memory");
+        m.write();
     }
 }
