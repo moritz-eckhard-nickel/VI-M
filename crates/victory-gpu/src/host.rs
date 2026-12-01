@@ -11277,6 +11277,7 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        batch.begin_kept_ahead();
         next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -11317,6 +11318,7 @@ impl Host {
         batch.fill();
         next("submit: the last refreshes");
         batch.flush();
+        batch.invalidate_kept_ahead();
         crate::watch::ask_once_end();
         split.part(2);
         next("submit: snapshots");
@@ -14057,6 +14059,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        batch.invalidate_kept_ahead();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -14554,6 +14557,10 @@ struct Batch {
     ahead_snap: Vec<(usize, usize)>,
     /// Generation of `watch`'s `ahead` list held in `ahead_snap` (0: uninitialized).
     ahead_gen: u64,
+    /// Whether `Batch::add` may skip no-op spans at once against `ahead_snap` (`VICTORY_FLUSH_FAST_NOOP`, upstream #4774).
+    fast_noop_ready: bool,
+    /// No-op spans skipped early in `Batch::add` since the last `flush()` (folded into `FLUSHES[1..=2]`).
+    fast_noop_skipped: u64,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -14632,6 +14639,16 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+}
+
+/// Opt-in early no-op filtering and per-submission `ahead_snap` caching in
+/// `Batch::add` / `Batch::flush_all` (`VICTORY_FLUSH_FAST_NOOP=1`; off by default):
+/// avoids cloning `Arc<Shadow>`, inserting into `Batch::index`, re-locking
+/// `watch::JOURNAL`, and waking `wide_each_scoped` for the ~92% no-op spans
+/// across ~42 flushes/frame.
+fn flush_fast_noop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_FAST_NOOP"))
 }
 
 /// With very many refreshes in front of a submission, those known to copy
@@ -15023,6 +15040,8 @@ impl Batch {
         self.kept.clear();
         self.ahead.clear();
         self.front = false;
+        self.fast_noop_ready = false;
+        self.fast_noop_skipped = 0;
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
@@ -15099,10 +15118,39 @@ impl Batch {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
     }
 
+    /// Snapshots `watch::ahead` once for the entire `ask_once` submission when
+    /// `VICTORY_FLUSH_FAST_NOOP=1` is enabled.
+    fn begin_kept_ahead(&mut self) {
+        self.fast_noop_skipped = 0;
+        if flush_fast_noop_on()
+            && crate::watch::light()
+            && crate::watch::is_kept()
+            && !crate::shadow::new_batch()
+        {
+            self.ensure_ahead_snap();
+            self.fast_noop_ready = true;
+        } else {
+            self.fast_noop_ready = false;
+        }
+    }
+
+    fn invalidate_kept_ahead(&mut self) {
+        self.fast_noop_ready = false;
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+            return;
+        }
+        // (Not noted in `self.ahead`: widening its range over this span would cover pages
+        // between them that nothing looked at. Upstream #4774 did; the fork does not.)
+        if self.fast_noop_ready && {
+            self.ensure_ahead_snap();
+            shadow.nothing_new_with(&self.ahead_snap, address, len)
+        } {
+            self.fast_noop_skipped += 1;
             return;
         }
         match self.index.get(&key) {
@@ -15186,6 +15234,7 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        self.invalidate_kept_ahead();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -15438,6 +15487,9 @@ impl Batch {
     /// Makes the pending CPU copy and updates the same bookkeeping as one
     /// `Step::Copy`, once for the whole contiguous range.
     fn flush_copy(&mut self) {
+        if self.copy.is_some() {
+            self.invalidate_kept_ahead();
+        }
         let Some((dst, src, len)) = self.copy.take() else {
             return;
         };
@@ -15510,15 +15562,24 @@ impl Batch {
         let _phase = gaps::submit_phase(gaps::SubmitPhase::Refresh);
         self.refresh_textures();
         self.index.clear();
+        let early_skipped = std::mem::take(&mut self.fast_noop_skipped);
         if self.refreshes.is_empty() {
+            if early_skipped != 0 {
+                FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(early_skipped, Ordering::Relaxed);
+                FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+            }
             return;
         }
-        let (began, all) = (std::time::Instant::now(), self.refreshes.len());
+        let (began, all) = (std::time::Instant::now(), self.refreshes.len() as u64 + early_skipped);
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
         SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all, Ordering::Relaxed);
+        if early_skipped != 0 {
+            FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+        }
     }
 
     fn flush_all(&mut self) {
@@ -15534,7 +15595,7 @@ impl Batch {
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
-        if light && (self.refreshes.len() <= FEW || batch) {
+        if light && !self.fast_noop_ready && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             if batch {
@@ -15556,7 +15617,7 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // With an asking kept for the whole submission, the parallel update
         // does the no-op checks itself (PR 3762).
-        let sifted = many && !batch && flush_sift() && (!kept || !wide_refresh());
+        let sifted = many && !batch && !self.fast_noop_ready && flush_sift() && (!kept || !wide_refresh());
         if sifted {
             let started = std::time::Instant::now();
             self.ensure_ahead_snap();
@@ -15593,7 +15654,7 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
-        let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
+        let check_noop = light && !self.fast_noop_ready && self.refreshes.len() > FEW && !sifted && !batch;
         // (`VICTORY_REFRESH_INLINE`: a few, all of them kernel write-watched, here.)
         let here = light
             && (4..=FEW).contains(&self.refreshes.len())
