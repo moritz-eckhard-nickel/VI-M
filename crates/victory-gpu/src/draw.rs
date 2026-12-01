@@ -2861,10 +2861,10 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
+        FULL_DRAW.set(crate::pipeline::keeps_full(self.pipeline as This));
         // Under a sample mask: the pipeline whose pixel shader discards the
         // pixels it leaves out, once made (the plain one meanwhile).
         // (`VICTORY_SAMPLE_MASK=0`: the plain one always, as before #1407.)
@@ -5265,12 +5265,13 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        FULL_DRAW.set(false);
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7262,11 +7263,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         // Skip before the argument clamp can mutate the indirect buffer.
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
+        FULL_DRAW.set(crate::pipeline::keeps_full(self.pipeline as This));
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
@@ -8202,12 +8204,24 @@ impl RecordHash {
     }
 }
 
+thread_local! {
+    /// The draw being prepared on this thread is of a pipeline whose
+    /// textures stay whole (`crate::pipeline::keeps_full`).
+    static FULL_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    if FULL_DRAW.get()
+        && kind == ResourceType::Srv
+        && let View::Shader(resource, _) = view
+    {
+        crate::resource::want_full(*resource as This);
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {

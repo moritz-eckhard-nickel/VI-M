@@ -1364,14 +1364,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
-    let gap = ask_once_gap();
+    // The fork's gap (`VICTORY_ASK_ONCE_GAP_MIB`), or #4757's with its fast journal on.
+    let gap = if fast_journal_on() { ahead_gap() } else { ask_once_gap() };
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        let gap = if fast_journal_on() { ahead_gap() } else { AHEAD_GAP };
         while k < pieces.len()
             && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX

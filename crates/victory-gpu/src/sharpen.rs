@@ -95,6 +95,8 @@ pub(crate) fn strength() -> f32 {
 }
 
 /// The F1 menu changed the switch to `value` (from the next upscaling on).
+/// (The fork's menu has no row for it yet.)
+#[allow(dead_code)]
 pub(crate) fn set(value: &str) {
     cell().store(parse(value).to_bits(), Relaxed);
 }

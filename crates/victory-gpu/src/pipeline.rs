@@ -733,7 +733,7 @@ pub(crate) fn take_left_out() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -753,7 +753,9 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+/// (`VICTORY_SKIP_PIPELINES`, in every build since round 24: draws of the
+/// shaders named are left out, to see on screen what a pipeline draws.)
+#[cfg(windows)]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
@@ -769,9 +771,39 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
+}
+
+/// Whether the textures the draws of the title pipeline `this` read stay
+/// whole under `VICTORY_MIP_SKIP` (`VICTORY_MIP_FULL_SHADERS=<hash,...>`:
+/// the 16-digit shader hashes of the pipelines that draw people, so faces,
+/// skin, hair and clothes keep their sharpest levels while the world loses
+/// them). Remembered for the last pipeline asked on each thread.
+#[cfg(windows)]
+pub(crate) fn keeps_full(this: This) -> bool {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    thread_local! {
+        static LAST: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+    }
+    let hashes = HASHES.get_or_init(|| {
+        let hashes = parse_skip_hashes(&std::env::var("VICTORY_MIP_FULL_SHADERS").unwrap_or_default());
+        if !hashes.is_empty() {
+            tracing::info!(shaders = hashes.len(), "textures of these shaders' draws stay whole (VICTORY_MIP_FULL_SHADERS)");
+        }
+        hashes
+    });
+    if hashes.is_empty() || this.is_null() {
+        return false;
+    }
+    let (last, full) = LAST.get();
+    if last == this as usize {
+        return full;
+    }
+    let full = pipeline(this).shaders.iter().any(|shader| hashes.contains(&shader.hash));
+    LAST.set((this as usize, full));
+    full
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

@@ -1838,6 +1838,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
+    let fast = crate::host::copies_fills_fast_on();
     let dst_end = dst.saturating_add(len);
     let hits: Vec<Arc<Shadow>> = {
         let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());

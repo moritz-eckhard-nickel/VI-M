@@ -14992,7 +14992,7 @@ mod written_spans_tests {
 /// splitting large fills into 128 KiB disjoint chunks), range-filtered `CARDED`
 /// lookup in `shadow::send_copied`, and non-double-counted `Step::Placed`
 /// timing (`VICTORY_COPIES_FILLS_FAST=1`; off by default).
-fn copies_fills_fast_on() -> bool {
+pub(crate) fn copies_fills_fast_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_COPIES_FILLS_FAST"))
 }

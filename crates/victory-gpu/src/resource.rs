@@ -1687,6 +1687,9 @@ struct Hosted {
     /// stand-in or another texture, until [`grow_small`] lets it have the
     /// levels its views ask for.
     small: std::sync::atomic::AtomicU32,
+    /// A draw of a pipeline in `VICTORY_MIP_FULL_SHADERS` read it: its host
+    /// copy keeps the levels [`mip_skip`] leaves out of others ([`want_full`]).
+    full: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1731,8 +1734,24 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
 /// formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
+    base_level_whole(desc, first.max(skip_floor(desc)))
+}
+
+/// [`base_level`] for the texture of `r`: without [`mip_skip`]'s levels
+/// left out where its draws asked for it whole ([`want_full`]).
+#[cfg(windows)]
+fn base_for(r: &Resource, first: u32) -> u32 {
+    if r.host.full.load(std::sync::atomic::Ordering::Relaxed) {
+        base_level_whole(&r.desc, first)
+    } else {
+        base_level(&r.desc, first)
+    }
+}
+
+/// [`base_level`] without [`mip_skip`].
+#[cfg(windows)]
+fn base_level_whole(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
-    let first = first.max(skip_floor(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1879,7 +1898,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     }
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_for(r, first) {
         return;
     }
     // One the host GPU wrote holds what title memory does not: made again
@@ -1898,6 +1917,34 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// Textures kept whole by [`want_full`] since the start.
+#[cfg(windows)]
+pub(crate) static FULL_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A draw of a pipeline whose textures stay whole (people: skin, hair,
+/// eyes, clothes; `crate::pipeline::keeps_full`) read the texture `this`:
+/// from now on its host copy keeps the levels [`mip_skip`] leaves out of
+/// the others. A copy made without them is replaced by one with them (made
+/// and filled at its next use; its slots show the old one until then), as
+/// [`want_level`] does for a view that starts lower.
+#[cfg(windows)]
+pub(crate) fn want_full(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || mip_skip() == 0 || !held_only() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || skip_floor(&r.desc) == 0 || r.host.full.swap(true, Relaxed) {
+        return;
+    }
+    let n = FULL_TEXTURES.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(textures = n, "textures kept whole for the draws of VICTORY_MIP_FULL_SHADERS");
+    }
+    let wanted = r.host.wanted.load(Relaxed);
+    want_level(this, if wanted == u32::MAX { 0 } else { wanted });
 }
 
 /// Whether a new texture the title fills is made from its small levels when
@@ -2101,7 +2148,7 @@ pub(crate) fn grow_small(most: u64) -> usize {
             let asked = r.host.wanted.load(Relaxed);
             if made
                 .as_ref()
-                .is_some_and(|(host, _)| host.base > 0 && (asked == u32::MAX || host.base > base_level(&r.desc, asked)))
+                .is_some_and(|(host, _)| host.base > 0 && (asked == u32::MAX || host.base > base_for(r, asked)))
             {
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
@@ -2594,11 +2641,11 @@ fn hosted_with(
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                base = base_for(r, first);
             } else {
                 // No view known yet: the levels `VICTORY_MIP_SKIP` leaves out
                 // are left out all the same.
-                base = base_level(&r.desc, 0);
+                base = base_for(r, 0);
             }
             // Made small for want of room ([`make_small`]): from that level
             // on (a level the host can have as level 0, as `base` is).
@@ -6310,6 +6357,7 @@ fn hand_out_resource(
             held: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             small: std::sync::atomic::AtomicU32::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
