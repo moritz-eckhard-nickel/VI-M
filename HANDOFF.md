@@ -493,6 +493,18 @@ Alle Zahlen und der Verlauf: `E:/gta6/moritz-local/r16/nachtprotokoll-r27.md`. K
   97–119 ms aus Moritz' Abend-Sitzungen kamen aus anderen Szenen und aus den Experimenten.
 - K (weiße Wieder-Uploads) streut im Autobench von Lauf zu Lauf um den Faktor 5: für kleine Effekte unbrauchbar.
 
+- **Fenster im VRAM sind in der Bench-Szene nicht der Hebel** (Ketten N8, N12, N13): 0 MB, 650 MB beliebige und
+  ~900 MB der meistgelesenen Fenster ergeben dieselbe Bildzeit (91,2 / 91,7 / 89,6 ms bei ±3 ms Rauschen). Die
+  Deutung „die Karte wartet auf den Bus wegen der Fenster“ ist damit nicht bestätigt.
+- **`VICTORY_CARD_WINDOWS_LATE=1` wirkt nur mit `VICTORY_WINDOW_GROW=0`** (`shadow.rs`, `card_late_windows`: kehrt
+  bei `grow()` sofort um; `grow()` ist ohne Schalter an). Ohne `GROW=0` nimmt LATE alle Fenster von der Karte.
+  Spät verschobene Fenster zählt die Zeile „card memory by owner“ unter „card copies of title memory“.
+- **Frame Generation 2x** (MFG Unlocker, `moritz-start-r27fg.cmd`): 6 Läufe, 22–24 angezeigte fps bei 11–12 echten,
+  echte Bildzeit 80–86 ms (Mittel 84,1), kein Absturz. Mit `MIP_SKIP=2` dazu: 1 von 2 Läufen abgestürzt (das
+  Spiel selbst, Ursache unbekannt).
+- **Achtung bei Ketten:** `powershell -File … -Set 'A=1','B=2'` kommt als EIN Text an, kein Schalter gilt. Mehrere
+  Schalter nur über `powershell -Command "& ./moritz-openworld.ps1 … -Set 'A=1','B=2'"` (siehe `kette-r27-n10.sh`).
+
 **Aktuell:** `victory.exe` = R27b (`victory-r27b.exe`), Profil `moritz-start-r27.cmd` (12 DirectStorage-Worker
 auf −1, `MIP_SKIP=1` ab 512 px, sonst Standard). Erster Schritt für Moritz: im Haus mit Ö Screenshots an denselben
 Stellen wie am Abend (Küche, Schlafzimmer, Wohnzimmer) und sagen, ob das Licht ruhiger ist.
