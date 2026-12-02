@@ -1,4 +1,4 @@
-# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R26, 2026-12-01
+# HANDOFF: Moritz Victory Fork (VIctory-NVIDIA auf 8 GB), Stand R27b, 2026-12-02
 
 > **WICHTIG (2026-12-01 20:06):** GitHub hat am 2026-12-01 sowohl den Fork
 > `moritz-eckhard-nickel/VIctory-NVIDIA` als auch Upstream `trustno1-coder/VIctory-NVIDIA` gesperrt
@@ -24,6 +24,10 @@
 > - Gelöschte Refs kommen nie wieder. Moritz hat eine Kopie gemacht, trotzdem nichts davon löschen.
 > - Keine Worktrees, Branches, Exes, Spielstände oder Logs löschen ohne Moritz' ausdrückliches Okay.
 
+> **STAND R27b (2026-12-02, nachts):** Branch `r26`, Worktree `E:\gta625`. Aktuell: Profil
+> `moritz-start-r27.cmd`, Abschnitt 6f. Nachtprotokoll: `E:\gta6\moritz-local16
+achtprotokoll-r27.md`.
+>
 > **STAND R26 (2026-12-01, nachts):** Branch `r26` im Worktree `E:\gta6\r25` (der Ordner heißt weiter r25),
 > zweigt von `r25` ab, nur lokal. Aktuell: Profil `moritz-start-r26.cmd`, Abschnitt 6e. Ungetestet.
 >
@@ -145,7 +149,8 @@ Der Treiber-Shader-Cache ist nach Programmpfad geschlüsselt. Gespielt wird desh
 
 | Profil | Was |
 |---|---|
-| `moritz-start-r26.cmd` | **aktuell.** Exe R26: VRAM-Reserve für Fenster (`CARD_WINDOWS_RESERVE_MB=1280`), `CARD_WINDOWS_LATE=1`, `CARD_WINDOWS_PERCENT=90`, `MIP_SKIP=2`, `MIP_FULL_PEOPLE=0` (Abschnitt 6e) |
+| `moritz-start-r27.cmd` | **aktuell.** Exe R27b: 12 DirectStorage-Worker auf −1, `MIP_SKIP=1` ab 512 px; die zwei TemporalResolve-Shader laufen (Abschnitt 6f) |
+| `moritz-start-r26.cmd` | Reserve-Experiment, langsamer (Abschnitt 6f). Exe R26: VRAM-Reserve für Fenster (`CARD_WINDOWS_RESERVE_MB=1280`), `CARD_WINDOWS_LATE=1`, `CARD_WINDOWS_PERCENT=90`, `MIP_SKIP=2`, `MIP_FULL_PEOPLE=0` (Abschnitt 6e) |
 | `moritz-start-r25d.cmd` | ohne Wirkung auf fps (Abschnitt 6e). Exe R25c; `CARD_WINDOWS_MB=1280` ohne LATE, `MIP_SKIP=2`, `AMBIENT_SPECULAR=1` (Abschnitt 6d) |
 | `moritz-start-r25c.cmd` | Bus-Paket mit LATE: wirkungslos (Abschnitt 6d). Wie r25b plus Bus-Paket: `CARD_WINDOWS_MB=2048`, `CARD_WINDOWS_LATE=1`, `MIP_SKIP=2` (Abschnitt 6c); Screenshot-Taste Ö |
 | `moritz-start-r25b.cmd` | Rückfall ohne Bus-Paket. Wie r25, aber `DSTORAGE_WORKERS=12` + `DSTORAGE_PRIORITY=-1`, `RT_SKIP_DEAD=inputs`, `MIP_SKIP=1` ab 512 px, kein `XMA_PRIORITY` (Abschnitt 6b) |
@@ -466,6 +471,33 @@ die Zeile „windows of title memory“ auf der Karte (Ziel ~1.280 MB statt 250�
 
 **Geleakter Spiel-Quellcode:** wird nicht benutzt (Moritz hat am 2026-12-01 zugestimmt: „Rockstars Zeug wollen wa
 nicht nutzen“). Lokale PRs und Forks sind Projektcode und bleiben Quelle.
+
+## 6f. Nacht 2026-12-02: R26b gespielt, R27/R27b, Autobench (Moritz schlief, Autobench erlaubt)
+
+Alle Zahlen und der Verlauf: `E:\gta6\moritz-local16
+achtprotokoll-r27.md`. Kurzfassung:
+
+- **R26b (VRAM-Reserve) war schlechter:** 119 ms im Spiel, Texturen verhungern („no room“ 106 von 122 Proben, weiße
+  Pflanzen), nur 410 MB Fenster im VRAM. Mit `CARD_WINDOWS_LATE=1` (R26) lag wieder kein Fenster auf der Karte.
+  `AMBIENT_SPECULAR=1` kostete ~8 ms. **Alle Experimente R25c–R26b sind aus dem Profil.** Der Reserve-Code bleibt
+  drin, ohne Schalter aus.
+- **Abbruch um 23:47 war kein Absturz:** Windows spielte ein Update der Claude-App ein; das aus der App gestartete
+  Spiel hing als Kindprozess daran. Seitdem: Spiel für Moritz über `explorer.exe` starten (Memory).
+- **Die zwei nicht übersetzbaren Shader** (seit spätestens R21 in jedem Log): `CS_TemporalResolve2_Opaque_
+  FrameStatistics_357e0818` und `CS_TemporalResolve1_Alpha_68979fba`. Sie standen in `VICTORY_WAVE_FOLDED_SKIP`
+  (`play.rs`, „ungefaltet übersetzen“); diese Form wird auf der RTX 2080 SUPER abgelehnt, die Durchgänge fielen weg.
+  **R27b** nimmt sie aus der Liste: sie übersetzen gefaltet und laufen. F2-Zeile „DRAWS SKIPPED“ von ~100 auf 1.
+  Kosten ~2–4 ms. Draußen kein Bildunterschied; **Licht im Haus nicht geprüft** (die Bench-Route geht nicht hinein).
+- **Autobench (Open World, 720p, ~138 s je Lauf), Median-Bildzeit:** R27 Basis 86,3–90,8 (Mittel 88,4, 12 fps);
+  `RT_SKIP_DEAD=0` 88,6/91,6; `=safe` 83,4/89,5; `ADVISOR=0` 90,0/88,1; R27b 91,5–93,8 (Mittel 92,5, 11 fps);
+  `TEXSPK_PASS_MS=16` 88,0/91,0; `MAX_ANISO=4` 86,5/92,1. Referenz R23 in 540p: 84,9. **Kein Schalter bewegt
+  die Bildzeit über das Rauschen (±3 ms) hinaus.** Der Grundstand ist seit R23 nicht langsamer geworden; die
+  97–119 ms aus Moritz' Abend-Sitzungen kamen aus anderen Szenen und aus den Experimenten.
+- K (weiße Wieder-Uploads) streut im Autobench von Lauf zu Lauf um den Faktor 5: für kleine Effekte unbrauchbar.
+
+**Aktuell:** `victory.exe` = R27b (`victory-r27b.exe`), Profil `moritz-start-r27.cmd` (12 DirectStorage-Worker
+auf −1, `MIP_SKIP=1` ab 512 px, sonst Standard). Erster Schritt für Moritz: im Haus mit Ö Screenshots an denselben
+Stellen wie am Abend (Küche, Schlafzimmer, Wohnzimmer) und sagen, ob das Licht ruhiger ist.
 
 ### Stand der Prüfung R24b
 
