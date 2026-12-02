@@ -24,9 +24,8 @@
 > - Gelöschte Refs kommen nie wieder. Moritz hat eine Kopie gemacht, trotzdem nichts davon löschen.
 > - Keine Worktrees, Branches, Exes, Spielstände oder Logs löschen ohne Moritz' ausdrückliches Okay.
 
-> **STAND R27b (2026-12-02, nachts):** Branch `r26`, Worktree `E:\gta625`. Aktuell: Profil
-> `moritz-start-r27.cmd`, Abschnitt 6f. Nachtprotokoll: `E:\gta6\moritz-local16
-achtprotokoll-r27.md`.
+> **STAND R27b (2026-12-02, nachts):** Branch `r26`, Worktree `E:/gta6/r25`. Aktuell: Profil
+> `moritz-start-r27.cmd`, Abschnitt 6f. Nachtprotokoll: `E:/gta6/moritz-local/r16/nachtprotokoll-r27.md`.
 >
 > **STAND R26 (2026-12-01, nachts):** Branch `r26` im Worktree `E:\gta6\r25` (der Ordner heißt weiter r25),
 > zweigt von `r25` ab, nur lokal. Aktuell: Profil `moritz-start-r26.cmd`, Abschnitt 6e. Ungetestet.
@@ -474,8 +473,7 @@ nicht nutzen“). Lokale PRs und Forks sind Projektcode und bleiben Quelle.
 
 ## 6f. Nacht 2026-12-02: R26b gespielt, R27/R27b, Autobench (Moritz schlief, Autobench erlaubt)
 
-Alle Zahlen und der Verlauf: `E:\gta6\moritz-local16
-achtprotokoll-r27.md`. Kurzfassung:
+Alle Zahlen und der Verlauf: `E:/gta6/moritz-local/r16/nachtprotokoll-r27.md`. Kurzfassung:
 
 - **R26b (VRAM-Reserve) war schlechter:** 119 ms im Spiel, Texturen verhungern („no room“ 106 von 122 Proben, weiße
   Pflanzen), nur 410 MB Fenster im VRAM. Mit `CARD_WINDOWS_LATE=1` (R26) lag wieder kein Fenster auf der Karte.
