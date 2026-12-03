@@ -1,3 +1,7 @@
+# Abschluss 2026-12-03: fps-Arbeit beendet, neuer lokaler Fork
+
+Im Einsatz bleibt victory.exe R27b (075d383f...), Profil moritz-start-r27, Shader-Cache am 2026-12-03 07:54 neu vorgeladen. Gemessen: 85,6 bis 92,3 ms Median je Bild (Mittel rund 89,5 ms, 12 fps). R29c (victory-r29c.exe) bringt nichts und ist nicht eingesetzt. Alles liegt jetzt auch im neuen lokalen Fork E:/gta6/VIctory-NVIDIA-M (Zweig main, Commit d276570aa und Nachfolger): Zusammenfassung in docs/moritz/ABSCHLUSS-2026-12-03.md, alle Laeufe in docs/moritz/nachtprotokoll-r27.md, Werkzeuge in tools/moritz. Das urspruengliche Repo E:/gta6/VIctory-NVIDIA bleibt unveraendert.
+
 # Build-Info (Runde 29c, Moritz Victory Fork: Messnacht, KEIN fps-Gewinn, nicht als victory.exe eingesetzt)
 
 Code 89e987370, Branch r26 (Worktree E:/gta6/r25), NUR LOKAL, Build 2026-12-03 04:17 (vor dem Commit gebaut, gleicher Code), Release mit LTO und AVX2 (target-cpu=x86-64-v3). SHA-256 a2c02129e48fe66918e29751b62ed371238a080d298ebe8cf1542b4c9f7141f6. Liegt als E:/gta6/gta6/victory-r29c.exe und E:/gta6/moritz-local/r16/exe/victory-r29c-avx2.exe. victory.exe im Spielordner bleibt R27b (075d383f...).

@@ -1572,3 +1572,15 @@ für Moritz heißt das beim ersten Start mit dem Schalter ~1 Stunde Vorbau.
   meldet daran nichts (nur wie zuvor host.rs über 1 MiB). Nicht dabei: Screenshots, Spiel-Logs, Profile,
   `shader-namen.json`, Exen.
 - Danach: neuer lokaler Fork `E:\gta6\VIctory-NVIDIA-M` als Kopie des lokalen Repos, `main` dort = dieser Stand.
+
+## 12:55 Abgespeichert: Commit d276570aa und neuer lokaler Fork
+
+- Lokaler Commit `d276570aa` auf `r26` (Worktree `E:\gta6\r25`): 141 neue Dateien (`docs/moritz`, `tools/moritz`)
+  und HANDOFF Abschnitt 6j. HANDOFF-Kopien in `E:\gta6` und im Spielordner aktualisiert.
+- **Neuer lokaler Fork `E:\gta6\VIctory-NVIDIA-M`** (auf Moritz' Wort): unabhängige Kopie (`git clone
+  --no-hardlinks`, 439 MB) von `E:\gta6\VIctory-NVIDIA`. Geprüft gegen das Original: alle 36 Zweige gleich (nur
+  `main` zeigt im Fork auf den Abschluss-Commit, im Original bleibt `main` bei `892f58764`), alle 1.199 PR-Refs
+  gleich, 95 Tags, 63 Remote-Refs der anderen Forks, `git fsck` ohne Fehler. Einziger Remote ist `lokal` (das
+  Original auf der Platte), Push ist abgeschaltet.
+- Das Original blieb unverändert: 12 Worktrees, `r25` sauber. Nichts gelöscht, nichts übers Netz.
+- Damit endet dieses Protokoll. Es läuft kein Spiel, kein Build, keine Testkette.
