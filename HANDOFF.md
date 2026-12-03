@@ -662,6 +662,30 @@ Spiel auf diesem Rechner schneller.** `victory.exe` im Spielordner bleibt R27b.
 - **Einschätzung:** 20–30 fps sind mit dem i5-10400F über Code nicht erreichbar; realistisch bleiben Frame
   Generation (Profil `r27fg`), XMP im BIOS (RAM läuft mit 2133 MHz) oder eine CPU mit mehr Kernen.
 
+## 6j. 2026-12-03, Vormittag: Abschluss der fps-Arbeit, neuer lokaler Fork VIctory-NVIDIA-M
+
+**Moritz hat die fps-Arbeit beendet.** Zusammenfassung von allem: `docs/moritz/ABSCHLUSS-2026-12-03.md`. Alle
+Läufe: `docs/moritz/nachtprotokoll-r27.md` (Einträge bis 2026-12-03 mittags).
+
+- Windows-Update mit Neustart um 04:30; alles war um 04:25 committet. Die Basis ist danach unverändert.
+- **Moritz' echtes Spiel:** `victory.exe` R27b (Release) mit vollem Cache: 85,6 bis 92,3 ms Median in elf Läufen
+  (Mittel ~89,5, 12 fps), p95 93 bis 105 ms, längstes Bild 150 bis 166 ms. Die Diagnose-Exen auf einem Cache ohne
+  Pipeline-Buch sind 6 bis 8 % langsamer und unruhiger: nur Release gegen Release mit vollem Cache vergleichen.
+- **Sein Standard-Cache** war durch meine Läufe mit anderen Übersetzer-Kennungen ohne fertige Pipelines; am
+  2026-12-03 07:08 bis 07:54 mit `tools/moritz/r16/vorladen-r27b.ps1` neu vorgeladen. Ein ganzes Vorladen dauert
+  46 bis 50 Minuten (10 Minuten Hilfsprozesse, dann 8.882 Pipelines in die Bibliothek; nicht abbrechen).
+- **R29c-Release mit `VICTORY_OPUS_NATIVE=1`** (eigener Cache `E:/gta6/moritz-local/cache-r29c`, Exe in
+  `E:/gta6/gta6/rel-r29c`) gegen R27b, dreimal im Wechsel: 90,4 gegen 90,8 ms. Kein Unterschied.
+- **Prioritäten + `SETTLE_UNLOCKED` + `ALIAS_DIRECT`** auf R27b-Release: 88,5 gegen 88,0 ms. Kein Unterschied.
+- Ruckler: die Häufung an den 5-Sekunden-Statistikzeilen war ein Trugschluss (dort ist das längste Bild nicht
+  länger). Auswertung je Lauf: `tools/moritz/r16/ruckler.py`.
+- Hintergrundprogramme (FxSound, Windows-Audio, NZXT CAM, iCUE, SteelSeries) brauchen während eines Laufs 0,6 bis
+  0,7 logische Kerne. Empfehlung an Moritz, sie beim Spielen zu schließen; nicht mit und ohne gemessen.
+- **Neuer lokaler Fork `E:/gta6/VIctory-NVIDIA-M`** (auf Moritz' Wort angelegt, nur lokal): Kopie dieses Repos mit
+  allen Zweigen; `main` dort = R29c plus die Unterlagen in `docs/moritz` und die Werkzeuge in `tools/moritz`
+  (Protokolle, Messwerte, Lauf- und Auswerteskripte, Start- und Testskripte aus dem Spielordner). Keine Bilder,
+  keine Logs, nichts aus dem Spiel. Das ursprüngliche Repo `E:/gta6/VIctory-NVIDIA` bleibt unverändert bestehen.
+
 ## 7. Was als Nächstes zu tun ist (Reihenfolge)
 
 **Vorher immer Moritz fragen, ob ein Test laufen darf.**

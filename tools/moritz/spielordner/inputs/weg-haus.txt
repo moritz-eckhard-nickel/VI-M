@@ -1,0 +1,7 @@
+# Weg ab Spawn (bench-nach-prolog): der Spielstand beginnt draussen auf der Veranda des Stelzenhauses, nicht im Haus.
+# Kalibriert 2026-12-01 mit Bildern (cu.ps1): Kamera Richtung Land = 8.700-10.100 draws, Richtung Wasser 4.500-6.000.
+# Der Weg ueber die Treppen bis zur Strasse haengt an Zentimetern (Figur bleibt am Gelaender).
+# Zeile A (moritz-input): Kamera in 300-px-Schritten nach rechts drehen, bis zweimal >= 7000 draws, hoechstens 60 s.
+# (Erst fest +2100 px: R20 Lauf 1 stand danach noch bei 5.916, die Einfuehrungsaufnahme lief wohl noch.)
+# draussen=7000
+0 A 7000 30 60

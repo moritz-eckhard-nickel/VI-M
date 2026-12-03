@@ -1,0 +1,4 @@
+diag-r29x E:\gta6\moritz-local\cache-t3-ohne-buch
+diag-schnell E:\gta6\moritz-local\cache-t3-ohne-buch
+diag E:\gta6\moritz-local\cache-alt-ohne-buch
+rel-r29c E:\gta6\moritz-local\cache-r29c
