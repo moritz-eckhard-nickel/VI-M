@@ -1637,6 +1637,7 @@ fn card_late_windows() {
     let mut unused = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        loose_changing();
         for (key, old, shadow) in made {
             if !map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) {
                 unused.push(shadow);
@@ -7044,6 +7045,9 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        // (Before the look: a thread that remembers a window either holds it by now, and it
+        // stays, or finds this count and asks under the lock.)
+        loose_changing();
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
         let second = crate::tiers::second();
@@ -10780,7 +10784,16 @@ static BUFFERS: std::sync::RwLock<Buffers> = std::sync::RwLock::new(Buffers::new
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // What threads remember of it ([`FOUND`]) is of before.
+    // What threads remember of it ([`FOUND`], [`MISSED`]) is of before, wherever it lies.
+    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    BUFFERS_CHANGED_WHOLE.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// [`buffers`] for a change that says itself where it is ([`buffers_changing_at`]) or changes
+/// no answer (a buffer that is there gets its copy): the threads' memory of other places stays.
+fn buffers_counted() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     map
 }
@@ -10788,13 +10801,52 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// Megabytes of title memory share one count of changes ([`BUFFER_REGIONS`]).
+const REGION_BITS: u32 = 20;
+/// Counts of [`BUFFER_REGIONS`] (megabytes 4 GiB apart share one: only more is forgotten).
+const REGIONS: usize = 4096;
+
+/// How often a title buffer came or went, by megabyte of title memory it lies in. What a
+/// thread remembers of an ask ([`FOUND`], [`MISSED`]) holds while the count of the ask's
+/// megabyte stays: the answer is the innermost buffer that holds the ask, or that none does,
+/// and a buffer that holds the ask lies in the megabyte the ask begins in.
+///
+/// Before (one count for the whole table) every change emptied every thread's memory: with
+/// two to four changes a frame, eight translating threads searched the table under its lock
+/// 44,000 times a frame (open world, 2026-12-02, line "title buffers by address").
+static BUFFER_REGIONS: [AtomicU64; REGIONS] = [const { AtomicU64::new(0) }; REGIONS];
+
+/// Changes of [`BUFFERS`] that do not say where they are: they count for every megabyte.
+static BUFFERS_CHANGED_WHOLE: AtomicU64 = AtomicU64::new(1);
+
+/// What an answer about the title buffer at `address` holds by ([`BUFFER_REGIONS`],
+/// [`BUFFERS_CHANGED_WHOLE`]): as long as this stays, the answer does.
+pub(crate) fn buffers_stamp(address: u64) -> u64 {
+    let whole = BUFFERS_CHANGED_WHOLE.load(Ordering::SeqCst);
+    let here = BUFFER_REGIONS[(address >> REGION_BITS) as usize % REGIONS].load(Ordering::SeqCst);
+    (whole << 40) ^ here
+}
+
+/// A title buffer over `[start, start + len)` is about to come or go (called with the write
+/// lock of [`BUFFERS`] held, before the change).
+fn buffers_changing_at(start: u64, len: u64) {
+    let (first, last) = (start >> REGION_BITS, start.saturating_add(len.max(1) - 1) >> REGION_BITS);
+    if last - first >= REGIONS as u64 {
+        BUFFERS_CHANGED_WHOLE.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    for megabyte in first..=last {
+        BUFFER_REGIONS[megabyte as usize % REGIONS].fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// [`BUFFERS_CHANGED`]: what [`find`] answers holds while it stays.
 pub(crate) fn changes() -> u64 {
     BUFFERS_CHANGED.load(Ordering::SeqCst)
 }
 
-/// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+/// Answers a thread remembers (a power of two: [`found_at`]).
+const FOUND_MOST: usize = 4096;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -10815,12 +10867,46 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    (h >> (64 - FOUND_MOST.trailing_zeros())) as usize % FOUND_MOST
+}
+
+thread_local! {
+    /// The asks [`lookup_buffer`] last answered with "in no title buffer" (address, bytes, the
+    /// count of changes then), by [`found_at`]. An ask outside every buffer is a window's
+    /// (`loose`): it came back draw after draw, each time through the map's lock and, with one
+    /// big buffer registered, past every buffer that begins up to that buffer's size below it
+    /// ([`find_buffer`] walks them all before it can say no). Profile of 2026-12-02, eight
+    /// translating threads in the open world: 9 % of their work in `lookup_buffer`, 5.5 % in
+    /// `find_buffer` alone.
+    static MISSED: std::cell::RefCell<Vec<(u64, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether this thread remembers the ask as outside every title buffer, with nothing changed
+/// since (`VICTORY_QUICK_MISS=0`: nothing is remembered of such asks, as before).
+fn missed(address: u64, len: u64) -> bool {
+    let changed = buffers_stamp(address);
+    MISSED.with(|m| m.borrow().get(found_at(address, len)).is_some_and(|&ask| ask == (address, len, changed)))
+}
+
+/// Remembers that the ask was outside every title buffer while `changed` was the count.
+fn remember_missed(address: u64, len: u64, changed: u64) {
+    MISSED.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.is_empty() {
+            m.resize(FOUND_MOST, (0, 0, 0));
+        }
+        m[found_at(address, len)] = (address, len, changed);
+    });
+}
+
+/// Whether [`MISSED`] is kept (`VICTORY_QUICK_MISS=0`: not).
+fn quick_miss() -> bool {
+    crate::toggled!("VICTORY_QUICK_MISS")
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = buffers_stamp(address);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
@@ -10829,7 +10915,7 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
+    if buffers_stamp(address) != changed {
         return None;
     }
     note_buffer_use(&shadow);
@@ -10853,12 +10939,22 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(resource, start, len);
+    let mut state = buffers_counted();
+    // (Its megabytes, and those of the buffer it takes the place of under the same key.)
+    if let Some(end) = state.map.get(&(start, resource)).map(|e| e.end) {
+        buffers_changing_at(start, end - start);
+    }
+    buffers_changing_at(start, len);
+    state.insert(resource, start, len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(resource, start);
+    let mut state = buffers_counted();
+    if let Some(end) = state.map.get(&(start, resource)).map(|e| e.end) {
+        buffers_changing_at(start, end - start);
+    }
+    state.remove(resource, start);
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -10921,6 +11017,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     // under another key is removed by identity.
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        loose_changing();
         for shadow in &gone {
             let key = (shadow.start, shadow.len);
             if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, shadow)) {
@@ -11138,7 +11235,9 @@ pub(crate) fn expected_root_cbv_scratch_len(address: u64) -> u64 {
 /// Removes a test-created loose window from [`LOOSE`].
 #[cfg(test)]
 pub(crate) fn remove_loose_for_test(start: u64, len: u64) {
-    LOOSE.write().unwrap_or_else(|e| e.into_inner()).remove(&(start, len));
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    loose_changing();
+    map.remove(&(start, len));
 }
 
 /// Exposed window cell size (`4 MiB`) for isolated test address layout.
@@ -11172,9 +11271,17 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     if quick && let Some(shadow) = found(address, len) {
         return BufferHit::Found(Some(shadow));
     }
+    let quick_miss = quick && quick_miss();
+    // (The count is the one a search under the lock would have met: a change takes the lock
+    // first and counts before it changes anything, so an ask answered here is one answered
+    // just before that change.)
+    if quick_miss && missed(address, len) {
+        return BufferHit::Miss;
+    }
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
     };
+    SEARCHED.fetch_add(1, Ordering::Relaxed);
     {
         let state = buffers_read();
         match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
@@ -11183,17 +11290,22 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 note_buffer_use(shadow);
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, buffers_stamp(address), shadow);
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }
             Some(_) => {}
             None => {
+                if quick_miss {
+                    // (Nobody changes the map while this lock is held.)
+                    remember_missed(address, len, buffers_stamp(address));
+                }
                 return BufferHit::Miss;
             }
         }
     }
-    let mut state = buffers();
+    // (A buffer that is there gets its copy: no ask is answered otherwise for it.)
+    let mut state = buffers_counted();
     let Some(key) = find_buffer(&state.map, state.max_size(), address, end) else {
         return BufferHit::Miss;
     };
@@ -11726,6 +11838,60 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// How often [`LOOSE`] was taken to put a window in or take one out. Counted under its write
+/// lock, before the look that decides what goes: what threads remember of it
+/// ([`WINDOWS_FOUND`]) is of before.
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// [`LOOSE`] is about to change (called with its write lock held).
+fn loose_changing() {
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// What an answer about a window of title memory holds by ([`LOOSE_CHANGED`]).
+pub(crate) fn windows_stamp() -> u64 {
+    LOOSE_CHANGED.load(Ordering::SeqCst)
+}
+
+thread_local! {
+    /// The windows [`grown`] last gave this thread, by a hash of the ask (address, where it
+    /// reads to), with the count of changes then: the same windows are asked for draw after
+    /// draw from every translating thread, each time through the table's lock and its tree
+    /// (as [`FOUND`] for title buffers).
+    static WINDOWS_FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`WINDOWS_FOUND`] is kept (`VICTORY_QUICK_WINDOW=0`: not).
+fn quick_window() -> bool {
+    crate::toggled!("VICTORY_QUICK_WINDOW")
+}
+
+/// What this thread remembers of an ask of [`grown`], if no window came or went since.
+fn window_found(address: u64, reach: u64) -> Option<Arc<Shadow>> {
+    let changed = LOOSE_CHANGED.load(Ordering::SeqCst);
+    let shadow = WINDOWS_FOUND.with(|f| {
+        let f = f.borrow();
+        let (a, r, at, shadow) = f.get(found_at(address, reach))?;
+        ((*a, *r, *at) == (address, reach, changed)).then(|| shadow.upgrade()).flatten()
+    })?;
+    // Whoever takes the table to let a window go that nobody holds counts first: it finds
+    // this one held now, or this thread finds the count changed and does not hand it out
+    // (as [`found`]).
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (LOOSE_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+}
+
+/// Remembers a window given for an ask while `changed` was the count.
+fn remember_window(address: u64, reach: u64, changed: u64, shadow: &Arc<Shadow>) {
+    WINDOWS_FOUND.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.is_empty() {
+            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+        }
+        f[found_at(address, reach)] = (address, reach, changed, Arc::downgrade(shadow));
+    });
+}
+
 /// A window the pass over the heap brought up to date for slots that shaders
 /// pick by index (`draw.rs`, `heap_buffer_pass`) counts as asked for in this
 /// frame, as one a draw names does ([`loose`]'s note). The pass keeps the
@@ -11786,6 +11952,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    loose_changing();
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
@@ -11969,15 +12136,28 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     // made on the first would show a window nothing brings up to date (it
     // was not taken over). One window per cell, changed only by a takeover;
     // memory at a cell's line may be in two windows.
-    if let Some(shadow) = holding_in(&LOOSE.read().unwrap_or_else(|e| e.into_inner()), cell, address, reach) {
+    let quick = quick_window();
+    if quick && let Some(shadow) = window_found(address, reach) {
         note(&shadow);
         return Some(shadow);
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = holding_in(&map, cell, address, reach) {
+            if quick {
+                // (No window comes or goes while this lock is held.)
+                remember_window(address, reach, LOOSE_CHANGED.load(Ordering::SeqCst), &shadow);
+            }
+            note(&shadow);
+            return Some(shadow);
+        }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(shadow) = holding_in(&map, cell, address, reach) {
         note(&shadow);
         return Some(shadow);
     }
+    loose_changing();
     // The cell's window now (one at most begins in a cell), which the new
     // one takes in.
     let now = map.range((cell, 0)..(cell + WINDOW, 0)).next().map(|(&key, shadow)| (key, shadow.clone()));
@@ -12488,6 +12668,28 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// Asks about title buffers no thread remembered the answer of ([`FOUND`], [`MISSED`]): searched
+/// in [`BUFFERS`] under its lock. Since the last frame line.
+static SEARCHED: AtomicU64 = AtomicU64::new(0);
+
+/// With the frame line: how often the table of title buffers was searched under its lock and
+/// how often it changed (each change forgets what the threads remember), per frame over
+/// `frames`.
+pub(crate) fn lookup_line(frames: f64) {
+    static CHANGES_BEFORE: AtomicU64 = AtomicU64::new(0);
+    let searched = SEARCHED.swap(0, Ordering::Relaxed);
+    let changes = BUFFERS_CHANGED.load(Ordering::Relaxed);
+    let changed = changes.saturating_sub(CHANGES_BEFORE.swap(changes, Ordering::Relaxed));
+    if searched == 0 && changed == 0 {
+        return;
+    }
+    tracing::info!(
+        "title buffers by address: {:.0} asks a frame searched under the table's lock (the rest answered by what the asking          thread remembered, VICTORY_QUICK_FIND and VICTORY_QUICK_MISS), {:.1} changes of the table a frame",
+        searched as f64 / frames,
+        changed as f64 / frames,
+    );
+}
+
 /// With the frame line: the buffer views that got a copy of their own
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept/pooled now.
 /// Nothing while there are none.
@@ -12752,9 +12954,9 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in,
-        longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
-        window_of,
+        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, find, grid, grow, grow_reach, grown_extent, holder,
+        holding_in, longest_tail, named_window, overlap, reach_of, remove_loose_for_test, resolve_card_limits, tail_of,
+        trim, unsized_window, window_found, window_of,
     };
     use std::collections::BTreeMap;
     use std::sync::{Arc, Weak};
@@ -12775,6 +12977,30 @@ mod window_tests {
         assert_eq!(grown_extent(cell + 0x30_0000, cell + WINDOW, now), (cell + 0x4_0000, cell + WINDOW));
         // An ask that runs into the next cell keeps going past it.
         assert_eq!(grown_extent(cell + 0x3f_0000, cell + WINDOW + 0x100, None), (cell + 0x3c_0000, cell + WINDOW + GROW_STEP));
+    }
+
+    /// What a thread remembers of a window it was given ([`WINDOWS_FOUND`]) holds until a
+    /// window comes or goes, and not past that.
+    #[test]
+    fn a_window_given_is_remembered_until_a_window_comes_or_goes() {
+        if !grow() || crate::host::host().is_none() {
+            return;
+        }
+        let (address, len) = (0xd_3300_1000u64, 0x100u64);
+        let Some(first) = find(address, len) else { return };
+        assert!(first.start <= address && first.start + first.len >= address + len);
+        // (Other tests make windows meanwhile, which forgets what is remembered: asked again
+        // until the ask and the look meet no change between them.)
+        let remembered = (0..1000).any(|_| {
+            find(address, len).is_some_and(|s| Arc::ptr_eq(&s, &first))
+                && window_found(address, address + len).is_some_and(|s| Arc::ptr_eq(&s, &first))
+        });
+        assert!(remembered);
+        // Another ask in the same window is not the one remembered.
+        assert!(window_found(address + 0x10, address + len).is_none());
+        // The window goes: nothing is handed out from memory any more.
+        remove_loose_for_test(first.start, first.len);
+        assert!(window_found(address, address + len).is_none());
     }
 
     /// Only the window that begins in the ask's cell is given, even when one
@@ -13916,6 +14142,39 @@ mod buffer_lookup_tests {
             unregister(outer_id + 1 + i, base + (i as u64) * 256);
         }
         assert_eq!(slot::<extern "system" fn(This) -> u32>(outer_res, 0x10)(outer_res), 0);
+    }
+
+    #[test]
+    fn an_ask_outside_every_buffer_is_remembered_until_the_buffers_change() {
+        // (A megabyte no other test's buffers lie in: they share a count with those 4 GiB apart.)
+        let base = 0x7c00_0000_0000_u64 + (0x123 << 20);
+        let (ask, len) = (base + 0x100, 64);
+        // (Other tests take the table whole meanwhile, which forgets what was remembered: asked
+        // again until the two lines meet no change between them.)
+        let remembered = |ask: u64, len: u64| (0..1000).any(|_| matches!(lookup_buffer(ask, len), BufferHit::Miss) && missed(ask, len));
+        assert!(remembered(ask, len));
+        // Another ask at the same place is not the one remembered.
+        assert!(!missed(ask, len + 1));
+        // A buffer that comes and goes megabytes away leaves it remembered.
+        let kept = (0..1000).any(|_| {
+            let before = remembered(ask, len);
+            register(0x7c00_0002, base + (64 << 20), 0x1000);
+            let still = missed(ask, len);
+            unregister(0x7c00_0002, base + (64 << 20));
+            before && still && missed(ask, len)
+        });
+        assert!(kept);
+        // A buffer comes over it: what was remembered is of before.
+        register(0x7c00_0001, base, 0x1000);
+        assert!(!missed(ask, len));
+        {
+            let state = buffers_read();
+            assert_eq!(find_buffer(&state.map, state.max_size(), ask, ask + len), Some((base, 0x7c00_0001)));
+        }
+        // It goes again: outside every buffer once more, and remembered anew.
+        unregister(0x7c00_0001, base);
+        assert!(!missed(ask, len));
+        assert!(remembered(ask, len));
     }
 
     #[test]

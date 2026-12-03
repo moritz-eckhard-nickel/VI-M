@@ -995,6 +995,17 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::heap_hooks::line(frames);
+    let [made, copied, recordings, carried] = [0, 1, 2, 3].map(|i| host::LIST_VIEW_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if recordings > 0 {
+        tracing::info!(
+            "views made once for a recording (VICTORY_LIST_VIEWS) per frame: {:.0} made in {:.0} recordings, {:.0} descriptors copied from them; \
+             {:.0} taken over from the recording before (VICTORY_LIST_VIEWS_KEEP)",
+            made as f64 / frames,
+            recordings as f64 / frames,
+            copied as f64 / frames,
+            carried as f64 / frames
+        );
+    }
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -2639,6 +2650,13 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// Whether the record at `handle` is a constant buffer view's held whole in its words
+/// ([`CONSTANT`]: all but those of a size the words cannot say); `None`: no view's record.
+/// Read from the words alone, with no table and no lock.
+pub(crate) fn record_is_constant(handle: u64) -> Option<bool> {
+    record_at(handle).map(|words| words[2] >> KIND_SHIFT == CONSTANT)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

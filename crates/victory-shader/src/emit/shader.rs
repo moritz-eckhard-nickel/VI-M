@@ -214,6 +214,14 @@ pub const USER_PIXEL_MASK: u32 = 0x108;
 /// between the 606,783 that do and the null slot read whatever table another
 /// draw had there, a texture's view read as a buffer's among them.
 pub const USER_TITLE_VIEWS: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets at every bind of a program
+/// translated with [`table_cbv_split`] that reads a constant buffer through the descriptor
+/// table of root parameter `slot`: how many heap slots the table's constant buffer views lie
+/// past the table's own slots (a wrapping difference; 0: they are where the table is, as
+/// without the switch). The program adds it to the heap index of every constant buffer it
+/// reads through that table, and to nothing else: its textures and buffer views it reads at
+/// the table's own slots, which the host keeps up to date without making them afresh.
+pub const USER_TABLE_CBV: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -375,6 +383,35 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+thread_local! {
+    /// [`table_cbv_split`] for the translations of one test.
+    #[cfg(test)]
+    pub(crate) static TABLE_CBV_SPLIT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_TABLE_CBV_SPLIT=1` (off by default): a program reads the constant buffers of a
+/// descriptor table at a place of their own ([`USER_TABLE_CBV`]) and everything else of the
+/// table at the title's slots.
+///
+/// Why: the host wants a constant buffer view 256-byte aligned and the console 16, so a
+/// constant buffer's bytes are copied for the draw and its view made anew, and with it the
+/// whole table was made anew in dynamic slots, every entry up to the last the program names:
+/// some 18,700 tables a frame in the open world, each slot found, copied and brought up to
+/// date again (60 % of the time of the threads that translate the title's lists, 2026-12-02).
+/// The other entries do not change with the constants; read at the title's slots they go the
+/// way of a table without constants, which leaves an entry alone that nothing changed.
+///
+/// Not with [`constants_raw`] (its constant buffers are read through raw twins of their
+/// slots). Part of the translation: the shader cache keys on the switch.
+pub fn table_cbv_split() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_CBV_SPLIT_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_CBV_SPLIT").is_ok_and(|v| v.trim() == "1")) && !constants_raw()
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).

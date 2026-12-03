@@ -149,6 +149,7 @@ pub use shader::{
     SLOT_VIEW_REACH, VIEW_REACH_ENTRIES, view_reach_entry, view_reach_on,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_PRIVATE, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_UNORDERED, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     USER_TITLE_VIEWS, constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_TABLE_CBV, table_cbv_split,
 };
 
 /// The loop limit without an override: 2^20.

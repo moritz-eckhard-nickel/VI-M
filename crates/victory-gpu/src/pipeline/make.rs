@@ -296,9 +296,37 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// `VICTORY_LEAVE_OUT_NAMES=<text>[,..]` (off by default): the pipelines left out by what
+/// their programs are called. A pipeline is left out when the container of one of its
+/// shaders, of any stage, holds one of these texts (three bytes or more, as the title wrote
+/// the program's name: `Shadow`, `CS_ScreenProbes`).
+///
+/// For frame rate at the picture's cost (Moritz's fork, 2026-12-02: the frame follows the
+/// processor's work a frame, and every draw left out is work of the translating threads, the
+/// submitting thread and the card not done). What a pass left out would have written stays
+/// as it was: no shadows, stale or black light, missing effects.
+fn leave_out_names() -> &'static [Vec<u8>] {
+    static NAMES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let names: Vec<Vec<u8>> = std::env::var("VICTORY_LEAVE_OUT_NAMES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|n| n.trim().as_bytes().to_vec())
+            .filter(|n| n.len() >= 3)
+            .collect();
+        if !names.is_empty() {
+            tracing::info!(names = names.len(), "pipelines are left out by their programs' names (VICTORY_LEAVE_OUT_NAMES)");
+        }
+        names
+    })
+}
+
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    if shaders.iter().any(|s| leave_out_names().iter().any(|name| s.container.windows(name.len()).any(|w| w == name.as_slice()))) {
+        return Some("named in VICTORY_LEAVE_OUT_NAMES, left out");
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");

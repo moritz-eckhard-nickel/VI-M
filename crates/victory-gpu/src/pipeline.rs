@@ -297,7 +297,15 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         // Another stage's table store could name the same descriptor.
         write_unknown = true;
     }
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &used_written, write_unknown);
+    let mut tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &used_written, write_unknown);
+    // The tables whose constant buffers the translation reads at a place of their own
+    // (`VICTORY_TABLE_CBV_SPLIT`): those it has the host's dword for.
+    tables.split_at(
+        host.user_data
+            .iter()
+            .filter(|u| u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_TABLE_CBV) && u.slot < 64)
+            .fold(0, |slots, u| slots | 1u64 << u.slot),
+    );
     crate::hwrt::note_program(container, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
         && victory_shader::emit::mesh_link_enabled()

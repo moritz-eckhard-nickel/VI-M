@@ -63,6 +63,102 @@ pub(crate) struct TablePlan {
     // Direct entries can interleave slots. Preserve their declaration order
     // when recording resource reads, writes, and transitions.
     direct: Vec<(usize, usize)>,
+    /// The root slots (a bit each) whose table the translated program reads in two places
+    /// ([`TablePlan::split_at`]).
+    split: u64,
+}
+
+/// In what [`State::tables`] returns: the table of this root slot is read in two places, and
+/// the offset beside it is where its constant buffers are, not the table's
+/// ([`State::split_constants`]).
+const SPLIT_MADE: u8 = 0x80;
+
+/// In a key of [`State::fresh_tables`]: the run holds a table's constant buffers only.
+const SPLIT_KEY: u32 = 1 << 31;
+
+/// In a key of [`State::fresh_tables`]: the run holds a table without its constant buffers
+/// (null views where they are), and the key says what the table holds and not where it is.
+///
+/// For a table that reaches past the host's slots (`VICTORY_TABLE_CBV_SPLIT=1`): the title
+/// writes such a table anew for every draw at a new place, some 10,000 a frame in the open
+/// world (2026-12-02), each made whole in dynamic slots though one draw after another has
+/// the same textures and buffers in it and only other constants. Its constant buffers are
+/// made for the draw ([`State::split_constants`]), the rest once in a list for all its draws
+/// whose tables hold the same records there.
+const REST_KEY: u32 = 1 << 30;
+
+/// `VICTORY_TABLE_CBV_SPLIT_PAST=1` (off by default): with `VICTORY_TABLE_CBV_SPLIT=1`, tables
+/// past the host's slots are made as two runs ([`REST_KEY`]) and not whole.
+///
+/// Off, as it was slower (2026-12-02, open world, the same diagnostics exe without LTO): of
+/// some 12,500 such tables a frame with something besides constant buffers, a third had
+/// their rest found made (4,100 to 4,900; 8,300 to 9,200 were made), the dynamic runs asked
+/// for went from 26,000 to 36,000 a frame and the list calls from 552 to 688 ms a frame.
+/// The tables the title writes for each draw mostly differ in their views too.
+fn split_past() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_CBV_SPLIT_PAST").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// For the frame line, since the last one: tables read in two places whose constant buffers
+/// were made, and found made already in their list; tables with constant buffers made whole;
+/// tables made as two runs ([`REST_KEY`]) whose rest was made, found made in their list, and
+/// taken from another list.
+static SPLIT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `VICTORY_TABLE_CBV_SPLIT_FORCE` (a test switch, off by default; the picture may break):
+/// tables are read in two places (`VICTORY_TABLE_CBV_SPLIT=1`) though [`State::split_refused`]
+/// would have them made whole. 1: whatever the table's records hold where the program's list
+/// names a constant buffer or something else; 2: also tables the program picks entries from by
+/// an index. What cannot be forced stays refused (no word in the program, past the host's
+/// slots, a constant buffer inside a descriptor, the heap).
+fn split_forced() -> u32 {
+    static FORCED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        std::env::var("VICTORY_TABLE_CBV_SPLIT_FORCE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// For the frame line, since the last one: the tables with constant buffers made whole though
+/// `VICTORY_TABLE_CBV_SPLIT` is on, by why ([`State::split_refused`], the `NO_*` there).
+static SPLIT_WHY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// With the frame line: how the tables that hold constant buffers were made, per frame over
+/// `frames` (`VICTORY_TABLE_CBV_SPLIT`). Nothing while none is read in two places.
+pub(crate) fn split_line(frames: f64) {
+    let [made, found, whole, rest_made, rest_found, rest_shared] = [0, 1, 2, 3, 4, 5].map(|i| SPLIT_STATS[i].swap(0, Ordering::Relaxed));
+    let why: [f64; 9] = std::array::from_fn(|i| SPLIT_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if made + found + whole + rest_made + rest_found + rest_shared == 0 {
+        return;
+    }
+    tracing::info!(
+        "tables past the host's slots made as two runs per frame (VICTORY_TABLE_CBV_SPLIT_PAST): of their part without constant buffers {:.0} made, {:.0} found made in their list by what it holds, {:.0} taken from another list",
+        rest_made as f64 / frames,
+        rest_found as f64 / frames,
+        rest_shared as f64 / frames
+    );
+    tracing::info!(
+        "tables with constant buffers per frame (VICTORY_TABLE_CBV_SPLIT=1): {:.0} read in two places, their constant buffers made \
+         afresh ({:.0} more found made in their list), the rest read at the title's slots; {:.0} made whole in dynamic slots as before: \
+         {:.0} the program has no word for the table, {:.0} past the host's slots, {:.0} a constant buffer inside a descriptor, {:.0} \
+         entries picked by an index, {:.0} the heap or the table's length, {:.0} a constant buffer named that is none in the table, \
+         {:.0} another entry named that is a constant buffer in the table, {:.0} no table bound, {:.0} past the host's slots with nothing but constant buffers named",
+        made as f64 / frames,
+        found as f64 / frames,
+        whole as f64 / frames,
+        why[0],
+        why[1],
+        why[2],
+        why[3],
+        why[4],
+        why[5],
+        why[6],
+        why[7],
+        why[8]
+    );
 }
 
 struct TableGroup {
@@ -76,9 +172,21 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    /// The descriptor numbers of its constant buffers, in order; empty if one of them does not
+    /// begin a descriptor (such a table is never read in two places).
+    cbvs: Vec<u32>,
 }
 
 impl TablePlan {
+    /// The translated program reads the constant buffers of the tables of these root slots (a
+    /// bit each) past the table's own slots, by the host's dword
+    /// `victory_shader::emit::USER_TABLE_CBV` of the slot, and everything else at them: the
+    /// slots it has such a dword for. For any other table, and for a draw at which such a
+    /// table cannot be read so ([`State::split_refused`]), the dword is 0 and the table is made whole.
+    pub(crate) fn split_at(&mut self, slots: u64) {
+        self.split = slots;
+    }
+
     pub(crate) fn new(
         used: &[UsedResource],
         indexed: &[RootIndexedView],
@@ -103,6 +211,7 @@ impl TablePlan {
                 written: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                cbvs: Vec::new(),
             })
             .collect();
         let mut direct = Vec::new();
@@ -128,8 +237,14 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            let constants = || group.entries.iter().filter(|u| u.kind == ResourceType::Cbv);
+            if constants().all(|u| u.table_offset_dwords.is_multiple_of(8)) {
+                group.cbvs = constants().map(|u| u.table_offset_dwords / 8).collect();
+                group.cbvs.sort_unstable();
+                group.cbvs.dedup();
+            }
         }
-        Self { groups, direct }
+        Self { groups, direct, split: 0 }
     }
 }
 
@@ -232,11 +347,25 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
-    /// Entries of tables not made afresh that the list of this epoch
-    /// ([`HostList::epoch`]) brought up to date, and whether that read the
-    /// tested depth target ([`table_same`]).
-    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    /// Entries of tables not made afresh that a list brought up to date: the list's epoch
+    /// ([`HostList::epoch`]) it did so at, the entry, and whether that read the tested depth
+    /// target ([`table_same`]). One place for each entry, by its handle ([`same_place`]): an
+    /// entry of another epoch or another entry there is as none.
+    ///
+    /// (It was a list of up to 256 entries searched from its start for each of some 140,000
+    /// entries a frame, and cleared at each new epoch: 120 ms a frame on all recording threads
+    /// in the open world, the largest single part of binding tables, 2026-12-02.)
+    static SAME_ENTRIES: std::cell::RefCell<Vec<Option<(u64, SameEntry, bool)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The places of [`SAME_ENTRIES`] (a power of two).
+const SAME_PLACES: usize = 1024;
+
+/// The place of [`SAME_ENTRIES`] for the entry at `handle` (descriptor slots are 32 bytes).
+fn same_place(handle: u64) -> usize {
+    let slot = (handle >> 5) as usize;
+    (slot ^ (slot >> 10)) & (SAME_PLACES - 1)
 }
 
 /// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
@@ -3178,6 +3307,25 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
+                        if kind == victory_shader::emit::USER_TABLE_CBV {
+                            // How many slots past the table its constant buffers are: of a table
+                            // read in two places, from the title's slots to the run made for
+                            // them; 0 for a table made whole (the program's word for it is the
+                            // made table's, below) and for one with nothing made.
+                            values[u.index as usize] = match made.iter().find(|m| m.0 == u.slot | SPLIT_MADE) {
+                                Some(&(_, constants)) => {
+                                    // (From where the program is told the table is: the run
+                                    // made for its rest, if it was made as two runs.)
+                                    let title = made
+                                        .iter()
+                                        .find(|m| m.0 == u.slot)
+                                        .map_or_else(|| self.user_value(compute, u.slot, RootType::Table, 0), |m| m.1);
+                                    ((i64::from(constants) - i64::from(title)) / 32) as i32 as u32
+                                }
+                                None => 0,
+                            };
+                            continue;
+                        }
                         if (USER_VIEW_ADDRESS..=USER_VIEW_ADDRESS + 1).contains(&kind) {
                             // A shader can take a view's address without reading the page directory.
                             let addresses = view_addresses.get_or_insert_with(|| {
@@ -6231,12 +6379,9 @@ impl State {
         });
         if let Some(key) = &key {
             let epoch = list.epoch();
-            let known = SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                if *at != epoch {
-                    *at = epoch;
-                    seen.clear();
-                }
-                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+            let known = SAME_ENTRIES.with_borrow(|seen| match seen.get(same_place(key.0)) {
+                Some(Some((at, known, depth))) if *at == epoch && known == key => Some(*depth),
+                _ => None,
             });
             if let Some(depth) = known {
                 if depth {
@@ -6290,19 +6435,192 @@ impl State {
                 // (The epoch as it is now: what this entry changed itself it
                 // need not do again.)
                 let epoch = list.epoch();
-                SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                    if *at != epoch {
-                        *at = epoch;
-                        seen.clear();
+                SAME_ENTRIES.with_borrow_mut(|seen| {
+                    if seen.is_empty() {
+                        seen.resize(SAME_PLACES, None);
                     }
-                    if seen.len() < 256 {
-                        seen.push((key, depth));
-                    }
+                    seen[same_place(key.0)] = Some((epoch, key, depth));
                 });
             }
         } else if key.is_some() {
             TESTED_DEPTH.set(depth_before);
         }
+    }
+
+    /// Whether the table of `group`, which the translated program reads in two places
+    /// ([`TablePlan::split_at`]), can be read so at this draw: its constant buffers at a run
+    /// of dynamic slots made for them ([`Self::split_constants`]) and everything else at the
+    /// title's slots, brought up to date entry by entry as a table without constants is.
+    ///
+    /// Only if the table is as the program's list of what it reads says: every entry the list
+    /// names a constant buffer holds a constant buffer view, and no other entry it names does
+    /// (the console's descriptors are untyped: a program may read a constant buffer's bytes
+    /// through a buffer load, which the table made whole serves by the raw twin of the
+    /// constant's slot, and the title's slot cannot). And not a table the program picks
+    /// entries from by an index it computes. Anything else is made whole, as before.
+    ///
+    /// `None`: it can. Otherwise why not, an index of [`SPLIT_WHY`]. A table that reaches past
+    /// the host's slots can be read at no slot of the title's: one that can be read in two
+    /// places is made as two runs there ([`REST_KEY`]), and index 1 counts the ones that are
+    /// not (`VICTORY_TABLE_CBV_SPLIT_PAST=0`).
+    fn split_refused(&self, plan: &TablePlan, group: &TableGroup, compute: bool) -> Option<usize> {
+        const NO_WORD: usize = 0;
+        const NO_INSIDE: usize = 2;
+        const NO_INDEXED: usize = 3;
+        const NO_HEAP: usize = 4;
+        const NO_CONSTANT: usize = 5;
+        const NO_OTHER: usize = 6;
+        const NO_TABLE: usize = 7;
+        if group.slot >= 64 || plan.split & (1u64 << group.slot) == 0 {
+            return Some(NO_WORD);
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return Some(NO_TABLE);
+        };
+        let Some(&last) = group.cbvs.last() else {
+            return Some(NO_INSIDE);
+        };
+        let forced = split_forced();
+        if !group.indexed.is_empty() && forced < 2 {
+            return Some(NO_INDEXED);
+        }
+        let Some(heap) = self.heap_of(table) else {
+            return Some(NO_HEAP);
+        };
+        if heap.samplers()
+            || (table - heap.start) % 32 != 0
+            || heap.host().is_none()
+            || last >= crate::descriptor::host::DYNAMIC
+            || heap.index(table + u64::from(last) * 32).is_none()
+        {
+            return Some(NO_HEAP);
+        }
+        for u in &group.entries {
+            let constant = crate::descriptor::record_is_constant(table + u64::from(u.table_offset_dwords) * 4) == Some(true);
+            if constant != (u.kind == ResourceType::Cbv) && forced == 0 {
+                return Some(if constant { NO_OTHER } else { NO_CONSTANT });
+            }
+        }
+        None
+    }
+
+    /// Says in the log the first tables of each kind of refusal ([`Self::split_refused`]), one
+    /// per program and root slot, with what the program's list names and what the table holds
+    /// there: for finding out why tables are still made whole. One refusal in 64 is looked at.
+    fn split_refusal_said(&self, plan: &TablePlan, group: &TableGroup, compute: bool, why: usize) {
+        const EACH: u64 = 24;
+        static SAID: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+        static PROGRAMS: std::sync::Mutex<Vec<(usize, u8)>> = std::sync::Mutex::new(Vec::new());
+        thread_local! {
+            static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let seen = SEEN.get().wrapping_add(1);
+        SEEN.set(seen);
+        if !seen.is_multiple_of(64) || SAID[why].load(Ordering::Relaxed) >= EACH {
+            return;
+        }
+        let program = (std::ptr::from_ref(plan) as usize, group.slot);
+        {
+            let mut programs = PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if programs.contains(&program) {
+                return;
+            }
+            programs.push(program);
+        }
+        SAID[why].fetch_add(1, Ordering::Relaxed);
+        let table = match self.roots_ref(compute).get(usize::from(group.slot)) {
+            Some(&Root::Table(table)) => table,
+            _ => 0,
+        };
+        let entries: Vec<String> = group
+            .entries
+            .iter()
+            .map(|u| {
+                let holds = match (table != 0).then(|| crate::descriptor::record_is_constant(table + u64::from(u.table_offset_dwords) * 4)) {
+                    Some(Some(true)) => "constant",
+                    Some(Some(false)) => "view",
+                    _ => "nothing known",
+                };
+                format!("{:?} at dword {} holds {holds}", u.kind, u.table_offset_dwords)
+            })
+            .collect();
+        tracing::info!(
+            why,
+            slot = group.slot,
+            compute,
+            words = plan.split,
+            constants = ?group.cbvs,
+            indexed = group.indexed.len(),
+            entries = ?entries,
+            "a table with constant buffers made whole (VICTORY_TABLE_CBV_SPLIT=1), the first seen of its program"
+        );
+    }
+
+    /// The constant buffers of a table read in two places ([`Self::split_refused`]): a run of dynamic
+    /// slots as long as the table is up to its last constant buffer, with each constant buffer
+    /// at its own place in it (its bytes copied to upload memory when the list is submitted,
+    /// as in a table made whole) and a null view everywhere else. The run's first slot; `None`
+    /// when there are no free slots.
+    ///
+    /// Within a list the same constant buffers at the same table are made once, whatever the
+    /// table's other entries hold meanwhile: those are not in the run.
+    fn split_constants(&mut self, list: &HostList, group: &TableGroup, compute: bool) -> Option<u32> {
+        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(group.slot))? else {
+            return None;
+        };
+        let heap = self.heap_of(table)?;
+        let host = heap.host()?;
+        let n = group.cbvs.last()? + 1;
+        let key = {
+            let mut h = RecordHash::default();
+            for &k in &group.cbvs {
+                let at = table + u64::from(k) * 32;
+                // SAFETY: a descriptor slot in title memory.
+                h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+            }
+            (table, n | SPLIT_KEY, h.0)
+        };
+        if let Some(known) = self.fresh_tables.get(&key) {
+            SPLIT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            return Some(known.first);
+        }
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let first = host.dynamic(n).or_else(|| unparked_room(heap_key, host, n)).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(n)
+        })?;
+        self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+        // The title's own slots of these constant buffers are a table's, as in a table made
+        // whole: not the heap pass's to make.
+        let title_first = heap.index(table).filter(|title| title + n <= host.count());
+        let mut constants = group.cbvs.iter().copied().peekable();
+        for k in 0..n {
+            let index = first + k;
+            if constants.next_if_eq(&k).is_none() {
+                // Nothing reads it; not left showing what the slot's last user put there.
+                host.make_null(index);
+                continue;
+            }
+            if let Some(title) = title_first {
+                host.slot_tabled(title + k);
+            }
+            match crate::descriptor::view(table + u64::from(k) * 32) {
+                Some(View::Constant(address, size)) => {
+                    if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+                        host.constant_at(index, &buffer, gpu, size);
+                        continue;
+                    }
+                    match list.constants_held(address as *const u8, u64::from(size), (heap_key, index)) {
+                        Some((buffer, gpu)) => host.constant_at(index, &buffer, gpu, size),
+                        None => host.make_null(index),
+                    }
+                }
+                _ => host.make_null(index),
+            }
+        }
+        self.dynamic.push((heap_key, host.id(), first, n));
+        SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+        Some(first)
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -6325,19 +6643,45 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let mut fresh = [0u64; 4];
+        // The tables read in two places at this draw (root slots, a bit each).
+        let mut split = 0u64;
+        // Of the tables made in dynamic slots, those made as two runs ([`REST_KEY`]).
+        let mut rest = 0u64;
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
-            if needs_snapshot {
+            // Past the host's slots: only a table made whole can be read at all.
+            let past = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
+                    heap.host()
+                        .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                }),
+                _ => false,
+            };
+            let refused = group.has_cbv.then(|| self.split_refused(plan, group, compute));
+            if refused == Some(None) && !past {
+                split |= 1u64 << slot;
+            } else if refused == Some(None) && split_past() && group.entries.iter().any(|u| u.kind != ResourceType::Cbv) {
+                // Past the host's slots nothing can be read where the title put it: both
+                // parts are made, the constant buffers for the draw and the rest once for
+                // every draw of the list whose table holds the same records there.
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                rest |= 1u64 << slot;
+            } else if group.has_cbv || past {
+                fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                if let Some(refused) = refused
+                    && victory_shader::emit::table_cbv_split()
+                {
+                    // (Past the host's slots and nothing but constant buffers named: one
+                    // run made for the draw either way.)
+                    const NO_PAST: usize = 1;
+                    const NO_REST: usize = 8;
+                    let only_constants = group.entries.iter().all(|u| u.kind == ResourceType::Cbv);
+                    let why = refused.unwrap_or(if only_constants && split_past() { NO_REST } else { NO_PAST });
+                    SPLIT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    SPLIT_WHY[why].fetch_add(1, Ordering::Relaxed);
+                    self.split_refusal_said(plan, group, compute, why);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -6346,7 +6690,10 @@ impl State {
             let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
-                if !selected_slot(&fresh, group.slot) {
+                // (Of a table read in two places the constant buffers are made below; the
+                // rest is read at the title's slots, as a table without constants is.)
+                let constant = group.slot < 64 && split & (1u64 << group.slot) != 0 && group.entries[e].kind == ResourceType::Cbv;
+                if !selected_slot(&fresh, group.slot) && !constant {
                     BINDING_WRITES.set(group.written[e]);
                     self.table_entry(list, &group.entries[e], compute, &mut flusher);
                 }
@@ -6357,6 +6704,17 @@ impl State {
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
+            if slot < 64 && split & (1u64 << slot) != 0 {
+                // No room for its constant buffers: the draw is dropped, as one whose table
+                // found no slots is.
+                match self.split_constants(list, group, compute) {
+                    Some(first) => made.push((slot | SPLIT_MADE, first * 32)),
+                    None => made.push((slot, u32::MAX)),
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::stage("tables.split", &mut mark);
+                continue;
+            }
             if !selected_slot(&fresh, slot) {
                 continue;
             }
@@ -6373,6 +6731,27 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
+            // A table made as two runs: its constant buffers first (as of a table read in
+            // two places), then below everything else, with a null view where they are.
+            let rest_only = slot < 64 && rest & (1u64 << slot) != 0;
+            let constants_run = if rest_only {
+                let Some(constants) = self.split_constants(list, group, compute) else {
+                    made.push((slot, u32::MAX));
+                    continue;
+                };
+                Some(constants)
+            } else {
+                None
+            };
+            // The made table for the program: where it is, and where its constant buffers are.
+            macro_rules! made_at {
+                ($first:expr) => {{
+                    made.push((slot, $first * 32));
+                    if let Some(constants) = constants_run {
+                        made.push((slot | SPLIT_MADE, constants * 32));
+                    }
+                }};
+            }
             let mut selected: Few<u32, 16> = Few::default();
             for index in &group.indexed {
                 let constant = self.user_value(
@@ -6397,7 +6776,29 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
-            let key = {
+            let key = if rest_only {
+                // By what it holds alone, wherever the table is: the title writes these
+                // tables anew for every draw, at a new place, with the same textures and
+                // buffers for one draw after another. Two hashes of the records (128 bits),
+                // the heap in the second; a constant buffer's place counts as one fixed
+                // record, so two tables are the same only with theirs at the same places.
+                const CONSTANT_HERE: [u32; 3] = [u32::MAX, 0x7ab1_e5c0, u32::MAX];
+                let mut h = RecordHash::default();
+                let mut other = RecordHash(std::ptr::from_ref(heap) as u64 ^ 0x9e37_79b9_7f4a_7c15);
+                let mut constants = group.cbvs.iter().copied().peekable();
+                for k in 0..n {
+                    let words = if constants.next_if_eq(&k).is_some() {
+                        CONSTANT_HERE
+                    } else {
+                        let at = table + u64::from(k) * 32;
+                        // SAFETY: a descriptor slot in title memory.
+                        unsafe { (at as *const [u32; 3]).read_unaligned() }
+                    };
+                    h.add(words);
+                    other.add([words[2], words[0], words[1]]);
+                }
+                (other.0, n | REST_KEY, h.0)
+            } else {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
@@ -6424,6 +6825,11 @@ impl State {
                 // this list's draw below.
                 self.shared.push((heap_key.0, host.id(), first));
                 self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                if rest_only {
+                    SPLIT_STATS[5].fetch_add(1, Ordering::Relaxed);
+                }
+            } else if rest_only && self.fresh_tables.contains_key(&key) {
+                SPLIT_STATS[4].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.key", &mut mark);
@@ -6438,7 +6844,7 @@ impl State {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::stage("tables.hit", &mut mark);
-                    made.push((slot, first * 32));
+                    made_at!(first);
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -6471,7 +6877,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::stage("tables.hit", &mut mark);
-                made.push((slot, first * 32));
+                made_at!(first);
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
@@ -6533,7 +6939,7 @@ impl State {
                             }
                         }
                     }
-                    made.push((slot, first * 32));
+                    made_at!(first);
                     continue;
                 }
                 // The draw must not run with the title's own offsets
@@ -6542,6 +6948,11 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("tables.new.slots", &mut mark);
+            // (`VICTORY_CALL_STATS=1`: what the entry before this one was, for its time.)
+            #[cfg(feature = "diagnostics")]
+            let mut entry_was = "tables.new.setup";
             // A constant view's bytes are this list's (copied at its
             // submission), so a table holding one is not shared.
             let mut constants = false;
@@ -6564,8 +6975,16 @@ impl State {
             let recording = self.recording;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let mut constants_here = group.cbvs.iter().copied().peekable();
             for k in 0..n {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::stage(entry_was, &mut mark);
                 let index = first + k;
+                if rest_only && constants_here.next_if_eq(&k).is_some() {
+                    // The program reads this one in the other run.
+                    host.make_null(index);
+                    continue;
+                }
                 let used = group.entry_with_write(k);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
@@ -6573,6 +6992,11 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::copystat::stage("tables.new.listed.make", &mut mark);
+                        entry_was = "tables.new.listed.ready";
+                    }
                     let kind = used
                         .map(|(u, w)| (u.kind, w))
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind).map(|k| (k, STORES.get())));
@@ -6619,6 +7043,11 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::copystat::stage("tables.new.find", &mut mark);
+                            entry_was = "tables.new.constant";
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -6645,6 +7074,11 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::copystat::stage("tables.new.find", &mut mark);
+                            entry_was = "tables.new.view";
+                        }
                         host.make_at(index, &view);
                         let kind = used.map(|(u, w)| (u.kind, w)).or_else(|| {
                             selected
@@ -6672,6 +7106,10 @@ impl State {
                         }
                     }
                     None => {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            entry_was = "tables.new.null";
+                        }
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
@@ -6679,15 +7117,20 @@ impl State {
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage(entry_was, &mut mark);
             if shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
             } else {
                 self.dynamic.push((heap_key.0, host.id(), first, n));
             }
+            if rest_only {
+                SPLIT_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.new", &mut mark);
-            made.push((slot, first * 32));
+            made_at!(first);
         }
         made
     }
@@ -10354,5 +10797,72 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_plan_tests {
+    use super::*;
+
+    /// An entry's place in the entries remembered as up to date ([`SAME_ENTRIES`]) is inside
+    /// them, and descriptor slots next to each other have places of their own.
+    #[test]
+    fn an_entry_brought_up_to_date_has_a_place_of_its_own() {
+        for handle in [0u64, 32, 0x9_5d30_9000, u64::MAX] {
+            assert!(same_place(handle) < SAME_PLACES);
+        }
+        // (A run of slots that does not cross a multiple of the places.)
+        let first = 0x9_5d30_8000u64;
+        let places: std::collections::HashSet<usize> = (0..SAME_PLACES as u64).map(|k| same_place(first + k * 32)).collect();
+        assert_eq!(places.len(), SAME_PLACES);
+    }
+
+    /// The hash of a table's records tells them apart by what they hold and by where.
+    #[test]
+    fn records_hash_by_what_they_hold_and_where() {
+        let of = |records: &[[u32; 3]]| {
+            let mut h = RecordHash::default();
+            for &r in records {
+                h.add(r);
+            }
+            h.0
+        };
+        let (a, b) = ([1, 2, 3], [4, 5, 6]);
+        assert_eq!(of(&[a, b]), of(&[a, b]));
+        assert_ne!(of(&[a, b]), of(&[b, a]));
+        assert_ne!(of(&[a]), of(&[a, a]));
+    }
+
+    fn entry(kind: ResourceType, slot: u8, table_offset_dwords: u32) -> UsedResource {
+        UsedResource { kind, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    /// A plan knows where each table's constant buffers stand, and reads no table in two
+    /// places until the translation says it does.
+    #[test]
+    fn a_plan_knows_the_constant_buffers_of_its_tables() {
+        let used = [
+            entry(ResourceType::Cbv, 2, 24),
+            entry(ResourceType::Srv, 2, 8),
+            entry(ResourceType::Cbv, 2, 0),
+            entry(ResourceType::Srv, 5, 0),
+        ];
+        let mut plan = TablePlan::new(&used, &[], &[false; 4], false);
+        assert_eq!(plan.split, 0);
+        let of = |plan: &TablePlan, slot: u8| plan.groups.iter().find(|g| g.slot == slot).map(|g| (g.has_cbv, g.cbvs.clone()));
+        assert_eq!(of(&plan, 2), Some((true, vec![0, 3])));
+        assert_eq!(of(&plan, 5), Some((false, Vec::new())));
+        plan.split_at(1 << 2);
+        assert_eq!(plan.split, 4);
+    }
+
+    /// A constant buffer that does not begin a descriptor: the table is never read in two
+    /// places (no place for it in a run of whole slots).
+    #[test]
+    fn a_constant_buffer_inside_a_descriptor_leaves_the_table_whole() {
+        let used = [entry(ResourceType::Cbv, 1, 4), entry(ResourceType::Cbv, 1, 8)];
+        let plan = TablePlan::new(&used, &[], &[false; 2], false);
+        assert!(plan.groups[0].has_cbv);
+        assert!(plan.groups[0].cbvs.is_empty());
     }
 }

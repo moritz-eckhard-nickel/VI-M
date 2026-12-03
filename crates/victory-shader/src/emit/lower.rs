@@ -483,6 +483,10 @@ struct Lower<'a> {
     /// Inputs declared at center that are also evaluated at centroid.
     centroid_inputs: HashSet<usize>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// The handle being made is a constant buffer's ([`Lower::handle`], with
+    /// [`super::shader::table_cbv_split`]): a heap index found through a descriptor table is
+    /// moved to where the host puts the table's constant buffers ([`Lower::table_constant_index`]).
+    table_constant: bool,
     /// The title's heap index and dedup key of each texture handle made from
     /// the heap, for [`Lower::mark_sampled`].
     heap_indices: HashMap<V, (V, bool, Option<MarkKey>)>,
@@ -1863,6 +1867,7 @@ impl<'a> Lower<'a> {
             },
             centroid_inputs: HashSet::new(),
             handles: HashMap::new(),
+            table_constant: false,
             heap_indices: HashMap::new(),
             marked_slots: HashMap::new(),
             pending_marks: Vec::new(),
@@ -9612,6 +9617,37 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // A constant buffer (DXIL resource kind 13) read through a table: its heap index is
+        // the table's place for constant buffers, whatever way the index is found below (a
+        // load, a choice by a condition or by control flow, a lane's own).
+        const CONSTANT: u32 = 13;
+        let constant = !sampler && props.0 & 0xFF == CONSTANT && super::shader::table_cbv_split();
+        let before = std::mem::replace(&mut self.table_constant, constant);
+        let handle = self.handle_at(site, src, sampler, props);
+        self.table_constant = before;
+        handle
+    }
+
+    /// With [`super::shader::table_cbv_split`]: the heap index of a constant buffer view read
+    /// through the descriptor table of root parameter `param`, `index` being its slot in the
+    /// table as the title laid it out: the host's dword [`super::shader::USER_TABLE_CBV`] of
+    /// that table's root slot past it.
+    fn table_constant_index(&mut self, param: usize, index: V) -> V {
+        let Some(slot) = self.x.native.layout.get(param).map(|p| p.slot) else {
+            return index;
+        };
+        let past = self.host_word(RootType::Other(super::shader::USER_TABLE_CBV), slot, 0);
+        self.s.m.bin(self.cur, Bin::Add, index, past)
+    }
+
+    /// [`Lower::handle`], with what kind of handle it is noted.
+    fn handle_at(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        props: (u32, u32),
+    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -10138,6 +10174,9 @@ impl<'a> Lower<'a> {
         if root == Some(RootType::ResourceHeap) && !sampler {
             return Ok(self.title_view(index));
         }
+        if root == Some(RootType::Table) && !sampler && self.table_constant {
+            return Ok(self.table_constant_index(a.param, index));
+        }
         Ok(index)
     }
 
@@ -10182,6 +10221,9 @@ impl<'a> Lower<'a> {
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
         if root == Some(RootType::ResourceHeap) && !sampler {
             return Ok(self.title_view(index));
+        }
+        if root == Some(RootType::Table) && !sampler && self.table_constant {
+            return Ok(self.table_constant_index(a.param, index));
         }
         Ok(index)
     }

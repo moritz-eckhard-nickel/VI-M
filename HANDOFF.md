@@ -509,6 +509,62 @@ Alle Zahlen und der Verlauf: `E:/gta6/moritz-local/r16/nachtprotokoll-r27.md`. K
 auf −1, `MIP_SKIP=1` ab 512 px, sonst Standard). Erster Schritt für Moritz: im Haus mit Ö Screenshots an denselben
 Stellen wie am Abend (Küche, Schlafzimmer, Wohnzimmer) und sagen, ob das Licht ruhiger ist.
 
+## 6g. Tag 2026-12-02: wo die Zeit wirklich hingeht, R28 (kleine Umbauten), R29 (Konstanten-Tabellen, libopus, AVX2)
+
+Verlauf mit allen Zahlen: `E:/gta6/moritz-local/r16/nachtprotokoll-r27.md` (Einträge ab „Tag 2026-12-02“).
+Moritz' Auftrag: „geh powermäßig an die CPU-Zeiten“, später „mach den echten Hebel, recode den Shader-Translator“,
+„alles zusammen bauen, was sich nicht überschneidet“, „bulletproof“.
+
+**Diagnose (gemessen, Open-World-Autobench, R27b, 720p Series S, Bild 89–96 ms):**
+- **CPU ist wirklich voll:** zyklengenau 0,55 von 12 logischen Kernen frei. Prozess 9,8 Kerne ≈ 880 ms pro Bild:
+  Threads des Spiels 3,9 (Audio-Thread allein ~0,9), `victory-list` (8 Übersetzer) 2,8, Helfer 0,5, Submit 0,5,
+  DirectStorage 0,5, Relay 0,3, Rest ~1,1. Es fehlt nicht an Verteilung auf Threads, die Arbeit pro Bild ist zu viel.
+- **Karte ~71 ms pro Bild** (Kartenmesser der Diag-Exe) bei ~120 W: ~30 ms Geometrie-Stufe der Mesh-Draws
+  (`MESH_TEST=scissor`: Pixel kosten nur ~2 ms), ~33 ms fester Sockel aus ~125 Listen (fast nur Compute),
+  ~6 ms unsere Abgleich-Listen. Formel über 194 s: 29,7 ms + 5,4 µs × indirekte Ausführungen (r = 0,93).
+  Die ~1100 Wartepunkte kosten ~2 ms (`BARRIER_TEST=both`, Bild dabei weiß).
+- **Beide Mauern stehen dicht hintereinander.** Deshalb bewegt kein einzelner Schalter die Bildzeit. Ab jetzt:
+  CPU-Arbeit an CPU/Bild und Übersetzungs-ms messen, Karten-Arbeit an Kartenzeit/Bild (`lauf-werte.py`).
+- Fenster von Titelspeicher auf der Karte: ~1 ms Kartenzeit je 100 MB (0 MB: 77,9; Standard ~940 MB: 71,2;
+  1621 MB mit `CARD_WINDOWS_RESERVE_MB=2000` + `_MB=2800` + `_PERCENT=97`: 64,0, kostet 700 MB Texturen).
+  `_PERCENT=97` ohne Reserve macht die Karte drastisch langsamer (93–96 ms). Lohnt erst, wenn die CPU nicht deckelt.
+- RTX 2080 SUPER hat kein Resizable BAR (BAR1 256 MiB). RAM läuft mit 2133 MHz (Riegel können 2666/3600;
+  BIOS ist Moritz' Sache). Chrome-Fernsteuerung kostet ~0,6 Kerne, solange verbunden.
+- Vollständige Kostenliste pro Bild: Protokoll, Eintrag „14:00 Kostenliste“.
+
+**Ohne Wirkung gemessen (Diag-Exe, je 1 Lauf, Kontroll-Streuung 88,8–96,2 ms):** `THREADS_BY_CORES`,
+`SHAPE_CACHE`, `ROOT_SAME`, `SHARED_TABLES`, `D3D12_BACKGROUND=0`; `THIN_THREADS=4` ist schlechter (105,6 ms).
+
+**R28 = Umbau 1–4 (Code auf Zweig `r26`, geprüft, NICHT schneller):**
+1. `shadow::lookup_buffer` merkt sich auch Fehltreffer (`MISSED`, `VICTORY_QUICK_MISS`), Merk-Tabelle 4096.
+2. Fenster-Suche mit Thread-Gedächtnis (`WINDOWS_FOUND`, `VICTORY_QUICK_WINDOW`, Zähler `LOOSE_CHANGED`).
+3. Zähler je Megabyte Titelspeicher (`BUFFER_REGIONS`, `buffers_stamp`) statt eines Zählers für alles.
+4. Puffer-Views per Adresse bleiben über Aufnahmen hinweg (`ListViews::carry_over`, `VICTORY_LIST_VIEWS_KEEP`).
+Dazu Logzeilen „title buffers by address …“ und „views made once for a recording …“. Wirkung laut Zählern: Suchen
+unter dem Lock 44.000–53.000 → 24.000–36.000 pro Bild, gebaute Views ~30.000 → 20.000–27.000. Bildzeit und
+Übersetzungs-ms bleiben in der Streuung (R28c 91,8 ms / 501 ms gegen Kontrollen 88,8–93,4 / 479–518).
+Prüfkette grün: clippy beide Varianten, victory-gpu 1306 Tests, victory 123, Release-Build
+(`moritz-local/r16/exe/victory-r28-umbau1-4.exe`, SHA-256 `a73c0d7f…a23ad9a9`). Nicht im Spielordner.
+
+**R29 (in Arbeit, noch nicht gemessen):**
+- **Konstanten-Tabellen an zwei Stellen lesen**, `VICTORY_TABLE_CBV_SPLIT=1` (Standard aus, im Shader-Cache-
+  Schlüssel). Übersetzer: Host-Wort `USER_TABLE_CBV`, Constant-Buffer-Handles aus Tabellen bekommen diesen Abstand
+  auf den Heap-Index (`emit/lower.rs`: `handle`, `table_constant_index`). Laufzeit (`draw.rs`): `State::splits`
+  entscheidet pro Draw; dann Konstanten in einen kleinen frischen Lauf (`split_constants`), alles andere über
+  den Weg der Tabellen ohne Konstanten. Jeder andere Fall: Tabelle ganz frisch wie bisher, Wort 0. Plan und
+  Begründung: Protokoll, Einträge „12:32“ und „13:52“. Der geänderte Übersetzer übersetzt alle Shader einmal neu,
+  auch ohne Schalter.
+- **libopus** für die Opus-Streams des Spiels, `VICTORY_OPUS_NATIVE=1` (Standard aus). Crate `opus 0.4.0` →
+  `opusic-sys` baut libopus mit CMake: **der Build braucht CMake im PATH und `CMAKE_POLICY_VERSION_MINIMUM=3.5`**
+  (`pip install --user cmake`; siehe `moritz-local/r16/build-r29x.cmd`).
+- **AVX2:** Build mit `RUSTFLAGS=-C target-cpu=x86-64-v3` (nur lokal sinnvoll), Zielordner `target-v3`.
+
+**Regeln, neu von Moritz (2026-12-02):** Downloads von außen sind erlaubt, auch von GitHub; unsere eigenen Repos
+nie über das Netz anfassen. Jeder Testlauf macht alle 10 s ein Bild (`laeufer2.sh`); Läufe, die das Bild
+absichtlich zerstören, vorher ansagen. Werkzeuge und Fallstricke: Memory `bench-tools-and-pitfalls`.
+
+**Aktuell (Stand 14:40):** `victory.exe` im Spielordner ist unverändert **R27b**. Nichts von heute ist committet.
+
 ### Stand der Prüfung R24b
 
 - clippy `--workspace --all-targets -D warnings`: grün, mit und ohne `--all-features`.
@@ -520,6 +576,91 @@ Stellen wie am Abend (Küche, Schlafzimmer, Wohnzimmer) und sagen, ob das Licht 
   größten Risiken für Bildfehler.
 
 ---
+
+## 6h. Abend 2026-12-02: warum R29 nichts brachte, schnelle Tests, die Kette des Submit-Threads
+
+Alle Zahlen und Läufe stehen in `E:\gta6\moritz-local\r16\nachtprotokoll-r27.md` (Einträge 16:00 bis 18:45).
+Nichts davon ist committet; `victory.exe` im Spielordner ist weiter R27b.
+
+**Tests dauern jetzt 7 min statt über 1 h.**
+- Ursache der langen Läufe: `play::clear_stale_shaders` löscht beim Start den Shader-Cache, sobald die Exe eine
+  andere Übersetzer-Kennung hat als `cache\translator.txt`. Die Kennung (victory-gpu/build.rs) hasht
+  `victory-shader/src`, `shader_cache.rs`, `Cargo.lock` und `rust-toolchain.toml`. Alte und neue Exen im Wechsel
+  haben den Cache jedes Mal gelöscht.
+- Abhilfe: eigener Cache-Ordner je Kennung über `VICTORY_CACHE_DIR` (Umgebungsvariable **und** `--set`), ohne
+  Pipeline-Buch (`known-*.bin`), dann lädt das Programm nicht vor. `laeufer2.sh` setzt das je Exe-Ordner aus
+  `cache-zuordnung.txt`. Ordner: `moritz-local\cache-t3-ohne-buch` (neue Kennung), `cache-alt-ohne-buch` (R27b).
+- Schnell-Build ohne LTO: `build-schnell.cmd` (~5 min, Ziel `target-fast`, Exe `gta6\diag-schnell\`). Nur für
+  Zähler und Bildtests. Neue Exe am selben Pfad: Marken `warmed\<blake3[:16]>` und
+  `moritz-preloaded\r27-<SHA256[:16]>` von Hand setzen, sonst lädt sie vor.
+- `build-pause.ps1` friert Builds jetzt auch in den ersten 150 s nach dem Spielstart ein (Menü-Eingaben).
+
+**R29-Split (`VICTORY_TABLE_CBV_SPLIT=1`): Bild richtig, kein Gewinn.**
+- Grund gemessen (`split_refused`, Zähler in der Zeile „tables with constant buffers per frame"): ~19.000 von
+  ~27.000 Tabellen je Bild liegen hinter den gespiegelten Slots („view heap capped at 1000000 (606783 title +
+  393216 dynamic slots)"). Davon ~9.600 nur aus Konstanten, ~12.500 mit Ansichten + Konstanten.
+- `VICTORY_TABLE_CBV_SPLIT_PAST=1` (diese Tabellen als zwei Läufe, der Rest nach Inhalt geteilt): Bild richtig,
+  aber langsamer (Übersetzung 634 statt 575 ms): nur ein Drittel kehrt im Inhalt wieder. Standard aus.
+- `VICTORY_TABLE_CBV_SPLIT_FORCE` (Prüfungen übergehen) ist nur ein Testschalter; die übergehbaren Gründe kommen
+  praktisch nicht vor.
+- Profil (`VICTORY_CALL_STATS=1`, Diag-Exe): Tabellen-Binden 360 von ~600 ms; davon direkte Einträge 120,
+  Kopieren gemachter Ansichten 89 + 38, **Konstanten nur 10**. `table_entry` merkt sich Einträge jetzt an festen
+  Plätzen statt in einer linear durchsuchten Liste: gleiche Bedeutung, kein messbarer Gewinn.
+
+**Berichtigt 19:35:** „Zurückkopieren" läuft mit `VICTORY_RELAY=2` in einem eigenen Thread neben dem
+Submit-Thread; seriell ist nur das Vorbereiten. Direkt gemessen (Log, je Bild): 10,5 Aufträge Rückstau am
+Submit-Thread, der Titel wartet 11,6 ms am Present, die Karte hat 17,1 ms nichts von uns (83 % beschäftigt).
+Der Submit-Thread (67,9 ms Arbeit je Bild) ist der Flaschenhals in der Mitte, nicht die Karte.
+
+**Die Bildzeit ist die Kette des Submit-Threads.**
+- Bildzeile: Bild 91,8 = Vorbereiten 56,6 + Warten auf Karte 2,8 + Zurückkopieren 32,6 (Kontrolle, R29x).
+  Vorbereiten ist serielle Arbeit (~31 ms davon Kopieren von ~90 MB je Bild mit ~3 GB/s, 8 ms Schreibwache);
+  Zurückkopieren ist vor allem Warten auf die Karte.
+- Mit schnellerer Karte fällt das Zurückkopieren, dann begrenzen Titel + Übersetzung bei ~87 ms. Drei Ketten
+  liegen bei 80–92 ms; deshalb hat keine Einzeländerung die Bildzeit bewegt.
+- `kette.py <Tag>…` zeigt diese Zerlegung je Lauf (Logs rotieren nach 10 Läufen: gleich auswerten).
+
+**Karte: gekürzte Fenster und etwas mehr Platz.**
+- `VICTORY_WINDOW_ROOT_KB=2048` (Fenster ohne Länge enden 2 MiB hinter der höchsten Anfrage): ~450 MB weniger
+  Fenster im PC-RAM, Bild in Ordnung, Karte ~−1 ms.
+- dazu `VICTORY_CARD_WINDOWS_MB=1400` + `VICTORY_CARD_WINDOWS_PERCENT=93` (ohne Reserve): Karte 65,0 statt 73,5 ms,
+  Texturen −256 MB, K nicht schlechter, Bild 89,9 statt 94,7. **Nicht bestätigt:** die Wiederholung (19:00) hatte
+  Karte 78,7 ms bei fast gleichem Speicherbild. Die Kartenzeit streut zwischen Läufen um ±7 ms: je Einstellung
+  drei Läufe, bevor etwas ins Profil kommt.
+- Mit Reserve 1500 (`_MB=1800`, `_PERCENT=97`): Karte 67,4, aber Texturen −512 MB und K 1.128 statt 706: nicht nehmen.
+
+**Offen:** W2/S2-Schalterläufe (Schreibwache, Submit-Pfad) auf R29x; `karte-93` bestätigen; danach volle Prüfkette
+(clippy war mit dem Stand von 18:26 in beiden Varianten sauber), Release-Build, Profil `moritz-start-r29`, Commit.
+Moritz' RAM läuft mit 2133 MHz (XMP aus): bei ~3 GB/s Kopiertempo vermutlich der billigste Hebel, seine Sache.
+
+## 6i. Nacht 2026-12-02/03: alles auf einmal, Weglassen, die Fork „Notus-Hydra". R29c gebaut, kein fps-Gewinn
+
+Zahlen und Läufe: `nachtprotokoll-r27.md`, Einträge 19:35 bis 03:55. **Ergebnis der Nacht: nichts davon macht das
+Spiel auf diesem Rechner schneller.** `victory.exe` im Spielordner bleibt R27b.
+
+- **Die Wand ist die CPU-Arbeit je Bild.** Prozess-CPU je Bild geteilt durch Bildzeit ergibt in jedem Lauf 9,5 bis
+  10,5 belegte logische Kerne von 12. Prioritäten (`VICTORY_SUBMIT_PRIORITY=2`, `VICTORY_HELPER_PRIORITY=2`) nehmen
+  das Warten des Titels am Present von 11–15 auf 3 ms, die Bildzeit bleibt bei ~89–93 ms.
+- **Schalterläufe ohne Wirkung:** `COPY_BESIDE`, `STORE_BESIDE`, `GUARD_HOT=50`, `WATCH_FAST_JOURNAL`, `DUE_INDEX`,
+  `SETTLE_UNLOCKED`, `ALIAS_DIRECT`, `PLACED_FILLS`, `WAIT_SPIN=500`, `WIDE_THREADS=6`, `LIST_PRIORITY=-1`,
+  `THIN_THREADS=6`; Kartenplatz 93 % zweigipflig (65 oder 78 ms Kartenzeit).
+- **Bündel b1** (21 Schalter auf einmal, mit `GPU_DETILE` und `PORT_CBV`): 91,0 ms gegen 91,0 Kontrolle.
+  `PORT_CBV` greift bei 0 von 19.172 Tabellen, `GPU_DETILE` spart 0,02 ms.
+- **Weglassen von Durchgängen** (`VICTORY_LEAVE_OUT_NAMES`, neu): ohne „Shadow" fallen ~158 von ~6.500 Draws je
+  Bild weg, kein Gewinn. Obergrenze der Idee: ganz ohne Geometrie (`VICTORY_MESH_TEST=skip`) 70 ms = 14 fps.
+- **Fork „Notus-Hydra-NVIDIA"** (von Moritz geschickt, entpackt in `moritz-local\notus-hydra`, älterer Stand mit
+  Tuning-Vorgaben): ihre bei uns vorhandenen Schalter (`SHADER_OPT=511`, `UNIFORM_LOADS=1`, `CARD_STEPS_JOIN=256`,
+  `LARGE_TEXTURE_FIRST=1`, `CARD_METER=0`, Gleitkomma-Formen über `HOST_RDNA=1` + `RDNA_FLOAT=7`) gleich der
+  Kontrolle; ihre 8-GB-Budgets mit `MIP_SKIP=2` auf R27b dreimal gegen drei Kontrollen: 95,2 gegen 96,6 ms, kein
+  Unterschied. Nicht nachgebaut: `HOST_FLOAT`-Rest, `CARD_STEPS_ASIDE`, `QUEUE_SNAPSHOT`, `MAX_TEXTURE_DIM` u. a.
+- **R29c** (dieser Commit): Umbau 1–4, Tabellen-Split mit Gründen (`split_refused`), `_PAST`, `_FORCE`, fester
+  Platz für gemerkte Tabelleneinträge, `VICTORY_LEAVE_OUT_NAMES`, libopus (`VICTORY_OPUS_NATIVE`), alles aus bis auf
+  die Umbauten ohne Schalter. Release-Exe mit AVX2: `moritz-local\r16\exe\victory-r29c-avx2.exe` und
+  `gta6\victory-r29c.exe`. Sie hat eine neue Übersetzer-Kennung: ihr erster Start baut den Shader-Cache neu.
+- Werkzeuge der Nacht (lokal, `moritz-local\r16`): `kette.py`, `zaehlung.py` + `shader-namen.json`,
+  `buendel-*.txt`, `cache-zuordnung.txt`, `build-schnell.cmd`.
+- **Einschätzung:** 20–30 fps sind mit dem i5-10400F über Code nicht erreichbar; realistisch bleiben Frame
+  Generation (Profil `r27fg`), XMP im BIOS (RAM läuft mit 2133 MHz) oder eine CPU mit mehr Kernen.
 
 ## 7. Was als Nächstes zu tun ist (Reihenfolge)
 
