@@ -81,6 +81,10 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// Last non-null view's null-descriptor kind (`null_kind_for(&view)`), so
+    /// [`HostHeap::sweep_stale_kept`] preserves CBV / buffer SRV / buffer UAV
+    /// descriptor types when replacing a stale static slot with a null view.
+    view_null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -239,6 +243,21 @@ fn bit_off(words: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+
+/// Whether a slot's `made` record names a `VIEWS` table entry whose generation
+/// has advanced since the slot was written (`descriptor::forget`).
+fn is_stale_table_made(made: u64, generations: &[u32]) -> bool {
+    if made == 0 || made == REMADE_AWAY {
+        return false;
+    }
+    let i = made as u32;
+    let generation = (made >> 32) as u32;
+    if (generation >> super::KIND_SHIFT) != 0 {
+        return false;
+    }
+    // Entries beyond our snapshot were created concurrently after it; treat as live.
+    generations.get(i as usize).is_some_and(|&current| current != generation)
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,6 +650,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
+            view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
@@ -1563,6 +1585,42 @@ impl HostHeap {
         self.set_shift(index, 0);
     }
 
+    /// Replaces static title slots whose view-table entry has been forgotten
+    /// (`descriptor::forget`) with a valid null view and retires their pinned
+    /// `ID3D12Resource` COM references so released textures/buffers and freed
+    /// alias-pool heaps can be reclaimed from VRAM.
+    pub(super) fn sweep_stale_kept(&self, heap_start: u64, step: u64, generations: &[u32]) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        for index in 0..self.count {
+            let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if !is_stale_table_made(made, generations) {
+                continue;
+            }
+            let _guard = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != made {
+                continue;
+            }
+            let kind = self.view_null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let written_kind = write_null_kind(kind, self.cpu(index));
+            self.set_shift(index, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, 0);
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize].store(written_kind, std::sync::atomic::Ordering::Relaxed);
+            self.keep(index, None);
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(heap_start + u64::from(index) * step);
+            cleared += 1;
+        }
+        cleared
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         #[cfg(feature = "diagnostics")]
@@ -2056,6 +2114,10 @@ impl HostHeap {
                 }
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                self.view_null_kind[index as usize].store(
+                    normalized_null_kind(null_kind_for(&view)),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -3735,6 +3797,48 @@ pub(crate) mod texture_check {
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
+fn normalized_null_kind(kind: u8) -> u8 {
+    match kind {
+        NULL_KIND_CBV | NULL_KIND_BUF_SRV | NULL_KIND_BUF_UAV => kind,
+        _ => NULL_KIND_DEFAULT_SRV,
+    }
+}
+
+/// Writes a null descriptor matching `kind` (CBV, buffer SRV, buffer UAV, or
+/// default 2D SRV) at `at` and returns the normalized `NULL_KIND_*` written.
+fn write_null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
+    let kind = normalized_null_kind(kind);
+    let Some(host) = host() else { return kind };
+    match kind {
+        NULL_KIND_CBV => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+            crate::shows::wrote(at, None, "null");
+        }
+        NULL_KIND_BUF_SRV => null_buffer_view(at),
+        NULL_KIND_BUF_UAV => {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+            crate::shows::wrote(at, None, "null");
+        }
+        _ => null_view(at),
+    }
+    kind
+}
+
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -4218,6 +4322,42 @@ mod tests {
         assert_eq!(words[0].load(Relaxed), 0, "the other word");
         // Past the words' end: nothing to set, and nothing set.
         assert!(!bit_on(&words, 128) && !bit_off(&words, 128));
+    }
+
+    #[test]
+    fn stale_table_made_matches_only_forgotten_table_entries() {
+        let gens = [1u32, 3u32, 5u32];
+        let pack = |i: u32, g: u32| u64::from(i) | (u64::from(g) << 32);
+
+        // Empty and REMADE_AWAY sentinels are never stale.
+        assert!(!is_stale_table_made(0, &gens));
+        assert!(!is_stale_table_made(REMADE_AWAY, &gens));
+
+        // Live table entries (generation matches) are not stale.
+        assert!(!is_stale_table_made(pack(0, 1), &gens));
+        assert!(!is_stale_table_made(pack(1, 3), &gens));
+
+        // Forgotten table entries (generation advanced) are stale.
+        assert!(is_stale_table_made(pack(1, 2), &gens));
+        assert!(is_stale_table_made(pack(2, 4), &gens));
+
+        // Entries created after the snapshot (out of bounds) are treated as live.
+        assert!(!is_stale_table_made(pack(3, 1), &gens));
+
+        // Non-table kinds (CONSTANT, PLACED, MIP) have kind bits set and are skipped.
+        let non_table_gen = (1u32 << super::super::KIND_SHIFT) | 1;
+        assert!(!is_stale_table_made(pack(0, non_table_gen), &gens));
+        let placed_gen = (2u32 << super::super::KIND_SHIFT) | 1;
+        assert!(!is_stale_table_made(pack(1, placed_gen), &gens));
+    }
+
+    #[test]
+    fn normalized_null_kind_preserves_cbv_and_buffer_view_types() {
+        assert_eq!(normalized_null_kind(NULL_KIND_CBV), NULL_KIND_CBV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_SRV), NULL_KIND_BUF_SRV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV), NULL_KIND_BUF_UAV);
+        assert_eq!(normalized_null_kind(NULL_KIND_DEFAULT_SRV), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(normalized_null_kind(NULL_KIND_OTHER), NULL_KIND_DEFAULT_SRV);
     }
 
     /// Typed buffer views of integer formats are marked in the table of
