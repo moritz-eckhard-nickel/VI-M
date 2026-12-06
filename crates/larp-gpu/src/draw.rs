@@ -2024,20 +2024,14 @@ impl Sent {
         }
     }
 
-    /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
-    ///
-    /// # Safety
-    /// An open list with the root signature of `param` set; `values` covers
-    /// the parameter.
-    unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
-        use crate::tablefill::{N, add};
+    /// Update the same per-list state used by begin and forget, returning
+    /// the word range the caller must write at this bind point.
+    fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
         let had = self.at(compute, param);
         let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
         let range = constant_span(previous, values);
         if range.is_empty() {
-            add(N::RootConstantsSame, 1);
-            return;
+            return range;
         }
         had.kind = Arg::Constants as u8;
         let changed = &values[range.clone()];
@@ -2047,6 +2041,23 @@ impl Sent {
             had.words.clear();
             had.words.extend_from_slice(values);
         }
+        range
+    }
+
+    /// Sets the constants `values`, the whole of root parameter `param`,
+    /// unless the list has them there.
+    ///
+    /// # Safety
+    /// An open list with the root signature of `param` set; `values` covers
+    /// the parameter.
+    unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        use crate::tablefill::{N, add};
+        let range = self.update_constants(compute, param, values);
+        if range.is_empty() {
+            add(N::RootConstantsSame, 1);
+            return;
+        }
+        let changed = &values[range.clone()];
         add(N::RootConstants, 1);
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
@@ -2081,7 +2092,47 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
 }
 #[cfg(test)]
 mod constant_span_tests {
-    use super::constant_span;
+    use super::{State, constant_span};
+
+    #[test]
+    fn root_changes_and_list_reset_invalidate_cached_words() {
+        let mut state = State::default();
+        let a = [1, 2, 3, 4];
+        let b = [1, 9, 3, 4];
+        // Stand in only for the D3D12 call. Use the real signature cache,
+        // invalidation operations and range selection on both bind points.
+        state.bind_root_if_changed(false, 1, || {});
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
+        assert_eq!(state.sent.update_constants(true, 0, &a), 0..4);
+        state.bind_root_if_changed(false, 1, || panic!("same signature rebound"));
+        assert_eq!(state.sent.update_constants(false, 0, &b), 1..2);
+        assert_eq!(state.sent.update_constants(false, 0, &b), 0..0);
+
+        // An isolated word write invalidates just its parameter.
+        state.sent.forget(false, 0);
+        assert_eq!(state.sent.update_constants(false, 0, &b), 0..4);
+        assert_eq!(state.sent.update_constants(false, 1, &a), 0..0);
+
+        // A graphics signature change leaves the compute arguments intact.
+        state.bind_root_if_changed(false, 2, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
+        assert_eq!(state.sent.update_constants(true, 0, &b), 1..2);
+        state.host_compute_lost();
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..0);
+
+        // Reset and reuse the same list, signatures and values.
+        state.reset(std::ptr::null());
+        state.bind_root_if_changed(false, 2, || {});
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
+    }
+
     #[test]
     fn root_invalidation_and_constant_span() {
         let a = [1, 2, 3, 4, 5, 6];
@@ -2129,6 +2180,14 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
+        if self.host_roots[usize::from(compute)] != root {
+            set();
+            self.host_roots[usize::from(compute)] = root;
+            self.sent.begin(compute);
+        }
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
         self.pipeline = pipeline as usize;
@@ -3164,7 +3223,7 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -3173,9 +3232,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
-        }
+        });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
