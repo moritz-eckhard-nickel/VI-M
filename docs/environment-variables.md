@@ -82,6 +82,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
 | `LARP_KEEP_USED` | `0`, `1` | `0` (off) | Opt-in. The graphics pipelines a draw asked for in earlier runs (their keys are kept in `used-pipelines.txt` in this adapter's, driver's and capture mode's blob folder, written as they are first drawn with in a run while this is on) are made at the menu with the listed ones and kept, so their first draw of a run does not wait for them. They stay in memory for the run. |
 | `LARP_KEEP_USED_MAX` | `<count>` | `4096` | How many pipelines `LARP_KEEP_USED` keeps: the most recently drawn with. A start forgets the others. |
+| `LARP_PIPELINE_DROP_GRACE_MS` | `<ms>` | `1500` | With `LARP_PIPELINE_WAIT_MS`: how long after a pipeline first loses a draw to the budget its later draws may still be skipped instead of waiting in full. `0` keeps the single drop. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
