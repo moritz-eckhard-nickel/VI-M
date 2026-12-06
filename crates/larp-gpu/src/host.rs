@@ -6826,10 +6826,17 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::barriers::global_or_legacy_uav(
+                    &list,
+                    crate::barriers::host_enhanced_barriers(),
+                    crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS
+                        | crate::barriers::ACCESS_SHADER_RESOURCE
+                        | crate::barriers::ACCESS_COPY_SOURCE
+                        | crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_COPY_DEST,
+                );
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -6905,8 +6912,18 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                // What shaders or copies of submissions before read/wrote, first.
+                crate::barriers::global_or_legacy_uav(
+                    &list,
+                    crate::barriers::host_enhanced_barriers(),
+                    crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS
+                        | crate::barriers::ACCESS_SHADER_RESOURCE
+                        | crate::barriers::ACCESS_COPY_SOURCE
+                        | crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_COPY_DEST,
+                );
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -8075,16 +8092,15 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders or copies wrote, first.
+                    crate::barriers::global_or_legacy_uav(
+                        list,
+                        crate::barriers::host_enhanced_barriers(),
+                        crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                        crate::barriers::ACCESS_SHADER_RESOURCE | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    );
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -8104,15 +8120,14 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        crate::barriers::global_or_legacy_uav(
+                            list,
+                            crate::barriers::host_enhanced_barriers(),
+                            crate::barriers::SYNC_COMPUTE_SHADING,
+                            crate::barriers::SYNC_COMPUTE_SHADING,
+                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        );
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -10874,10 +10889,14 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::barriers::global_or_legacy_uav(
+                    list,
+                    crate::barriers::host_enhanced_barriers(),
+                    crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                );
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -11109,11 +11128,17 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // What shaders or copies of this list wrote to the copy before, first.
+            // Narrowed away from RTAS build stages so mid-list constant copies
+            // avoid breaking acceleration-structure build batching.
+            crate::barriers::host_list_global_or_uav(
+                self,
+                crate::barriers::host_enhanced_barriers(),
+                crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            );
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
