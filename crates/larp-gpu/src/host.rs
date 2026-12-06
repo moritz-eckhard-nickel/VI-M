@@ -807,6 +807,9 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::descriptor::sweep_stale_kept();
     crate::shadow::let_go_idle();
+    let finished = finished();
+    crate::shadow::trim_uploads(finished, now);
+    crate::heapfeed::trim_uploads(finished, now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
