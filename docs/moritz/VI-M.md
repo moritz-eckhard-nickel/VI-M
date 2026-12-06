@@ -172,6 +172,13 @@ Das letzte baut `E:\gta6\VI-M-spiel` aus dem Build und liest dafür das larp-Pak
 (`E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp`): D3D12-, DLSS- und FSR-Bibliotheken, beim ersten Mal
 eine Kopie von Cache und Spielständen. Das larp-Paket wird nur gelesen.
 
+## Starter
+
+`series-s.cmd` oder `series-x.cmd` im Spielordner. Der erste Start fragt in einem Fenster nach dem Ordner
+des Spiels (der mit `game_scarlett_master.exe`) und schreibt ihn in `game-dir.txt`; `spielordner.cmd`
+fragt neu. Jeder Lauf schreibt ein eigenes Log, `logs\play-DATUM_UHRZEIT-series-s.log`. Gelöscht wird
+keins.
+
 ## Erster Start
 
 Dauert lange, einmalig: Alle Shader werden neu übersetzt (die Schatten-Korrektur ändert den Übersetzer),
