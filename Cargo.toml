@@ -72,6 +72,14 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# The release build with whole-program optimisation (fat LTO, one code unit), as larp PR #1657
+# proposes: slower to build, the same code, more inlining across crates. In its own folder
+# (target/release-fat), so the plain release build stays as it is.
+[profile.release-fat]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
