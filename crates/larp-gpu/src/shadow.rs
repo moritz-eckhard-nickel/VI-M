@@ -1490,6 +1490,58 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// outside buffers.
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+// Opt-in allocation-route counters for Issue #1500. Each route stores counts
+// for seven padded-size buckets followed by total padded bytes.
+const OWNED_COPY_SIZE_BUCKETS: usize = 7;
+const OWNED_COPY_STAT_FIELDS: usize = OWNED_COPY_SIZE_BUCKETS + 1;
+const OWNED_COPY_WINDOW: usize = 0;
+// Outcome only: `buffer()` can return None for several pool/refusal reasons.
+const OWNED_COPY_POOL_BUFFER_NONE: usize = 1;
+const OWNED_COPY_POOL_FAILED: usize = 2;
+const OWNED_COPY_POOL_HIT: usize = 3;
+static OWNED_COPY_STATS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static OWNED_COPY_STATS: [[AtomicU64; OWNED_COPY_STAT_FIELDS]; 4] =
+    [const { [const { AtomicU64::new(0) }; OWNED_COPY_STAT_FIELDS] }; 4];
+
+fn owned_copy_stats_enabled() -> bool {
+    *OWNED_COPY_STATS_ENABLED.get_or_init(|| {
+        std::env::var("LARP_OWNED_COPY_STATS").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true"
+            )
+        })
+    })
+}
+
+fn owned_copy_size_bucket(size: u64) -> usize {
+    match size {
+        n if n <= 64 * 1024 => 0,
+        n if n <= 256 * 1024 => 1,
+        n if n <= 1024 * 1024 => 2,
+        n if n <= 4 * 1024 * 1024 => 3,
+        n if n <= 16 * 1024 * 1024 => 4,
+        n if n <= 64 * 1024 * 1024 => 5,
+        _ => 6,
+    }
+}
+
+fn record_owned_copy_stats(route: usize, padded_size: u64) {
+    if !owned_copy_stats_enabled() {
+        return;
+    }
+    OWNED_COPY_STATS[route][owned_copy_size_bucket(padded_size)].fetch_add(1, Ordering::Relaxed);
+    OWNED_COPY_STATS[route][OWNED_COPY_SIZE_BUCKETS].fetch_add(padded_size, Ordering::Relaxed);
+}
+
+fn take_owned_copy_stats() -> Option<[[u64; OWNED_COPY_STAT_FIELDS]; 4]> {
+    owned_copy_stats_enabled().then(|| {
+        std::array::from_fn(|route| {
+            std::array::from_fn(|field| OWNED_COPY_STATS[route][field].swap(0, Ordering::Relaxed))
+        })
+    })
+}
+
 /// For the reservations' lines: [`OWNED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn owned_copies() -> [u64; 3] {
@@ -1796,6 +1848,36 @@ pub(crate) fn memory_line() {
     );
 }
 
+/// Logs the allocation route and padded-size distribution of owned copies once a minute.
+pub(crate) fn owned_copy_stats_line() {
+    const EVERY_MS: u64 = 60_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next
+        || NEXT
+            .compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Some(stats) = take_owned_copy_stats() else {
+        return;
+    };
+    if stats
+        .iter()
+        .any(|route| route.iter().any(|value| *value != 0))
+    {
+        tracing::info!(
+            "owned-copy allocations in last minute (counts by padded size <=64 KiB, <=256 KiB, <=1 MiB, <=4 MiB, <=16 MiB, <=64 MiB, >64 MiB; final value is total bytes): window={:?}, pool_buffer_none={:?}, pool_create_or_hold_failed={:?}, pool_hit={:?}",
+            stats[OWNED_COPY_WINDOW],
+            stats[OWNED_COPY_POOL_BUFFER_NONE],
+            stats[OWNED_COPY_POOL_FAILED],
+            stats[OWNED_COPY_POOL_HIT],
+        );
+    }
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
@@ -2090,16 +2172,34 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
+        let (pooled, fallback_route) = if window {
+            (None, OWNED_COPY_WINDOW)
+        } else {
+            match crate::poolheap::buffer(start as usize, size) {
+                None => (None, OWNED_COPY_POOL_BUFFER_NONE),
+                Some((heap, offset)) => {
+                    let buffer = host()?
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                    if buffer.is_none() {
+                        crate::poolheap::refused();
+                        (None, OWNED_COPY_POOL_FAILED)
+                    } else {
+                        (buffer, OWNED_COPY_POOL_HIT)
+                    }
+                }
             }
-            buffer
-        });
+        };
         let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            Some(buffer) => {
+                record_owned_copy_stats(OWNED_COPY_POOL_HIT, size);
+                buffer
+            }
+            None => {
+                let buffer = host()?.owned_title_buffer(size, None)?;
+                record_owned_copy_stats(fallback_route, size);
+                buffer
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -5357,5 +5457,27 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+
+#[cfg(test)]
+mod owned_copy_stats_tests {
+    use super::owned_copy_size_bucket;
+
+    #[test]
+    fn padded_copy_size_buckets_cover_boundaries() {
+        assert_eq!(owned_copy_size_bucket(64 * 1024), 0);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 + 1), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024 + 1), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024 + 1), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024 + 1), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024 + 1), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024 + 1), 6);
     }
 }
