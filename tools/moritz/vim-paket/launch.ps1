@@ -1,4 +1,4 @@
-# VI-M (local fork: larp plus the pieces of VIctory-NVIDIA-M). The launcher of the larp package, with
+﻿# VI-M (local fork: larp plus the pieces of VIctory-NVIDIA-M). The launcher of the larp package, with
 # the switches of VI-M below. See README-VI-M.txt beside the .cmd files.
 #
 # Starts the game with the program in this folder, in its window, and waits for it to end. Started by
@@ -122,6 +122,11 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 #   sound threads run in Windows' Pro Audio class, ahead of a processor that is full (LARP_SOUND_THREADS=0)
 #   the replaced sun-shadow shader is used on this card again (larp v1.1.12) (LARP_NVIDIA_SHADOW_REPLACE=0)
 #   unused texture levels are given back sooner, 128 to 512 MB of them kept       (LARP_KEPT_MIPS_MB=<MB>)
+#
+# --- VI-M 4: what is on without a line here (the value in brackets turns it off) ------------------
+#   console-only processor instructions are rewritten to plain code at load, for Intel processors
+#                                                                    (LARP_PATCH_CONSOLE_INSNS=0)
+#   Windows evicts render targets and frame buffers from the card last  (LARP_RESIDENCY_PRIORITY=0)
 #
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:

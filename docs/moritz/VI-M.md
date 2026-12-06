@@ -23,6 +23,86 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-1` | erste fertige VI-M-Version |
 | `vim-2` | VI-M 2: larp v1.1.11, Fix für die Sekunden-Hänger, Ton, Texturbudget |
 | `vim-3` | VI-M 3: larp v1.1.12, 39 weitere PRs, Budgets wieder wie in VI-M 1 |
+| `vim-3.1` | VI-M 3.1: schwarzes Fenster behoben (#1230 heraus) |
+| `vim-4-vor-revert` | Zwischenstand von VI-M 4 vor dem Herausnehmen der neun Verdächtigen |
+| `vim-4` | VI-M 4: Bild wieder ganz, Intel-Umbau, larp main `8a8475301`, 18 neue PRs |
+
+## VI-M 4 (2026-12-06)
+
+VI-M 3.1 zeigte nach etwa einer Minute im Spiel schwarze und fehlende Flächen (Böden, Wände, Figuren,
+Wasser) und lief langsamer als VI-M 2. VI-M 4 hat das Bild wieder und bringt den Umbau für
+Intel-Prozessoren.
+
+**Was es nicht war** (drei Läufe von Moritz mit VI-M 3.1, je mit Bildern):
+
+| Lauf | Einstellung | Ergebnis |
+|---|---|---|
+| 20:28 | Texturbudget 2000 MB, Kartenbudget 6144 MB (aus VI-M 3) | kaputt, 45 Mio. abgelehnte Anforderungen in 60 s |
+| 20:45 | nur Kartenbudget 6144 MB (Automatik gibt dann 2048 MB) | kaputt, 55 Mio. in 60 s |
+| 21:00 | wie VI-M 2: keine Budgets (Automatik 2406 MB) | kaputt, 34 Mio. in 60 s |
+| 21:13 | der eigene Topf des Spiels, 3977 MB | kaputt, **keine** abgelehnte Anforderung |
+
+Die Budgets und der Platz im Texturtopf des Spiels sind es also nicht. Die Budgets, die VI-M 3
+zurückgebracht hatte, bleiben trotzdem draußen: Es gilt wieder die Automatik wie in VI-M 2
+(`data\7952987A\menu_style.ini` ohne die zwei Zeilen; die alten Stände liegen als `.vim1`, `.vim2`,
+`.budget2000`, `.vim31-card6144` daneben).
+
+**Die Spur.** In allen vier Läufen steht etwa eine Minute nach Spielbeginn einmal
+`larp_gpu::draw: table entry: one its layout names holds no view, it is given the null slot`: Ein
+Eintrag einer Descriptor-Tabelle findet seine Ansicht nicht mehr und liest den Null-Slot, also Schwarz.
+Im Lauf von VI-M 1 steht die Zeile nicht. Den Weg dorthin (Ansichten nachschlagen, gestufte Ansichten
+freigeben, Tabellen-Layouts, Draw-Zustände, die Einspeisung des Grafik-Heaps) haben in VI-M 3 neun PRs
+umgebaut, alle als „weniger Arbeit pro Bild" ohne Messung des Autors.
+
+**Behebung.** Diese neun sind wieder heraus, je ein eigener Commit:
+#1260 (`titleviews.rs`, `safecopy.rs`), #1236 und #1197 (`descriptor/stage.rs`), #1227 (`draw.rs`,
+`list.rs`), #1225, #1211, #1209 (`descriptor.rs`), #1169 (`tablefill.rs`) und die neuere Fassung von
+#936 (`heapfeed.rs`; die ältere aus VI-M 2 bleibt). **Welcher der neun der Fehler ist, ist nicht
+bestimmt.** Wer einen davon wiederhaben will: einzeln zurückholen (den jeweiligen Commit „taken out
+again" zurücknehmen), bauen, eine Runde spielen, auf die Logzeile oben achten.
+
+**Ergebnis** (Lauf 21:23 mit dem Stand von VI-M 4, Moritz: „Bild stimmt"): die Logzeile fehlt in über
+drei Minuten Spiel; 13 bis 16 Bilder bei 6000 bis 8000 Draws (VI-M 3.1 an denselben Stellen 9 bis 10),
+21 bis 24 bei rund 2000 Draws. Der Texturtopf ist mit 2406 MB weiter voll (12 bis 17 Mio. abgelehnte
+Anforderungen in 60 s); ob das bei VI-M 2 auch so war, ist unbekannt, weil die Zeile aus #631 dort
+fehlte. Die Karte hatte 4,3 bis 4,5 von 7,2 GB belegt: Platz für ein höheres Budget ist da, das wäre
+der nächste Versuch (`options.ini`: `stream_budget = 3000`).
+
+**Neu in VI-M 4.**
+
+- larp main `8a8475301` (rund 20 Commits nach v1.1.12): #1277 (Varianten mit Maske warten nicht mehr
+  auf ihr Budget; in `make.rs` vor unsere eigene Auslass-Regel gesetzt), #1278, #1070 jetzt aus main,
+  #1329 (Swap Chain neu, wenn das Fenster zerstört wurde), #1380, #1250, #1000, #983 und kleine
+  Korrekturen beim Lesen von Schaltern.
+- **Intel-Umbau:** #1386 und #1439. Das Spiel benutzt Befehle, die es nur auf dem Prozessor der
+  Konsole (AMD Zen 2) gibt: `clzero`, `insertq`/`extrq`, `monitorx`/`mwaitx`, `clwb`. Auf dem i5-10400F
+  löste bisher jeder davon eine Ausnahme aus, die die Schicht abfing und nachbildete. #1386 schreibt
+  sie beim Laden in gewöhnlichen Code um (im Lauf 21:23: 10 Null-Schleifen, 17 `insertq`, je 2
+  `monitorx`/`mwaitx`, 6 `clwb`), #1439 macht den verbleibenden Abfangweg billiger.
+  `LARP_PATCH_CONSOLE_INSNS=0` stellt das Umschreiben ab.
+- Arbeit pro Bild: #1447 (Abschicken), #1459 (Ansichten von Zielen je Thread gemerkt, Sendungen
+  zusammengelegt), #1437, #1485 (doppelte Barrieren fallen weg), #1444, #1477.
+- Speicher: #1450 (Windows verdrängt Bildpuffer und Ziele zuletzt, `LARP_RESIDENCY_PRIORITY=0` stellt es
+  ab), #1486, #1403, #1434, #1436.
+- Fehlerbehebungen: #1421 (ein Objekt wird nicht mehr freigegeben, während eine Sendung an die Karte
+  gerade zusammengestellt wird), #959 (die Queue beantwortet Anhalten und Fortsetzen; die Warnung
+  `method: not implemented ... slot=0xb8` war das), #1416, #1440, #1354.
+
+**Nicht in VI-M 4.**
+
+- #1413: lässt Pipeline-Blobs aus, wenn seine Schreib-Warteschlange voll ist. Beim großen Neubau am
+  Menü (Zehntausende in einer Minute) wären das Lücken im Vorrat, die der nächste Start neu baut.
+- #1430: dasselbe wie #1485, das schon drin ist.
+- #1400, #1410, #1432, #1344: Konflikte mit unserem Stand, und #1410 greift wieder in den Weg der
+  Ansichten ein. Erst einzeln und mit Spieltest.
+- Die Übersetzer-PRs (#1347, #1353, #1396, #1465, #1293 und die neuere #637): Jeder ändert den
+  Schlüssel des Shader-Vorrats, das kostet den einstündigen Neubau am Menü. Eigener Schritt.
+- VI-M-Exp wird nicht weitergeführt (Moritz, 2026-12-06). Zweig, Arbeitsordner und Spielordner bleiben
+  liegen.
+
+**Gelernt.** 39 ungeprüfte PRs in einer Version lassen sich hinterher nicht mehr auseinanderhalten.
+Ab jetzt kleine Stapel, dazwischen ein echter Start. Für Läufe ohne Hand gibt es `LARP_INPUT_SCRIPT`
+(ein Gamepad nach Skript, `crates/larp-hle/src/modules/gameinput/script.rs`).
 
 ## VI-M 3.1 (2026-12-06)
 
@@ -291,6 +371,9 @@ Stufe C, Grafikspeicher, Nachladen, Fehler:
 
 ## Nicht übernommen
 
+- **#1260, #1236, #1227, #1225, #1211, #1209, #1197, #1169, neuere #936**: waren in VI-M 3, seit VI-M 4
+  wieder heraus (schwarze und fehlende Flächen, siehe VI-M 4).
+- **#1413, #1430, #1400, #1410, #1432, #1344** und die Übersetzer-PRs: siehe VI-M 4.
 - **#1230** (leere Listen nicht abschicken): war in VI-M 3, machte das Fenster schwarz, siehe VI-M 3.1.
   Erst wieder, wenn der PR die eigenen Listen der Schicht ausnimmt.
 - **#424** (großer Prozessor-PR): 33 Konfliktstellen gegen den jetzigen Stand. Erster Kandidat für die

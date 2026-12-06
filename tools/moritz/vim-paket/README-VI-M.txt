@@ -1,4 +1,4 @@
-VI-M 3.1 - lokaler Fork (larp v1.1.12 + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 4 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,40 +6,37 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
-           Es wird keine geloescht.
 
-VI-M 3.1 behebt das schwarze Fenster von VI-M 3: Eine der neuen Aenderungen (PR #1230)
-hat auch die Liste uebersprungen, die das fertige Bild ins Fenster kopiert. Das Spiel lief,
-aber Bild, Menue (F1), Werte (F9) und der Fortschrittsbalken blieben schwarz. #1230 ist
-wieder draussen.
+VI-M 4 behebt die schwarzen und fehlenden Flaechen von VI-M 3 und 3.1 (Boeden, Waende,
+Figuren, Wasser) und ist wieder schneller. Neun der Aenderungen aus VI-M 3, die das
+Zuordnen von Texturen zu Flaechen umgebaut hatten, sind wieder draussen. Welche der neun
+der Fehler war, ist nicht einzeln bestimmt.
 
-Der erste Start dauert lange (einmalig, zusammen rund eine bis anderthalb Stunden): der
-Unterbau ist jetzt larp v1.1.12, dafuer werden alle Shader und Pipelines neu gebaut. Oben
-in der Mitte steht dabei ein Balken mit dem Stand (gebaut / von). Er laeuft ungleichmaessig:
-erst rund 20 Minuten sehr langsam (die schwersten Shader), dann geht ein grosser Teil in
-einer Minute durch, dann wieder langsamer. Man kann zwischendurch schliessen, das Gebaute
-bleibt gespeichert und der naechste Start macht dort weiter. Ab dann ist der Start kurz.
+Der Start ist kurz (rund anderthalb Minuten): An den Shadern ist nichts geaendert, der
+Vorrat von VI-M 3.1 gilt weiter.
+
+Neu in VI-M 4:
+  - Intel-Umbau (PR #1386, #1439): Das Spiel benutzt Befehle, die nur der Prozessor der
+    Konsole kennt. Auf deinem i5 wurden sie bisher bei jedem Aufruf einzeln abgefangen
+    und nachgebildet. Jetzt werden sie beim Laden einmal in normalen Code umgeschrieben.
+  - Unterbau: larp main vom 6.12. (rund 20 Aenderungen nach v1.1.12).
+  - Weniger Arbeit pro Bild: #1447, #1459, #1437, #1485, #1444, #1477.
+  - Kartenspeicher: Windows verdraengt die Bildpuffer zuletzt (#1450), dazu #1486,
+    #1403, #1434, #1436.
+  - Fehlerbehebungen: #1421 (nichts wird mehr freigegeben, waehrend die Karte es noch
+    braucht), #959, #1416, #1440, #1354.
+  - Keine eigenen Budgets mehr: Es gilt die Automatik wie in VI-M 2 (2406 MB auf deiner
+    Karte). Die Budgets waren nicht der Grund fuer das kaputte Bild, aber sie halfen
+    auch nicht. Die alten Dateien liegen in data\7952987A\ neben menu_style.ini.
+    Die Karte hat noch Platz: wer mehr Texturen will, traegt in options.ini
+    stream_budget = 3000 ein (nicht getestet).
+
+Aus VI-M 3 geblieben: Unterbau larp v1.1.12 (Schatten-Korrektur fuer NVIDIA), Ton-Threads
+in der Klasse "Pro Audio" (#654), unbenutzte Texturstufen frueher zurueck (#1256),
+Bildfehler-Korrekturen (#1249, #349, #1090, #637, #392), kleinere PRs fuer weniger Arbeit
+pro Bild (u. a. #1161).
 
 Empfohlen: NVIDIA Systemsteuerung > 3D-Einstellungen > Shader-Cache-Groesse = Unbegrenzt.
-
-Neu in VI-M 3:
-  - Unterbau larp v1.1.12 (Schatten-Korrektur fuer NVIDIA, VRAM/RAM-Stabilitaet,
-    Steuerungs-Profile).
-  - Texturbudget wieder 2000 MB und Kartenbudget 6144 MB wie in VI-M 1. Das sind
-    deine eigenen Werte aus dem Startmenue; VI-M 2 hatte sie herausgenommen.
-    Grund: Dein Lauf mit VI-M 2 hatte die Karte fast voll (6,4 bis 6,7 von 6,9 GB,
-    bei VI-M 1 waren es 4,8 bis 5,5 GB). Die langen Bilder, die es noch gab, fielen
-    in diese Zeit, und das Tempo war etwas niedriger. Zurueck auf die Automatik:
-    in data\7952987A\menu_style.ini die Zeilen stream_budget und card_budget
-    loeschen (der Stand von VI-M 2 liegt daneben als menu_style.ini.vim2).
-  - Kartenspeicher: unbenutzte Texturstufen werden frueher zurueckgegeben (PR #1256),
-    das Log nennt abgelehnte Textur-Anforderungen (PR #631).
-  - Ton: Die Ton-Threads laufen in der Windows-Klasse "Pro Audio" und kommen so auch
-    bei voller CPU dran (PR #654). Dazu PR #722.
-  - Bildfehler: Treppen-Schatten bei Lampen auf NVIDIA (#1249), weisse Blitze unter
-    Wasser (#349), dunkle Kacheln auf dem Wasser (#1090, #637), Fehler im
-    Speicherabgleich (#392).
-  - Weniger Arbeit pro Bild in der Schicht: 19 kleine PRs (u. a. #1169, #1161).
 
 Aus VI-M 2 geblieben: Ein Objekt, dessen Shader noch gebaut wird, wird fuer diese
 Zeit weggelassen, statt dass das ganze Bild steht (in deinem Lauf mit VI-M 2: 270-mal,
@@ -57,4 +54,4 @@ Wenn etwas schlechter ist als vorher: bin\launch.ps1 oeffnen. Oben steht zu jede
 Neuerung der Schalter, der sie abstellt.
 
 Der larp-Ordner (larp-v1.1.8-windows-nvidia-FULL) bleibt unveraendert und laeuft weiter.
-Spielstand und Einstellungen in data\ wurden nicht angefasst (ausser den zwei Budgets oben).
+Spielstand und Einstellungen in data\ wurden nicht angefasst (ausser den Budgets, siehe oben).
