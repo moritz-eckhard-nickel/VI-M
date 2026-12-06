@@ -166,7 +166,13 @@ impl Pending {
         // (`LARP_KEEP_WORLD_LOAD`) is made and kept below, as if a draw had
         // asked for it.
         let world = self.world.load(Ordering::Relaxed);
-        let warming = !self.computes() && !wanted && !world && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // With `blobs::precompile` (once per driver on NVIDIA) none is
+        // passed over: each is created and, unless kept, let go below.
+        let warming = !self.computes()
+            && !wanted
+            && !world
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !super::blobs::precompile();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -1265,11 +1271,13 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            // The once-per-driver pass is shown as the one-time compile.
+            let loading_cache = loaded > 0 && loaded >= compiled && !(HOLD.load(Ordering::Relaxed) && super::blobs::precompile());
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    super::blobs::precompile_done();
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(
                         made,
