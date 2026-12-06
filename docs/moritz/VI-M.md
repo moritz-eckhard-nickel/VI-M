@@ -77,7 +77,7 @@ Blöcken. Er ändert den Übersetzer: wieder ein Neubau des Shader-Vorrats (48 M
 wieder einer der Zeitmess-Tests in `host::meter_tests`, die nur unter voller CPU kippen (bei VI-M 6 am
 Menü liefen alle durch). Die neuen Tests von #1432 rufen den Pool jetzt mit unserer Signatur
 (`wide_with(false, ..)`). Clippy: 90 Hinweise (108 mit allen Features), kein Fehler, keiner auf Zeilen,
-die seit `vim-6` neu sind. `larp.exe` SHA-256 `500ad5d0…`, liegt in `targetim7\`; in den Spielordner
+die seit `vim-6` neu sind. `larp.exe` SHA-256 `500ad5d0…`, liegt in `target\vim7\`; in den Spielordner
 kommt sie mit `paket.ps1`, sobald das Spiel zu ist.
 
 ## VI-M 6 (2026-12-06)
