@@ -35,8 +35,8 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         pacer();
     }
     // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    larp_gpu::framewaits::title_sleep(place, ms, |asked| unsafe {
+        windows_sys::Win32::System::Threading::Sleep(asked)
     });
 }
 

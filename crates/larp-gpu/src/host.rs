@@ -14111,6 +14111,10 @@ impl Meter {
             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
                 tracing::info!("{line}");
             }
+            let parked = crate::framewaits::parked_polls();
+            if parked != 0 {
+                tracing::info!("  the title's Sleep(0) polls parked since the last line (LARP_SPIN0_PARK): {parked}");
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::shadow::owned_copy_stats_line();
