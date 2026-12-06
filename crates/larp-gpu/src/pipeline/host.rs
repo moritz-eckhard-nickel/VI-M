@@ -781,6 +781,7 @@ impl HostPipeline {
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
+                false,
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -817,6 +818,15 @@ impl HostPipeline {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        // Recreate the colour-LUT pass when investigating driver blobs that
+        // may restore a stale sampler binding on a native NVIDIA warm start.
+        static FRESH_NVIDIA_LUT_PSO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fresh_lut = !samplers.is_empty()
+            && find("pixel").is_some_and(|shader| shader.hash == "7c649c422f6208e4")
+            && *FRESH_NVIDIA_LUT_PSO
+                .get_or_init(|| std::env::var_os("LARP_NVIDIA_LUT_FRESH_PSO").is_some_and(|value| value == "1"))
+            && !crate::host::on_wine()
+            && host.is_discrete_nvidia();
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
                 true
@@ -847,7 +857,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name, fresh_lut) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -940,11 +950,12 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, fresh_lut);
             }
             super::blobs::pipeline(
                 name,
                 "graphics",
+                fresh_lut,
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1066,6 +1077,7 @@ fn stream_pipeline<S>(
     stream: &mut S,
     name: &str,
     kind: &str,
+    fresh_lut: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1083,6 +1095,7 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
+        fresh_lut,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },
@@ -1113,6 +1126,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    fresh_lut: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1157,13 +1171,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", fresh_lut)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", fresh_lut)
     }
 }
 
@@ -1183,6 +1197,7 @@ fn mesh_pipeline(
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    fresh_lut: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1216,7 +1231,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", fresh_lut)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1235,7 +1250,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", fresh_lut)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
