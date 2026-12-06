@@ -1,6 +1,6 @@
-VI-M-Exp 1 - VERSUCHS-Fassung von VI-M 3. Nur lokal, nirgends hochladen.
+VI-M-Exp 1.1 - VERSUCHS-Fassung von VI-M 3.1. Nur lokal, nirgends hochladen.
 
-Das hier ist VI-M 3 plus die Stuecke, die mehr Risiko tragen. Eigener Ordner, eigener
+Das hier ist VI-M 3.1 plus die Stuecke, die mehr Risiko tragen. Eigener Ordner, eigener
 Cache, eigene Kopie von Spielstand und Einstellungen (Stand: als der Ordner angelegt
 wurde). Was du hier spielst, steht NICHT im Spielstand von VI-M-spiel und umgekehrt.
 
@@ -19,9 +19,13 @@ Nicht drin (noch): der grosse Umbau #424 / #1173 (89 Konfliktstellen), #1110, #7
 Bitte beim Testen auf Bildfehler achten und sagen, wo. Wenn etwas kaputt ist: VI-M-spiel
 laeuft unveraendert weiter.
 
------ ab hier der Text von VI-M 3 -----
+Exp 1.1 behebt das schwarze Fenster von Exp 1 (derselbe Fehler wie in VI-M 3, siehe unten).
+Der erste Start baut hier ALLES neu (eigener Cache, anderer Uebersetzer): rechne mit
+anderthalb bis zwei Stunden. Der Balken oben zeigt den Stand, schliessen ist erlaubt.
 
-VI-M 3 - lokaler Fork (larp v1.1.12 + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+----- ab hier der Text von VI-M 3.1 -----
+
+VI-M 3.1 - lokaler Fork (larp v1.1.12 + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -31,9 +35,17 @@ Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
            Es wird keine geloescht.
 
-Der erste Start von VI-M 3 dauert wieder laenger (einmalig): der Unterbau ist jetzt
-larp v1.1.12, dafuer werden Shader und Pipelines neu gebaut. Im Menue stehen lassen,
-bis es weitergeht. Ab dem zweiten Start ist es kurz.
+VI-M 3.1 behebt das schwarze Fenster von VI-M 3: Eine der neuen Aenderungen (PR #1230)
+hat auch die Liste uebersprungen, die das fertige Bild ins Fenster kopiert. Das Spiel lief,
+aber Bild, Menue (F1), Werte (F9) und der Fortschrittsbalken blieben schwarz. #1230 ist
+wieder draussen.
+
+Der erste Start dauert lange (einmalig, zusammen rund eine bis anderthalb Stunden): der
+Unterbau ist jetzt larp v1.1.12, dafuer werden alle Shader und Pipelines neu gebaut. Oben
+in der Mitte steht dabei ein Balken mit dem Stand (gebaut / von). Er laeuft ungleichmaessig:
+erst rund 20 Minuten sehr langsam (die schwersten Shader), dann geht ein grosser Teil in
+einer Minute durch, dann wieder langsamer. Man kann zwischendurch schliessen, das Gebaute
+bleibt gespeichert und der naechste Start macht dort weiter. Ab dann ist der Start kurz.
 
 Empfohlen: NVIDIA Systemsteuerung > 3D-Einstellungen > Shader-Cache-Groesse = Unbegrenzt.
 
@@ -54,7 +66,7 @@ Neu in VI-M 3:
   - Bildfehler: Treppen-Schatten bei Lampen auf NVIDIA (#1249), weisse Blitze unter
     Wasser (#349), dunkle Kacheln auf dem Wasser (#1090, #637), Fehler im
     Speicherabgleich (#392).
-  - Weniger Arbeit pro Bild in der Schicht: 20 kleine PRs (u. a. #1230, #1169, #1161).
+  - Weniger Arbeit pro Bild in der Schicht: 19 kleine PRs (u. a. #1169, #1161).
 
 Aus VI-M 2 geblieben: Ein Objekt, dessen Shader noch gebaut wird, wird fuer diese
 Zeit weggelassen, statt dass das ganze Bild steht (in deinem Lauf mit VI-M 2: 270-mal,

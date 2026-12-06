@@ -15,7 +15,7 @@ param(
     [string]$To = 'E:\gta6\VI-M-Exp-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
     [string]$DataFrom = 'E:\gta6\VI-M-spiel',
-    [string]$Label = 'VI-M-Exp 1',
+    [string]$Label = 'VI-M-Exp 1.1',
     [switch]$NoCacheCopy
 )
 $ErrorActionPreference = 'Stop'
