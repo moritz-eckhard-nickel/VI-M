@@ -29,6 +29,35 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-5` | VI-M 5: larp main `ed3d31d0a`, 14 weitere PRs; Shader unverändert |
 | `vim-6` | VI-M 6: larp main `56e8ad001` mit dem Shader-Stapel v1.2.0, #432, #1418; Shader-Vorrat neu |
 | `vim-7` | VI-M 7: larp main `c8cbcec70`, 10 weitere PRs; Shader unverändert, kein Neubau |
+| `vim-8` | VI-M 8: VI-M 7 plus #1691 (neun Rechen-Shader genau für 32er-Wellen); Shader-Vorrat neu |
+
+## VI-M 8 (2026-12-07)
+
+VI-M 7 plus **larp PR #1691** (vom 6.12. spät abends, noch offen), nur sein Shader-Commit `45d120bf6`.
+**Er ändert den Übersetzer, also baut der erste Start den Shader-Vorrat wieder neu (bei VI-M 6 waren es
+48 Minuten am Menü).**
+
+Was er tut: Neun Rechen-Shader, für die es keinen Ersatz-Shader gibt, wurden auf Karten mit 32er-Wellen
+(NVIDIA, also seine RTX 2080 Super) bisher nur näherungsweise übersetzt, jede Hälfte einer 8 x 8-Kachel
+für sich. Die obere und die untere Hälfte einer Kachel entschieden dann verschieden; larp nennt das
+Ergebnis „coarse reflection and lighting squares". Das passt zu Moritz' eckigen Blöcken, die hin und
+her springen. Jetzt genau übersetzt:
+
+- `CS_GenerateShadowMasks` und `_Raytraced` (die Schattenmasken selbst),
+- `CS_DeferredFallback_Fallback`, `_BVH`, `_Voxels` (Licht aus den Sonden),
+- `CS_Gather`, `CS_Gather_Reference`, `CS_ResolveVBuffer_Voxels`,
+- `CS_ClusterLightsWorldSpaceIntensityBased` (gebündelte Lichter),
+- `CS_IrradianceCache_Shade`: ein weiterer Sprung wird von der ganzen Welle genommen,
+- `CS_TV_Tiled` (das Wasser-Programm): Lesezugriffe von Bahnen, die gar nicht dran sind, laufen nicht
+  mehr mit Zufallsadressen. Ob das die bunten Kanten vor Wasser bessert, zeigt erst der Test.
+
+Beim Einfügen: Die gekachelten Schattenprogramme bleiben so, wie #432 sie in VI-M 6 gelöst hat (larp main
+führt sie noch als `LanePairs`, der PR setzt darauf auf). `TV_Tiled_LocalLights` stand schon in der
+Tabelle (aus dem Wasser-Fix `c99955ef6`), der doppelte Eintrag ist weg. Der zweite Commit des PRs (TAA
+und Kamerazittern unter DLSS/FSR) ist nicht dabei: Er ändert Moritz' Bildeinstellungen.
+
+**Geprüft.** Tests (00:40, Spiel zu): 792 bestanden, 0 durchgefallen, 37 ausgelassen; Clippy 90 Hinweise
+(108 mit allen Features), kein Fehler, keiner auf neuen Zeilen. `larp.exe` SHA-256 `4e99e518…`.
 
 ## VI-M 7 (2026-12-07)
 
@@ -68,10 +97,7 @@ Angesehen und draußen gelassen, mit Grund:
   `LARP_PIPELINE_WAIT_MS`. #481, #1684, #1686, #1544, #1549: kollidieren mit #667, #998, #1522, #1552.
   #1663: nur 4K. #1679: Feinschliff ohne Wirkung. Rest: Controller, Sprachausgabe, Doku, Übersetzungen.
 
-**Offen für VI-M 8: #1691.** Er übersetzt neun weitere Rechen-Shader (Spiegelungen, Lichtsonden,
-gebündelte Lichter, Schatten-Sammeln) auf Karten mit 32er-Wellen genau statt in zwei Hälften; larp
-beschreibt den Fehler als grobe Quadrate in Spiegelung und Licht. Das passt zu Moritz' springenden
-Blöcken. Er ändert den Übersetzer: wieder ein Neubau des Shader-Vorrats (48 Minuten bei VI-M 6).
+#1691 ist in VI-M 8.
 
 **Geprüft.** Tests (00:12, während Moritz VI-M 6 spielt): 788 bestanden, 37 ausgelassen, 1 durchgefallen:
 wieder einer der Zeitmess-Tests in `host::meter_tests`, die nur unter voller CPU kippen (bei VI-M 6 am

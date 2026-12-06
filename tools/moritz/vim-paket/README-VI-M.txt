@@ -1,4 +1,4 @@
-VI-M 7 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 8 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,9 +7,18 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
-VI-M 7 ist VI-M 6 plus larps Stand von Mitternacht und 10 weitere PRs. An den Shadern
-ist nichts geaendert: KEIN neuer Shader-Bau, der Start bleibt kurz. Wenn VI-M 7 Aerger
-macht: bin\larp.exe.vim6 ist die Version davor, VI-M 4 liegt in E:\gta6\VI-M-4-Stable.
+ACHTUNG, ERSTER START VON VI-M 8: Die Shader werden noch einmal komplett neu gebaut,
+am Menue rund 50 Minuten (oben steht "Kompiliere Pipelines x / 89400"). Einfach stehen
+lassen. Schliessen ist erlaubt: Was gebaut ist, bleibt. Danach sind die Starts kurz.
+
+VI-M 8 ist VI-M 7 plus larp PR #1691: Neun Rechen-Shader (Schattenmasken, Licht aus
+Sonden, gebuendelte Lichter, Wasser-Kacheln) werden fuer Karten mit 32er-Wellen (deine
+RTX 2080) genau uebersetzt statt in zwei Haelften. Das zielt auf die eckigen Bloecke in
+Schatten und Licht, die hin und her springen.
+
+VI-M 7 ist VI-M 6 plus larps Stand von Mitternacht und 10 weitere PRs, ohne Aenderung an
+den Shadern. Wenn VI-M 8 Aerger macht: bin\larp.exe.vim6 ist VI-M 6 (dafuer wird der
+Shader-Vorrat wieder umgebaut), VI-M 4 liegt in E:\gta6\VI-M-4-Stable.
 
 Neu in VI-M 7:
   - Weniger CPU-Arbeit: Hilfs-Threads ohne Sperre pro Auftrag (#1432), Ton-Dekoder
