@@ -1764,7 +1764,7 @@ impl HostHeap {
             if !is_stale_table_made(made, generations) {
                 continue;
             }
-            let _guard = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _guard = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
