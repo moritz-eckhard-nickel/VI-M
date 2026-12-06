@@ -24,6 +24,34 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-2` | VI-M 2: larp v1.1.11, Fix für die Sekunden-Hänger, Ton, Texturbudget |
 | `vim-3` | VI-M 3: larp v1.1.12, 39 weitere PRs, Budgets wieder wie in VI-M 1 |
 
+## VI-M 3.1 (2026-12-06)
+
+VI-M 3 zeigte nur ein schwarzes Fenster: kein Bild, kein Menü auf F1, keine Werte auf F9, kein
+Fortschrittsbalken. Das Spiel selbst lief (60 Bilder im Fenstertitel, Pipelines wurden gebaut).
+
+- **Ursache:** larp PR #1230 (`56addfbb4`, „skip submitting untouched empty command lists"). `submit()`
+  lässt seitdem jede Liste aus, für die `HostList::untouched()` gilt. `untouched()` kennt nur, was über
+  die Titel-Aufrufe aufgezeichnet wird (aufgeschobene Schritte, benannte Texturen). Die eigene Liste des
+  Present (`Host::present`: Kopie des Bildes in den Back Buffer, Ebenen, Einblendungen) wird direkt auf
+  der D3D12-Liste aufgezeichnet und galt deshalb als leer. Sie wurde nie ausgeführt, der Back Buffer
+  blieb schwarz. Der PR hat am selben Tag selbst eine Korrektur bekommen (`994349a3c`), die das nicht
+  betrifft.
+- **Behebung:** `56addfbb4` zurückgenommen. #1230 steht jetzt unter „Nicht übernommen".
+- **Wie gefunden:** Stichproben am laufenden Spiel (`threads.ps1`, `rip.ps1` im Scratchpad: Namen,
+  Priorität und Befehlszeiger der Threads, mit der PDB zu Quellzeilen aufgelöst), Bildschirmfoto (alle
+  Punkte des Fensters 0), dann der Weg des Present im Code.
+- **Kein Fehler, aber lang:** der erste Start. Die Übersetzer-Änderungen (#637, #773, #1033 und die
+  Schatten-Korrektur von v1.1.12) ändern den Schlüssel des Shader-Vorrats, also wird alles neu
+  übersetzt, und wo sich der übersetzte Code ändert, baut der Treiber die Pipeline neu. Gemessen: 12
+  Arbeiter, 8 bis 10 Kerne, davon 61 % im Compiler des Treibers (`nvgpucomp64.dll`), 10 % im Übersetzer.
+  Zuerst kommt die schwere Familie (übersetzt 300 bis 400 KB je Shader, rund 700 Pipelines, etwa 1 pro
+  Sekunde und 7 Kern-Sekunden je Stück), danach gehen Zehntausende in einer Minute durch, der Rest
+  wieder mit 4 bis 15 pro Sekunde. Das Original-larp hatte mittags dasselbe Muster (13:09 bis 13:28
+  langsam, 13:29 bis 13:35 rund 55.000 Stück). Jeder künftige Eingriff in den Übersetzer kostet diesen
+  Neubau wieder: nur mit Grund.
+- Im Paket fehlt `bin\SDL3.dll` (larp meldet es als Warnung; ohne sie kommen Controller nur über XInput).
+  Das war im Paket von v1.1.8 auch so.
+
 ## VI-M 3 (2026-12-06)
 
 Nach dem Spieltest von VI-M 2 (ein Lauf, 40 Minuten, Series-S-Modus). Moritz: weniger Hänger als
@@ -60,7 +88,7 @@ aus dem Startmenü, VI-M 2 mit der Automatik aus #1122 (2406 MB auf dieser Karte
   - Speicher: #1256 (schon in main), #631 (Logzeile zu abgelehnten Anforderungen).
   - Bild: #1249, #349, #1090, #637, #392.
   - Arbeit pro Bild: #1161, #1169, #1183, #1194, #1197, #1200, #1202, #1209, #1211, #1225, #1227,
-    #1230, #1236, #1260, #1278, #1279, #1070, #1073, #995. Nur als Schalter (aus): #1280, #773.
+    #1236, #1260, #1278, #1279, #1070, #1073, #995. Nur als Schalter (aus): #1280, #773.
   - Neuere Fassungen schon enthaltener PRs: #936, #996, #999, #1014, #1025, #1033, #1064, #1065.
 - Weggelassen: #519 (der neuere #637 desselben Autors deckt es ab), #771 (Schalter, kollidiert mit
   #1280), #403 (anderer Ansatz als der Code, der in `mips.rs` schon steht; erst lesen).
@@ -263,6 +291,8 @@ Stufe C, Grafikspeicher, Nachladen, Fehler:
 
 ## Nicht übernommen
 
+- **#1230** (leere Listen nicht abschicken): war in VI-M 3, machte das Fenster schwarz, siehe VI-M 3.1.
+  Erst wieder, wenn der PR die eigenen Listen der Schicht ausnimmt.
 - **#424** (großer Prozessor-PR): 33 Konfliktstellen gegen den jetzigen Stand. Erster Kandidat für die
   nächste Runde.
 - #608, #525, #526, #644, #645, #763, #779, #595, #393, #641, #887, #998, #1049, #1056, #403, #825, #959,
@@ -305,5 +335,7 @@ keins.
 
 ## Erster Start
 
-Dauert lange, einmalig: Alle Shader werden neu übersetzt (die Schatten-Korrektur ändert den Übersetzer),
-danach baut das Menü-Warten einmal alle Pipelines für den Treiber-Cache. Ab dem zweiten Start kurz.
+Dauert lange, einmalig (VI-M 3: rund eine bis anderthalb Stunden): Alle Shader werden neu übersetzt
+(die Schatten-Korrektur ändert den Übersetzer), danach baut das Menü-Warten einmal alle Pipelines für
+den Treiber-Cache. Oben in der Mitte steht der Balken mit dem Stand. Schließen ist erlaubt, das Gebaute
+bleibt. Ab dem zweiten Start kurz.
