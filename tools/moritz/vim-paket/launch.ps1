@@ -118,6 +118,11 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 #                                                        (options.ini: stream_budget = a number)
 #   a 'hitch:' line in the run's log for every frame of 400 ms or more          (LARP_HITCH_MS=0)
 #
+# --- VI-M 3: what is on without a line here (the value in brackets turns it off) ------------------
+#   sound threads run in Windows' Pro Audio class, ahead of a processor that is full (LARP_SOUND_THREADS=0)
+#   the replaced sun-shadow shader is used on this card again (larp v1.1.12) (LARP_NVIDIA_SHADOW_REPLACE=0)
+#   unused texture levels are given back sooner, 128 to 512 MB of them kept       (LARP_KEPT_MIPS_MB=<MB>)
+#
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:
 # $env:LARP_PIPELINE_DROP_AFTER_S = '0'
@@ -127,6 +132,10 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 # $env:LARP_QUAD_PREWARM = '1'
 # More pipelines kept from earlier runs (4096 without this; each thousand is roughly 120 MB of RAM):
 # $env:LARP_KEEP_USED_MAX = '8192'
+# Sound without the reverb worked out on the processor (less work for it; sounds drier):
+# $env:LARP_DSP_REVERB = '0'
+# The game's own lowest-priority threads (texture streaming among them) one step up:
+# $env:LARP_TITLE_PRIORITIES = '1'
 # Optional: HDR10 output:
 # $env:LARP_HDR = '1'
 
