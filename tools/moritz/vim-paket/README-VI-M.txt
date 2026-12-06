@@ -1,4 +1,4 @@
-VI-M 6 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 7 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,9 +7,16 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
-ACHTUNG, ERSTER START VON VI-M 6: Die Shader werden einmal komplett neu gebaut, das
-dauert am Menue rund eine Stunde (erst langsam, dann schnell). Einfach stehen lassen.
-Schliessen ist erlaubt: Was gebaut ist, bleibt. Danach sind die Starts wieder kurz.
+VI-M 7 ist VI-M 6 plus larps Stand von Mitternacht und 10 weitere PRs. An den Shadern
+ist nichts geaendert: KEIN neuer Shader-Bau, der Start bleibt kurz. Wenn VI-M 7 Aerger
+macht: bin\larp.exe.vim6 ist die Version davor, VI-M 4 liegt in E:\gta6\VI-M-4-Stable.
+
+Neu in VI-M 7:
+  - Weniger CPU-Arbeit: Hilfs-Threads ohne Sperre pro Auftrag (#1432), Ton-Dekoder
+    schneller (#1585, nur der Dekoder), #1662, #1700, #1683.
+  - Zum Probieren in bin\launch.ps1: LARP_WAIT_SPIN_US (#1629).
+  - #1611 (zweite Kopie der Konstanten im Kartenspeicher) ist dabei, aber abgestellt:
+    LARP_SCRATCH_ON_CARD=0 in bin\launch.ps1. Zum Probieren ein # davor.
 
 VI-M 6 ist VI-M 5 plus die Shader-Korrekturen:
   - larps eigener, geprueft zusammengestellter Shader-Stapel fuer v1.2.0 (PR #1505,

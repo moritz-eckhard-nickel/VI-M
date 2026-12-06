@@ -5290,11 +5290,13 @@ mod tests {
 
     #[test]
     fn wide_executes_empty_single_chunked_and_concurrent_batches() {
-        wide(Vec::new());
+        // The pool path itself, whatever `LARP_WIDE_SMALL` says: every helper woken.
+        let pool = |jobs: Vec<Job>| wide_with(false, Work(0), jobs);
+        pool(Vec::new());
 
         let one = Arc::new(AtomicUsize::new(0));
         let one_ref = one.clone();
-        wide(vec![Box::new(move || {
+        pool(vec![Box::new(move || {
             one_ref.fetch_add(1, Ordering::Relaxed);
         })]);
         assert_eq!(one.load(Ordering::Relaxed), 1);
@@ -5309,7 +5311,7 @@ mod tests {
                 }) as Job
             })
             .collect();
-        wide(jobs);
+        pool(jobs);
         for (i, c) in seen.iter().enumerate() {
             assert_eq!(c.load(Ordering::Relaxed), 1, "job {i} ran unexpected count");
         }
@@ -5326,7 +5328,7 @@ mod tests {
                             }) as Job
                         })
                         .collect();
-                    wide(jobs);
+                    pool(jobs);
                     assert_eq!(count.load(Ordering::Relaxed), 32, "thread {t}");
                 });
             }

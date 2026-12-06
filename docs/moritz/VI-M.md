@@ -1,6 +1,6 @@
 # VI-M
 
-Lokaler Fork. Stand 2026-12-06. Nur lokal: nichts davon wird gepusht oder irgendwo hochgeladen.
+Lokaler Fork. Stand 2026-12-07. Nur lokal: nichts davon wird gepusht oder irgendwo hochgeladen.
 
 ## Was es ist
 
@@ -28,6 +28,57 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-4` | VI-M 4: Bild wieder ganz, Intel-Umbau, larp main `8a8475301`, 18 neue PRs |
 | `vim-5` | VI-M 5: larp main `ed3d31d0a`, 14 weitere PRs; Shader unverändert |
 | `vim-6` | VI-M 6: larp main `56e8ad001` mit dem Shader-Stapel v1.2.0, #432, #1418; Shader-Vorrat neu |
+| `vim-7` | VI-M 7: larp main `c8cbcec70`, 10 weitere PRs; Shader unverändert, kein Neubau |
+
+## VI-M 7 (2026-12-07)
+
+Alles, was nach VI-M 6 noch offen war und sich ohne Risiko einfügen ließ, dazu larps Stand von kurz vor
+Mitternacht. **Kein Shader ist geändert, der Vorrat von VI-M 6 gilt weiter, der Start bleibt kurz.**
+
+- larp main `c8cbcec70`: #1683 (Speicherverwaltung der Texturseiten ohne neue Liste pro Durchgang),
+  #1615 und #1613 (nur Messzeilen mit `LARP_CARD_TIMES`).
+- #1432: Die Hilfs-Threads, die Speicher vergleichen und kopieren, holen sich ihre Arbeit in Stücken
+  ohne Sperre pro Auftrag. Unsere Regel, wie viele Threads geweckt werden (`LARP_WIDE_SMALL`), bleibt.
+- #1585, nur der Dekoder (`xma.rs`): Der Ton-Dekoder liest Bits und rechnet die Rücktransformation
+  schneller, ohne Speicher vom System zu holen. Der Rest des PRs (apu, audio, dsp, BCPack, Dateien)
+  überschneidet sich mit #1143, #654, #722, #1354 und #998, die wir schon haben, und bleibt draußen.
+- #1662 (Textur-Entkacheln ohne neue Puffer pro Scheibe), #1700 (Shader-Bytecode nur einmal lesen).
+- #1629: Auf Wunsch warten die Arbeits-Threads des Spiels erst kurz aktiv, bevor sie schlafen
+  (`LARP_WAIT_SPIN_US`, aus). Zeile zum Probieren steht in `launch.ps1`.
+- #1611: Karten ohne großes BAR (seine RTX 2080 Super) bekämen eine zweite Kopie der Konstanten im
+  Kartenspeicher. Ihm fehlt CPU, nicht Busgeschwindigkeit, und die Kopie kostet Arbeit pro Liste:
+  `launch.ps1` stellt es ab (`LARP_SCRATCH_ON_CARD=0`), der Weg ist damit der von VI-M 6.
+- Klein: #1574 (Messzonen), #1639 und #1671 (genauere Zähler im Log), #1656 (`LARP_UPSCALER=0`).
+
+Angesehen und draußen gelassen, mit Grund:
+
+- #1448: dieselbe Absicherung steht schon im Code (`fae038a68`, „defer host retirement").
+- #1501: älter als die Speicherverwaltung in 64-KiB-Blöcken aus larp main; müsste neu geschrieben werden.
+  Die Wartezeit, die er spart, zeigt sein Log nicht.
+- #1602: ändert die Heap-Fütterung, das Gebiet der fehlenden Flächen von VI-M 3.
+- #1400, #1526, #1555, #1566: sperrenfreie Umbauten der heißesten Nachschlagewege. Sie kollidieren mit
+  ihren eigenen Vorgängern, die wir schon haben (200 bis 1100 Zeilen Konflikt je Datei). Von Hand
+  zusammengesetzt wäre das ungeprüfter Nebenläufigkeits-Code.
+- #1657 (neu, 20 Dateien): der große PR für die CPU-Wege. Der aussichtsreichste gegen das Ruckeln im
+  Gefecht, aber er kollidiert in fünf Kerndateien. Abwarten, bis larp ihn übernimmt.
+- #1690: Fix für NVIDIA unter Linux (Vulkan). Unter Windows müssen die Schalter einer Aktualisierung
+  zu denen des ersten Baus passen; der Fix nimmt einen weg.
+- #1652: zwei Grafikbefehle, die das Spiel laut seinen Logs nicht ruft. #1641: nur nach einem Absturz
+  eines Threads von Belang. #1410: nur Tests. #1344, #1640, #1642, #1643: nur mit
+  `LARP_PIPELINE_WAIT_MS`. #481, #1684, #1686, #1544, #1549: kollidieren mit #667, #998, #1522, #1552.
+  #1663: nur 4K. #1679: Feinschliff ohne Wirkung. Rest: Controller, Sprachausgabe, Doku, Übersetzungen.
+
+**Offen für VI-M 8: #1691.** Er übersetzt neun weitere Rechen-Shader (Spiegelungen, Lichtsonden,
+gebündelte Lichter, Schatten-Sammeln) auf Karten mit 32er-Wellen genau statt in zwei Hälften; larp
+beschreibt den Fehler als grobe Quadrate in Spiegelung und Licht. Das passt zu Moritz' springenden
+Blöcken. Er ändert den Übersetzer: wieder ein Neubau des Shader-Vorrats (48 Minuten bei VI-M 6).
+
+**Geprüft.** Tests (00:12, während Moritz VI-M 6 spielt): 788 bestanden, 37 ausgelassen, 1 durchgefallen:
+wieder einer der Zeitmess-Tests in `host::meter_tests`, die nur unter voller CPU kippen (bei VI-M 6 am
+Menü liefen alle durch). Die neuen Tests von #1432 rufen den Pool jetzt mit unserer Signatur
+(`wide_with(false, ..)`). Clippy: 90 Hinweise (108 mit allen Features), kein Fehler, keiner auf Zeilen,
+die seit `vim-6` neu sind. `larp.exe` SHA-256 `500ad5d0…`, liegt in `targetim7\`; in den Spielordner
+kommt sie mit `paket.ps1`, sobald das Spiel zu ist.
 
 ## VI-M 6 (2026-12-06)
 
