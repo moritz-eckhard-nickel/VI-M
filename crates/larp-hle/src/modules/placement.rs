@@ -784,7 +784,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod cache_domain_tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
 
     #[test]

@@ -6,11 +6,16 @@
 # -From:  a larp package, for what the build does not make: the D3D12 runtime, the DLSS and FSR
 #         libraries and the C++ runtime (bin\D3D12, bin\dlss, bin\fsr, bin\*.dll), and on the first
 #         run a copy of its cache and data (saves). The larp package is only read.
+# -DataFrom: another play folder whose data (saves, settings) and cache a NEW play folder starts
+#         with, in place of the larp package's. Only read. For a second play folder (VI-M-Exp).
+# -Label: the name BUILD.txt gives this build.
 # The program (target\release\larp.exe) and the compiled replacement shaders (target\shader-replace)
 # come from this repository: build first with tools\moritz\vim-paket\build.ps1.
 param(
     [string]$To = 'E:\gta6\VI-M-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
+    [string]$DataFrom = '',
+    [string]$Label = 'VI-M 3',
     [switch]$NoCacheCopy
 )
 $ErrorActionPreference = 'Stop'
@@ -60,9 +65,10 @@ foreach ($pair in @(@((Join-Path $PSScriptRoot 'options.ini'), 'options.ini'), @
 foreach ($dir in 'data', 'cache') {
     $dst = Join-Path $To $dir
     $src = Join-Path $From $dir
+    if ($DataFrom -and (Test-Path (Join-Path $DataFrom $dir))) { $src = Join-Path $DataFrom $dir }
     if ((Test-Path $dst) -or -not (Test-Path $src)) { continue }
     if ($dir -eq 'cache' -and $NoCacheCopy) { continue }
-    Write-Host "copying $dir from the larp package (once) ..."
+    Write-Host "copying $dir from $src (once) ..."
     Copy-Item -LiteralPath $src -Destination $dst -Recurse
 }
 
@@ -79,7 +85,7 @@ if (-not (Test-Path $settings)) {
 $head = (& git -C $repo rev-parse --short HEAD).Trim()
 $dirty = if (& git -C $repo status --porcelain --untracked-files=no) { ' + uncommitted changes' } else { '' }
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bin 'larp.exe')).Hash
-"VI-M 2 (local fork: larp main v1.1.11 ab2b8f9 + PRs + VIctory-NVIDIA-M pieces) - commit $head$dirty - built $(Get-Date -Format 'yyyy-MM-dd HH:mm') - bin\larp.exe SHA-256 $hash" |
+"$Label (local fork: larp main v1.1.12 0890fd3 + PRs + VIctory-NVIDIA-M pieces) - commit $head$dirty - built $(Get-Date -Format 'yyyy-MM-dd HH:mm') - bin\larp.exe SHA-256 $hash" |
     Set-Content -LiteralPath (Join-Path $To 'BUILD.txt') -Encoding utf8
 Write-Host "play folder: $To"
 Get-Content -LiteralPath (Join-Path $To 'BUILD.txt')

@@ -22,6 +22,53 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-stage-a`, `-b`, `-c` | nach den PR-Stufen A, B, C |
 | `vim-1` | erste fertige VI-M-Version |
 | `vim-2` | VI-M 2: larp v1.1.11, Fix für die Sekunden-Hänger, Ton, Texturbudget |
+| `vim-3` | VI-M 3: larp v1.1.12, 39 weitere PRs, Budgets wieder wie in VI-M 1 |
+
+## VI-M 3 (2026-12-06)
+
+Nach dem Spieltest von VI-M 2 (ein Lauf, 40 Minuten, Series-S-Modus). Moritz: weniger Hänger als
+vorher, dafür im Ganzen etwas weniger Bilder.
+
+**Was das Log von VI-M 2 zeigt** (`play-2026-12-06_18-16-04-series-s.log`):
+
+| | VI-M 1 (17 min) | VI-M 2 (40 min) |
+|---|---|---|
+| lange Bilder (`hitch:`) | 44 | 12, davon 6 beim Laden |
+| davon mit Warten auf eine Pipeline | 23 | 1 (beim Laden, 1,9 s) |
+| längstes Bild im Spiel | bis 11,2 s (beide Läufe) | 4,3 s |
+| Pipelines mit ausgelassenen Draws | – | 270, im Mittel 17 ms, 4 über 0,5 s, eine 6,6 s |
+| Kartenspeicher im Spiel | 4,8 bis 5,5 GB | 6,4 bis 6,7 GB von 6,9 GB |
+| im PC-Speicher geteilt | rund 1,1 GB | 1,1 bis 1,7 GB |
+| Bilder bei 6000 bis 8000 Draws | 14,5 bis 15,6 | 13,0 bis 15,1 |
+
+Der Fix gegen die Sekunden-Hänger wirkt. Die sechs langen Bilder, die im Spiel blieben, haben kein
+Warten der Schicht (»no wait of ours noted« oder `CardWait` 100 ms), und die Karte war in der Zeit
+fast voll. Der Unterschied zu VI-M 1 beim Speicher ist das Texturbudget: VI-M 1 lief mit 2000 MB
+aus dem Startmenü, VI-M 2 mit der Automatik aus #1122 (2406 MB auf dieser Karte).
+
+**Was VI-M 3 ändert.**
+
+- larp main `0890fd300` (v1.1.12) eingemischt: Schatten-Shader auf NVIDIA wieder ersetzt (#1265),
+  #1256, #1162, #1240, #1200, #1202, #1122 jetzt aus main, MFG-Entsperrer gehärtet.
+- Im Spielordner stehen wieder Moritz' Werte aus dem Startmenü: Texturbudget 2000 MB, Kartenbudget
+  6144 MB (`data\7952987A\menu_style.ini`, aus der Sicherung `.vim1`; der Stand von VI-M 2 liegt
+  als `.vim2` daneben). Das sind die zwei Werte, die zwischen VI-M 1 und 2 den Kartenspeicher bewegt
+  haben. Ohne die zwei Zeilen gilt die Automatik.
+- 39 PRs eingemischt, alle ohne Schalter an, wenn nicht anders gesagt:
+  - Ton: #654 (Ton-Threads in der Klasse »Pro Audio«, `LARP_SOUND_THREADS=0` stellt es ab),
+    #722, #505 (nur der Schalter `LARP_DSP_REVERB=0`).
+  - Speicher: #1256 (schon in main), #631 (Logzeile zu abgelehnten Anforderungen).
+  - Bild: #1249, #349, #1090, #637, #392.
+  - Arbeit pro Bild: #1161, #1169, #1183, #1194, #1197, #1200, #1202, #1209, #1211, #1225, #1227,
+    #1230, #1236, #1260, #1278, #1279, #1070, #1073, #995. Nur als Schalter (aus): #1280, #773.
+  - Neuere Fassungen schon enthaltener PRs: #936, #996, #999, #1014, #1025, #1033, #1064, #1065.
+- Weggelassen: #519 (der neuere #637 desselben Autors deckt es ab), #771 (Schalter, kollidiert mit
+  #1280), #403 (anderer Ansatz als der Code, der in `mips.rs` schon steht; erst lesen).
+
+**Offen.** Nichts davon ist gespielt. Ob 2000 MB das Tempo von VI-M 1 zurückbringt, zeigt erst der
+nächste Lauf (Zeilen `hitch:` und der Kartenspeicher darin). Die Texturprobleme aus VI-M 1 können mit
+2000 MB zurückkommen: dann ist der Mittelweg ein Wert dazwischen. Der Fehler `larp_gpu::regions` stand
+auch im Lauf von VI-M 2 einmal im Log; #392 zielt darauf.
 
 ## VI-M 2 (2026-12-06)
 
