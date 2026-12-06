@@ -51,6 +51,10 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Created by the title during its world's load (after the menu's hold,
+    /// before the render phases): made and kept, since the world draws it
+    /// within seconds ([`created`]).
+    world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -84,6 +88,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_at_ms: AtomicU64::new(0),
@@ -103,6 +108,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_at_ms: AtomicU64::new(0),
@@ -156,7 +162,11 @@ impl Pending {
         // One a draw of an earlier run asked for is made now and kept
         // (`super::used`): its first draw of this run does not wait.
         let wanted = !self.computes() && super::used::wanted(&self.key);
-        let warming = !self.computes() && !wanted && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // One the title created during its world's load
+        // (`LARP_KEEP_WORLD_LOAD`) is made and kept below, as if a draw had
+        // asked for it.
+        let world = self.world.load(Ordering::Relaxed);
+        let warming = !self.computes() && !wanted && !world && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -177,7 +187,11 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || wanted || {
+        let kept_world = made.is_some() && !compute && world;
+        if kept_world {
+            WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+        let keep = made.is_none() || compute || wanted || kept_world || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -893,6 +907,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    // The world's load (after the menu's hold, before the render phases):
+    // kept once made (`LARP_KEEP_WORLD_LOAD`, on unless `0`). Otherwise these
+    // are made and let go with nothing asking, and the world's first frames
+    // make them again at their draws (139 in the first second of one run, a
+    // 1.6 s frame).
+    if keep_world_load() && !HOLD.load(Ordering::Relaxed) && !PHASES_DONE.load(Ordering::Relaxed) && !p.computes() {
+        p.world.store(true, Ordering::Relaxed);
+    }
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
@@ -915,6 +937,21 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         made_for_title_job(&p);
     }
     p
+}
+
+/// Pipelines made and kept because the title created them during its
+/// world's load ([`Pending::world`]).
+static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
+/// load: on unless it is `0`.
+fn parse_keep_world_load(value: Option<&str>) -> bool {
+    value.map_or(true, |v| v.trim() != "0")
+}
+
+fn keep_world_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_keep_world_load(std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1190,6 +1227,7 @@ pub fn wait_until_all_made() {
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
+        world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
 }
@@ -1797,6 +1835,16 @@ mod tests {
         assert_eq!(flush_limit_s(Some("30")), 30);
         assert_eq!(flush_limit_s(Some("30 ")), 30);
         assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
+    }
+
+    #[test]
+    fn keep_world_load_is_on_unless_zero() {
+        assert!(parse_keep_world_load(None));
+        assert!(parse_keep_world_load(Some("1")));
+        assert!(parse_keep_world_load(Some("")));
+        assert!(parse_keep_world_load(Some("junk")));
+        assert!(!parse_keep_world_load(Some("0")));
+        assert!(!parse_keep_world_load(Some(" 0 ")));
     }
 
     #[test]
