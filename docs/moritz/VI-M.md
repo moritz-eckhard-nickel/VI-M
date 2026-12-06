@@ -71,6 +71,12 @@ aus dem Abschnitt VI-M 5. Shader-PRs, die bewusst draußen sind: die Leistungs-P
 (#1634 bis #1636, #1509, #1511, #1512, #1396; er hängt an der CPU, nicht an der Karte) und die Entwürfe
 #1570, #1482, #457, #521.
 
+**Geprüft.** Tests (2026-12-06, 23:43, Spiel im Menü): 773 bestanden, 0 fehlgeschlagen, 37 ausgelassen;
+auch die Zeitmess-Tests. Clippy: 91 Hinweise (109 mit allen Features), kein Fehler; die drei Hinweise auf
+seit `vim-5` neuen Zeilen stehen in larps eigenem Code (larp main), der vierte in `host_name.rs`, das
+nach dem Herausnehmen von #1493 wieder larps Fassung ist. Erster Start 22:52: Shader-Neubau im Menü,
+89 400 Pipelines, fertig um 23:40 (48 Minuten).
+
 ## VI-M 5 (2026-12-06)
 
 VI-M 4 plus das, was am selben Abend bei larp dazukam und ohne Umbau unserer eigenen Teile passt.
