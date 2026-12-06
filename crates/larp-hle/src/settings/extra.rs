@@ -395,7 +395,6 @@ pub(super) fn restart() -> bool {
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
-            crate::modules::gameinput::stop_rumble_before_exit();
             std::process::exit(0);
         }
         Err(e) => {
