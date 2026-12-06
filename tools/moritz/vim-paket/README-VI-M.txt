@@ -1,4 +1,4 @@
-VI-M 5 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 6 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,23 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+ACHTUNG, ERSTER START VON VI-M 6: Die Shader werden einmal komplett neu gebaut, das
+dauert am Menue rund eine Stunde (erst langsam, dann schnell). Einfach stehen lassen.
+Schliessen ist erlaubt: Was gebaut ist, bleibt. Danach sind die Starts wieder kurz.
+
+VI-M 6 ist VI-M 5 plus die Shader-Korrekturen:
+  - larps eigener, geprueft zusammengestellter Shader-Stapel fuer v1.2.0 (PR #1505,
+    zwoelf Korrekturen am Uebersetzer: Schatten-Kacheln, Wasser-Kacheln, Raytracing,
+    ganzzahlige Texturzugriffe).
+  - #432: die gekachelten Sonnen- und Haarschatten werden auf Karten mit 32er-Wellen
+    (deine RTX 2080) genau uebersetzt. Das zielt auf die eckigen Schattenbloecke.
+  - #1418: Die Ersatz-Shader, aus denen die bunten/lila Kanten vor Wasser kommen,
+    rechnen nicht mehr mit ungueltigen Zahlen weiter (larp Issue #577).
+  - larp main vom 6.12. spaet: #1576, #1587 (weniger Arbeit pro Bild), DualSense (#1525).
+Wenn die eckigen Schatten bleiben, larps eigener Ausweg fuer NVIDIA, in
+data952987A\settings.ini:  directional_screen_space_shadow_quality = 0,
+rt_directional_shadows = low,  shadow_soft_shadows = low.
 
 VI-M 5 ist VI-M 4 plus larp main vom 6.12. abends und 14 weitere PRs. An den Shadern ist
 nichts geaendert, der Start bleibt kurz. Wenn VI-M 5 Aerger macht: VI-M 4 liegt
