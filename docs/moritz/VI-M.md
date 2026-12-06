@@ -78,6 +78,12 @@ bleibt kurz.
   #1561 (Menü), #1553 (mimalloc, nur beim Bauen wählbar), #1507, #1491 (nur auf Wunsch), #1564, #1560,
   #1307 (Entwürfe).
 
+**Geprüft.** Bau ohne Warnung. Tests: alle bestanden bis auf jeweils einen der sieben Zeitmess-Tests in
+`host::meter_tests` (jedes Mal ein anderer; sie stellen zehn Bilder als eine Sekunde dar und zählten
+neun, weil nebenher das Spiel die CPU füllte). Ohne laufendes Spiel wiederholen:
+`cargo test --release -p larp-gpu --lib meter_tests`. Clippy mit und ohne `--all-features`: 87 und 105
+Hinweise, keiner auf einer seit `vim-4` neuen Zeile. Kein Start durch mich.
+
 **Bekannt, nicht von uns.**
 
 - Bunte Klötzchen an Kanten vor Wasser bei Dämmerung und Nacht (Bild von Moritz, 2026-12-06): larp
