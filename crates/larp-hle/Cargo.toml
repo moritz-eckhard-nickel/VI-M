@@ -45,6 +45,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# A named pipe stands in for a quiet pad's pending read in a test.
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
+
 [features]
 # VI-M: Opus streams decoded by libopus (SSE and AVX paths) in place of the
 # Rust decoder. Building it needs CMake; without the feature the build needs
