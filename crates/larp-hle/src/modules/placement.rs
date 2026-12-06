@@ -172,11 +172,44 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+///
+/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
+/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
+/// when it can provide all console processors; otherwise preserve the union.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where the
-/// sizes of those caches differ (a processor with the stacked cache on one
-/// half of its cores), else all of that class. `None` where the host does
-/// not describe its cores or has several processor groups.
+/// the fastest class, those under the largest third-level cache where cache
+/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
+/// span multiple CCDs; otherwise all of that class. `None` where the host
+/// does not describe its cores or has several processor groups.
 fn better() -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
@@ -192,8 +225,7 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let largest = caches.iter().map(|cache| cache.0).max();
-    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
+    let under = largest_cache_mask(&caches, fast);
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
@@ -493,7 +525,9 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
 /// and by the layer's own workers (up to 24 when pipelines are made): with
 /// every processor busy such a thread runs once in a few seconds, when the
 /// host's scheduler takes pity, and the loading that waits for it with it.
-/// `LARP_TITLE_PRIORITIES=0`: as the title sets them.
+/// Opt-in, `LARP_TITLE_PRIORITIES=1`; otherwise as the title sets them. In the
+/// normal priority class that is base 7: still behind other programs' normal
+/// threads (8), ahead of the pipeline workers, which go to lowest (6) with it.
 fn title_priority(asked: i32) -> i32 {
     const IDLE: i32 = -15;
     const LOWEST: i32 = -2;
@@ -507,9 +541,14 @@ fn title_priority(asked: i32) -> i32 {
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let as_set = *AS_SET.get_or_init(|| !title_priorities_on(std::env::var("LARP_TITLE_PRIORITIES").ok().as_deref()));
     let priority = if as_set { priority } else { title_priority(priority) };
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority)
+}
+
+/// `LARP_TITLE_PRIORITIES` as given: on only for `1` or `on`.
+fn title_priorities_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
 }
 
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
@@ -653,6 +692,16 @@ mod priority_tests {
         let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
     }
+
+    /// Off unless asked; `cmd`'s `set X=1 && ...` leaves a trailing space.
+    #[test]
+    fn title_priorities_are_opt_in() {
+        assert!(title_priorities_on(Some("1 ")));
+        assert!(title_priorities_on(Some("On")));
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert!(!title_priorities_on(off), "{off:?}");
+        }
+    }
 }
 
 
@@ -731,5 +780,88 @@ mod tests {
         assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
         assert_eq!(seen[1], 0, "the denormal was kept");
         host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            first
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
+        let first = 0x0fff;
+        let second = 0x0fff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (32, second)], first | second),
+            first | second
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_tie_uses_the_exact_console_processor_threshold() {
+        let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
+        let second_fourteen = fourteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_fourteen), (32, fourteen)],
+                fourteen | second_fourteen
+            ),
+            fourteen
+        );
+
+        let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
+        let second_thirteen = thirteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_thirteen), (32, thirteen)],
+                thirteen | second_thirteen
+            ),
+            thirteen | second_thirteen
+        );
+    }
+
+    #[test]
+    fn unequal_l3_sizes_keep_the_largest_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (96, second)], first | second),
+            second
+        );
+    }
+
+    #[test]
+    fn a_single_largest_l3_domain_keeps_existing_selection() {
+        let larger_cache = 0x0fff;
+        let smaller_cache = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(
+                &[(96, larger_cache), (32, smaller_cache)],
+                larger_cache | smaller_cache
+            ),
+            larger_cache
+        );
+    }
+
+    #[test]
+    fn selected_l3_mask_is_limited_to_the_fastest_class() {
+        let first = 0xffff;
+        let fastest = 0x00ff;
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+    }
+
+    #[test]
+    fn no_l3_cache_data_returns_an_empty_mask() {
+        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
     }
 }

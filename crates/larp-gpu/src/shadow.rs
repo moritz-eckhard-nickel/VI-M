@@ -100,6 +100,11 @@ pub(crate) struct Shadow {
     seen: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Skip `Owner::Taken` sub-ranges during `Shadow::copy` (true for windows
+    /// created clean of `Owner::Taken`, protecting against later `WindowBefore`
+    /// overlaps; false for fallback `window_over_taken` windows whose initial
+    /// ask itself intersected a taken buffer).
+    skip_taken: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
@@ -293,6 +298,12 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let host = host()?;
     if !host.card_ready() {
+        return None;
+    }
+    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+    // copy is not made either: the copy stays on the host. Uploads that
+    // return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
         return None;
     }
     // Only while the card has room by the layer's budget
@@ -810,7 +821,7 @@ const PIECE: usize = 64 << 10;
 // lists only afterwards).
 
 mod wide_small;
-pub(crate) use wide_small::Work;
+pub(crate) use wide_small::{total as work_bytes, Work};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -1007,7 +1018,7 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    let work = Work::bytes(snaps.len(), snaps.iter().map(|s| s.2).sum());
+    let work = Work::bytes(snaps.len(), wide_small::total(snaps.iter().map(|s| s.2)));
     wide(work, copy_jobs(snaps));
 }
 
@@ -1148,7 +1159,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     // A job's part of a scan: the scan, then which and place.
     type Part = (usize, usize, usize, usize, usize, usize, usize);
     let found: Arc<Mutex<Found>> = Arc::default();
-    let work = Work::bytes(scans.len(), scans.iter().map(|s| s.4.saturating_sub(s.3)).sum());
+    let work = Work::bytes(scans.len(), wide_small::total(scans.iter().map(|s| s.4.saturating_sub(s.3))));
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
@@ -1968,6 +1979,7 @@ impl Shadow {
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
+            skip_taken: true,
             mapped: false,
             owned: false,
             taken: false,
@@ -3067,10 +3079,29 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        // One read of the region map both decides and drives the copy: a
+        // buffer taken or let go after it is seen at the next copy, never
+        // half in this one (`taken_in` is empty, without allocating, when
+        // nothing is taken).
+        let taken = if !self.owned && self.skip_taken { crate::regions::taken_in(from, to) } else { Vec::new() };
+        if !taken.is_empty() {
+            let mut copied = 0;
+            for (lo, hi) in outside(from, to, taken) {
+                #[cfg(feature = "diagnostics")]
+                crate::regions::read(lo, hi);
+                // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
+                let at = unsafe { self.data.add(lo - start) };
+                crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+                self.card_changed(lo - start, hi - start);
+                copied += hi - lo;
+            }
+            return copied;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
@@ -3802,6 +3833,17 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4784,7 +4826,13 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (mut start, mut len) = window_of(address, end, WINDOW);
+    if crate::regions::touches_taken(start as usize, len as usize) {
+        if let Some((cs, cl)) = crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize) {
+            start = cs as u64;
+            len = cl as u64;
+        }
+    }
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -4841,12 +4889,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
-    if crate::regions::touches_taken(start as usize, len as usize) {
+    // Partly over a taken buffer (`crate::wcheap`): reached only when the
+    // ask `[address, end)` itself meets it, so the window could not be
+    // clamped clear of it (`clamp_outside_taken`). Mirrored as any window,
+    // its bytes there title memory's (counted), and it keeps mirroring that
+    // range (`skip_taken` false). That is wrong only for an ask that reads
+    // them: an ask inside a buffer gets the buffer's copy (`lookup`), and a
+    // view through the window reads its own range alone, so only an ask
+    // whose reach meets the taken buffer is said as an error.
+    let over_taken = crate::regions::touches_taken(start as usize, len as usize);
+    if over_taken {
         crate::regions::window_over_taken(
             address as usize,
             (end - address) as usize,
@@ -4886,6 +4938,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.skip_taken = !over_taken;
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
     note(&shadow);

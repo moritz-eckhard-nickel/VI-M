@@ -436,7 +436,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -500,10 +500,137 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
+enum ViewIndexEntry {
+    Single(u32),
+    Collisions(Box<[u32]>),
+}
+
+/// Indexes canonical views in Views::list by a compact hash. The list owns
+/// each full view; the index stores only hashes and slots, verifying matches
+/// against the canonical view and resolving hash collisions exactly.
+struct ViewIndex(std::collections::BTreeMap<u64, ViewIndexEntry>);
+
+impl ViewIndex {
+    const fn new() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
+    fn get(&self, hash: u64, view: &View, list: &[(View, u32)]) -> Option<u32> {
+        match self.0.get(&hash)? {
+            ViewIndexEntry::Single(index) => {
+                (list[*index as usize].0 == *view).then_some(*index)
+            }
+            ViewIndexEntry::Collisions(indices) => indices
+                .iter()
+                .copied()
+                .find(|&index| list[index as usize].0 == *view),
+        }
+    }
+
+    fn insert(&mut self, hash: u64, index: u32, list: &[(View, u32)]) {
+        use std::collections::btree_map::Entry;
+
+        match self.0.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert(ViewIndexEntry::Single(index));
+            }
+            Entry::Occupied(entry) => {
+                let value = entry.into_mut();
+                match value {
+                    ViewIndexEntry::Single(existing) => {
+                        let previous = *existing;
+                        if list[previous as usize].0 == list[index as usize].0 {
+                            debug_assert_eq!(previous, index);
+                        } else {
+                            *value = ViewIndexEntry::Collisions(
+                                vec![previous, index].into_boxed_slice(),
+                            );
+                        }
+                    }
+                    ViewIndexEntry::Collisions(indices) => {
+                        if indices
+                            .iter()
+                            .any(|&existing| list[existing as usize].0 == list[index as usize].0)
+                        {
+                            return;
+                        }
+                        let mut extended = Vec::with_capacity(indices.len() + 1);
+                        extended.extend_from_slice(indices);
+                        extended.push(index);
+                        *indices = extended.into_boxed_slice();
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, hash: u64, index: u32) {
+        let mut remove = false;
+        let mut promote = None;
+        if let Some(value) = self.0.get_mut(&hash) {
+            match value {
+                ViewIndexEntry::Single(existing) => remove = *existing == index,
+                ViewIndexEntry::Collisions(indices) => {
+                    if let Some(at) = indices.iter().position(|&found| found == index) {
+                        let mut remaining = indices.to_vec();
+                        remaining.swap_remove(at);
+                        match remaining.len() {
+                            0 => remove = true,
+                            1 => promote = Some(remaining[0]),
+                            _ => *indices = remaining.into_boxed_slice(),
+                        }
+                    }
+                }
+            }
+        }
+        if remove {
+            self.0.remove(&hash);
+        } else if let Some(remaining) = promote {
+            self.0.insert(hash, ViewIndexEntry::Single(remaining));
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn len(&self) -> usize {
+        self.0
+            .values()
+            .map(|entry| match entry {
+                ViewIndexEntry::Single(_) => 1,
+                ViewIndexEntry::Collisions(indices) => indices.len(),
+            })
+            .sum()
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn memory_bytes(&self) -> u64 {
+        let entries = self.0.len() as u64
+            * std::mem::size_of::<(u64, ViewIndexEntry)>() as u64
+            * 3
+            / 2;
+        let collisions = self
+            .0
+            .values()
+            .map(|entry| match entry {
+                ViewIndexEntry::Single(_) => 0,
+                ViewIndexEntry::Collisions(indices) => {
+                    indices.len() as u64 * std::mem::size_of::<u32>() as u64
+                }
+            })
+            .sum::<u64>();
+        entries + collisions
+    }
+}
+
+fn view_hash(view: &View) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(view, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewIndex,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
@@ -514,15 +641,19 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    /// Values of the low-cardinality shape words, interned to byte indices.
+    /// Kept under this table's lock; readers use the immutable atomic pages.
+    shape_values: Option<[std::collections::HashMap<u32, u8>; COMPACT_SHAPE_WORDS]>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: ViewIndex::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
+    shape_values: None,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -553,15 +684,194 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+const SHAPE_WORDS: usize = 29;
+const COMPACT_SHAPE_WORDS: usize = 22;
+const SHAPE_DICTIONARY_VALUES: usize = 1 << u8::BITS;
+
+/// Words whose observed cardinality is too high for a byte dictionary:
+/// resource words 2, 5 and 14; view words 3, 4, 6 and 9. The other 22 words
+/// are interned without narrowing their original u32 values. If a dictionary
+/// ever exceeds 256 values, that shape falls back to the bounded view table.
+const RAW_SHAPE_WORDS: [usize; 7] = [1, 4, 13, 17, 18, 20, 23];
+
+fn raw_shape_word(word: usize) -> bool {
+    matches!(word, 1 | 4 | 13 | 17 | 18 | 20 | 23)
+}
+
+/// A compact, lossless shape. The seven high-cardinality words stay u32;
+/// the other words use indices into immutable per-word dictionaries.
+#[derive(Clone, Copy)]
+struct StoredShape {
+    fingerprint: u32,
+    raw: [u32; 7],
+    compact: [u8; COMPACT_SHAPE_WORDS],
+}
+
+/// Published dictionary values are immutable once their code is assigned.
+/// A shape page is published only after all of its dictionary values.
+static SHAPE_DICTIONARIES:
+    [[std::sync::atomic::AtomicU32; SHAPE_DICTIONARY_VALUES]; COMPACT_SHAPE_WORDS] =
+    [const {
+        [const { std::sync::atomic::AtomicU32::new(0) }; SHAPE_DICTIONARY_VALUES]
+    }; COMPACT_SHAPE_WORDS];
+
+fn shape_fingerprint(hash: u64) -> u32 {
+    hash as u32 ^ (hash >> 32) as u32
+}
+
+fn shape_words(shape: &Shape) -> [u32; SHAPE_WORDS] {
+    let mut words = [0; SHAPE_WORDS];
+    words[0] = u32::from(shape.0);
+    words[1..15].copy_from_slice(&shape.1);
+    words[15..].copy_from_slice(&shape.2);
+    words
+}
+
+fn shape_from_words(words: [u32; SHAPE_WORDS]) -> Shape {
+    let mut resource = [0; 14];
+    let mut view = [0; 14];
+    resource.copy_from_slice(&words[1..15]);
+    view.copy_from_slice(&words[15..]);
+    (words[0] != 0, resource, view)
+}
+
+impl StoredShape {
+    /// Interns the 22 compact words. None means a dictionary is full and
+    /// the caller must use the existing full-view fallback.
+    fn encode(
+        shape: &Shape,
+        hash: u64,
+        mut intern: impl FnMut(usize, u32) -> Option<u8>,
+    ) -> Option<Self> {
+        let words = shape_words(shape);
+        let mut raw = [0; 7];
+        let mut compact = [0; COMPACT_SHAPE_WORDS];
+        let (mut raw_at, mut compact_at) = (0, 0);
+        for (word_at, value) in words.into_iter().enumerate() {
+            if raw_shape_word(word_at) {
+                raw[raw_at] = value;
+                raw_at += 1;
+            } else {
+                compact[compact_at] = intern(compact_at, value)?;
+                compact_at += 1;
+            }
+        }
+        Some(Self { fingerprint: shape_fingerprint(hash), raw, compact })
+    }
+
+    #[cfg(test)]
+    fn matches_with(
+        &self,
+        shape: &Shape,
+        hash: u64,
+        mut decode: impl FnMut(usize, u8) -> u32,
+    ) -> bool {
+        if self.fingerprint != shape_fingerprint(hash) {
+            return false;
+        }
+        let words = shape_words(shape);
+        let (mut raw_at, mut compact_at) = (0, 0);
+        for (word_at, value) in words.into_iter().enumerate() {
+            let matches = if raw_shape_word(word_at) {
+                let matches = self.raw[raw_at] == value;
+                raw_at += 1;
+                matches
+            } else {
+                let matches = decode(compact_at, self.compact[compact_at]) == value;
+                compact_at += 1;
+                matches
+            };
+            if !matches {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches(&self, shape: &Shape, hash: u64) -> bool {
+        if self.fingerprint != shape_fingerprint(hash) {
+            return false;
+        }
+        if self.raw
+            != [
+                shape.1[0],
+                shape.1[3],
+                shape.1[12],
+                shape.2[2],
+                shape.2[3],
+                shape.2[5],
+                shape.2[8],
+            ]
+        {
+            return false;
+        }
+
+        macro_rules! compact_matches {
+            ($word:literal, $value:expr) => {
+                SHAPE_DICTIONARIES[$word][usize::from(self.compact[$word])]
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == $value
+            };
+        }
+
+        compact_matches!(0, u32::from(shape.0))
+            && compact_matches!(1, shape.1[1])
+            && compact_matches!(2, shape.1[2])
+            && compact_matches!(3, shape.1[4])
+            && compact_matches!(4, shape.1[5])
+            && compact_matches!(5, shape.1[6])
+            && compact_matches!(6, shape.1[7])
+            && compact_matches!(7, shape.1[8])
+            && compact_matches!(8, shape.1[9])
+            && compact_matches!(9, shape.1[10])
+            && compact_matches!(10, shape.1[11])
+            && compact_matches!(11, shape.1[13])
+            && compact_matches!(12, shape.2[0])
+            && compact_matches!(13, shape.2[1])
+            && compact_matches!(14, shape.2[4])
+            && compact_matches!(15, shape.2[6])
+            && compact_matches!(16, shape.2[7])
+            && compact_matches!(17, shape.2[9])
+            && compact_matches!(18, shape.2[10])
+            && compact_matches!(19, shape.2[11])
+            && compact_matches!(20, shape.2[12])
+            && compact_matches!(21, shape.2[13])
+    }
+
+    fn to_shape_with(&self, mut decode: impl FnMut(usize, u8) -> u32) -> Shape {
+        let mut words = [0; SHAPE_WORDS];
+        let (mut raw_at, mut compact_at) = (0, 0);
+        for (word_at, value) in words.iter_mut().enumerate() {
+            *value = if raw_shape_word(word_at) {
+                let value = self.raw[raw_at];
+                raw_at += 1;
+                value
+            } else {
+                let value = decode(compact_at, self.compact[compact_at]);
+                compact_at += 1;
+                value
+            };
+        }
+        shape_from_words(words)
+    }
+
+    fn to_shape(&self) -> Shape {
+        self.to_shape_with(|word, code| {
+            SHAPE_DICTIONARIES[word][usize::from(code)]
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+}
+
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
 /// number, and stays: a record's shape is read with no lock ([`shape_at`]).
-static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
+static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<StoredShape>]>>; SHAPES / SHAPE_PAGE] =
     [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
-fn shape_at(n: usize) -> Option<&'static Shape> {
+fn shape_at(n: usize) -> Option<&'static StoredShape> {
     SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
 }
 
@@ -595,7 +905,9 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     loop {
         match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
             0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
+            n if shape_at(n as usize - 1).is_some_and(|stored| stored.matches(shape, h)) => {
+                return Ok(n - 1);
+            }
             _ => at = (at + 1) % (SHAPES * 2),
         }
     }
@@ -603,6 +915,10 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
 const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// A refused shape cannot become numberable later: shape storage and its
+/// dictionaries are append-only.
+const SHAPE_REFUSED: u32 = u32::MAX;
+const _: () = assert!(SHAPES < SHAPE_REFUSED as usize);
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -627,6 +943,31 @@ thread_local! {
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A cached shape number, or a cached refusal when the bounded shape table
+/// cannot represent the shape. `None` means this thread has not cached it.
+fn cached_shape_number(
+    kept: &[Option<(Shape, u32)>],
+    at: usize,
+    shape: &Shape,
+) -> Option<Option<u32>> {
+    match kept.get(at) {
+        Some(Some((stored, number))) if *stored == *shape => {
+            Some((*number != SHAPE_REFUSED).then_some(*number))
+        }
+        _ => None,
+    }
+}
+
+/// Remember a positive or negative shape-number lookup in the thread-local cache.
+fn remember_shape_number(shape: Shape, at: usize, number: u32) {
+    SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            kept.resize(SHAPE_NUMBERS_KEPT, None);
+        }
+        kept[at] = Some((shape, number));
+    });
+}
+
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
@@ -635,14 +976,14 @@ fn shape_number(shape: Shape) -> Option<u32> {
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
     let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
-    if known.is_some() {
-        #[cfg(feature = "diagnostics")]
-        had(0);
-        return known;
+    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, &shape)) {
+        Some(Some(number)) => {
+            #[cfg(feature = "diagnostics")]
+            had(0);
+            return Some(number);
+        }
+        Some(None) => return None,
+        None => {}
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -653,15 +994,20 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            match VIEWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shape(shape, h)
+            {
+                Some(n) => n,
+                None => {
+                    remember_shape_number(shape, at, SHAPE_REFUSED);
+                    return None;
+                }
+            }
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
-        }
-        kept[at] = Some((shape, n));
-    });
+    remember_shape_number(shape, at, n);
     Some(n)
 }
 
@@ -777,7 +1123,7 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
-    let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    let (unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?.to_shape();
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -827,7 +1173,24 @@ impl Views {
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let _ = page[at % SHAPE_PAGE].set(shape);
+        let stored = StoredShape::encode(&shape, h, |word, value| {
+            let fields = self
+                .shape_values
+                .get_or_insert_with(|| std::array::from_fn(|_| std::collections::HashMap::new()));
+            let values = &mut fields[word];
+            if let Some(&code) = values.get(&value) {
+                return Some(code);
+            }
+            if values.len() == SHAPE_DICTIONARY_VALUES {
+                return None;
+            }
+            let code = values.len() as u8;
+            SHAPE_DICTIONARIES[word][usize::from(code)]
+                .store(value, std::sync::atomic::Ordering::Release);
+            values.insert(value, code);
+            Some(code)
+        })?;
+        let _ = page[at % SHAPE_PAGE].set(stored);
         self.shapes += 1;
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
@@ -843,8 +1206,10 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let hash = view_hash(&view);
+        let existing = self.index.get(hash, &view, &self.list);
+        let fresh = existing.is_none();
+        let words = self.entry_made(view, hash, existing);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -863,35 +1228,43 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
+        let hash = {
+            let Some((view, current)) = self.list.get(i as usize) else {
+                return;
+            };
+            if *current != generation {
+                return;
+            }
+            let hash = view_hash(view);
+            if self.index.get(hash, view, &self.list) != Some(i) {
+                return;
+            }
+            hash
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
-            return;
-        }
-        self.index.remove(&view);
+        self.index.remove(hash, i);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+    fn entry_made(&mut self, view: View, hash: u64, existing: Option<u32>) -> [u32; 2] {
+        let i = match existing {
+            Some(i) => i,
             None => {
+                let resources = view.resources();
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].0 = view;
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view, 1));
                         self.list.len() as u32 - 1
                     }
                 };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                for r in resources.into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                self.index.insert(view, i);
+                self.index.insert(hash, i, &self.list);
                 i
             }
         };
@@ -932,8 +1305,8 @@ fn words_for(view: View) -> [u32; 2] {
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
-/// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes, and the pages of their index); then the entries that are constant
+/// estimate: table entries and compact hash-index nodes, plus rare collision slices;
+/// the shapes and their index pages); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -942,8 +1315,22 @@ fn words_for(view: View) -> [u32; 2] {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    debug_assert_eq!(views.index.len(), views.list.len() - views.free.len());
     let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
+    let shape = std::mem::size_of::<std::sync::OnceLock<StoredShape>>() as u64;
+    let dictionary = views.shape_values.as_ref().map_or(0, |fields| {
+        let maps = fields
+            .iter()
+            .map(|values| {
+                values.capacity() as u64
+                    * (std::mem::size_of::<(u32, u8)>() + 1) as u64
+            })
+            .sum::<u64>();
+        let values = COMPACT_SHAPE_WORDS as u64
+            * SHAPE_DICTIONARY_VALUES as u64
+            * std::mem::size_of::<std::sync::atomic::AtomicU32>() as u64;
+        maps + values
+    });
     let (mut constants, mut placed) = (0, 0);
     for (view, _) in &views.list {
         match view {
@@ -956,8 +1343,9 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.len() as u64,
         views.free.len() as u64,
         views.list.capacity() as u64 * each
-            + views.index.len() as u64 * each * 3 / 2
+            + views.index.memory_bytes()
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
+            + dictionary
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
         constants,
@@ -1465,13 +1853,22 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (hash, generation) = {
+            let Some((view, generation)) = views.list.get(i as usize) else {
+                continue;
+            };
+            if !view.resources().contains(&resource) {
+                continue;
+            }
+            let hash = view_hash(view);
+            if views.index.get(hash, view, &views.list) != Some(i) {
+                continue;
+            }
+            (hash, *generation)
+        };
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
+        views.index.remove(hash, i);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
@@ -1938,8 +2335,106 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
+mod view_index_tests {
+    use super::{View, ViewIndex, view_hash};
+
+    #[test]
+    fn collision_buckets_preserve_identity_and_shrink_on_removal() {
+        let first = View::Constant(0x1000, 256);
+        let second = View::Constant(0x2000, 512);
+        let list = vec![(first.clone(), 1), (second.clone(), 1)];
+        let hash = 0x1234_5678_9abc_def0;
+        let mut index = ViewIndex::new();
+
+        index.insert(hash, 0, &list);
+        index.insert(hash, 1, &list);
+        assert_eq!(index.get(hash, &first, &list), Some(0));
+        assert_eq!(index.get(hash, &second, &list), Some(1));
+        assert_eq!(index.len(), 2);
+
+        index.remove(hash, 0);
+        assert_eq!(index.get(hash, &first, &list), None);
+        assert_eq!(index.get(hash, &second, &list), Some(1));
+        assert_eq!(index.len(), 1);
+        assert!(matches!(
+            index.0.get(&hash),
+            Some(super::ViewIndexEntry::Single(1))
+        ));
+
+        index.remove(hash, 1);
+        assert_eq!(index.len(), 0);
+        assert!(index.0.is_empty());
+        assert_eq!(index.memory_bytes(), 0);
+    }
+
+    #[test]
+    fn hash_index_uses_less_memory_than_duplicate_view_keys() {
+        let old_entry = std::mem::size_of::<(View, u32)>() as u64 * 3 / 2;
+        let new_entry = std::mem::size_of::<(u64, super::ViewIndexEntry)>() as u64 * 3 / 2;
+        let saved_per_view = old_entry - new_entry;
+
+        assert!(saved_per_view >= 100);
+        assert!(
+            saved_per_view * 3_250_000 >= 300 * 1024 * 1024,
+            "the observed 3.25M-entry workload should save at least 300 MiB"
+        );
+    }
+
+    #[test]
+    fn unique_entries_use_the_canonical_view_in_the_list() {
+        let view = View::Constant(0x4000, 1024);
+        let list = vec![(view.clone(), 1)];
+        let hash = view_hash(&view);
+        let mut index = ViewIndex::new();
+
+        index.insert(hash, 0, &list);
+        assert_eq!(index.get(hash, &view, &list), Some(0));
+        assert!(index.memory_bytes() > 0);
+
+        index.remove(hash, 0);
+        assert_eq!(index.len(), 0);
+        assert_eq!(index.memory_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod negative_shape_cache_tests {
+    use super::{SHAPE_NUMBERS_KEPT, SHAPE_REFUSED, Shape, cached_shape_number};
+
+    #[test]
+    fn negative_entries_are_distinct_from_misses_and_valid_numbers() {
+        let shape: Shape = (true, [0; 14], [0; 14]);
+        let mut kept = vec![None; SHAPE_NUMBERS_KEPT];
+        let at = 7;
+
+        assert_eq!(cached_shape_number(&kept, at, &shape), None);
+
+        kept[at] = Some((shape, SHAPE_REFUSED));
+        assert_eq!(cached_shape_number(&kept, at, &shape), Some(None));
+
+        let mut other = shape;
+        other.1[0] = 1;
+        assert_eq!(cached_shape_number(&kept, at, &other), None);
+
+        kept[at] = Some((shape, 42));
+        assert_eq!(cached_shape_number(&kept, at, &shape), Some(Some(42)));
+    }
+
+    #[test]
+    fn remembered_refusal_is_reused_on_this_thread() {
+        let shape: Shape = (true, [0; 14], [0; 14]);
+        let at = 7;
+
+        super::remember_shape_number(shape, at, SHAPE_REFUSED);
+        let known = super::SHAPE_NUMBERS
+            .with_borrow(|kept| cached_shape_number(kept, at, &shape));
+        assert_eq!(known, Some(None));
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{normalize_placed_desc, shape_of, Shape, StoredShape};
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
@@ -2004,5 +2499,141 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    fn synthetic_shape(seed: u32) -> Shape {
+        let mut words = [0; super::SHAPE_WORDS];
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = if index == 0 {
+                seed & 1
+            } else if super::raw_shape_word(index) {
+                seed.wrapping_mul(0x9E37_79B9).wrapping_add(index as u32)
+            } else {
+                0xA000_0000 | ((index as u32) << 16) | (seed % 75)
+            };
+        }
+        super::shape_from_words(words)
+    }
+
+    fn encode_test_shape(
+        shape: &Shape,
+        hash: u64,
+        maps: &mut [std::collections::HashMap<u32, u8>; super::COMPACT_SHAPE_WORDS],
+        values: &mut [Vec<u32>; super::COMPACT_SHAPE_WORDS],
+    ) -> Option<StoredShape> {
+        StoredShape::encode(shape, hash, |word, value| {
+            if let Some(&code) = maps[word].get(&value) {
+                return Some(code);
+            }
+            let code = u8::try_from(values[word].len()).ok()?;
+            values[word].push(value);
+            maps[word].insert(value, code);
+            Some(code)
+        })
+    }
+
+    #[test]
+    fn compact_shapes_round_trip_without_narrowing_values() {
+        assert_eq!(super::RAW_SHAPE_WORDS, [1, 4, 13, 17, 18, 20, 23]);
+        let mut maps = std::array::from_fn(|_| std::collections::HashMap::new());
+        let mut values: [Vec<u32>; super::COMPACT_SHAPE_WORDS] =
+            std::array::from_fn(|_| Vec::new());
+
+        for seed in 0..10_000 {
+            let shape = synthetic_shape(seed);
+            let hash = super::shape_hash(&shape);
+            let stored = encode_test_shape(&shape, hash, &mut maps, &mut values)
+                .expect("75 values per compact word fit in a byte dictionary");
+
+            assert!(stored.matches_with(&shape, hash, |word, code| {
+                values[word][usize::from(code)]
+            }));
+            assert_eq!(
+                stored.to_shape_with(|word, code| values[word][usize::from(code)]),
+                shape
+            );
+        }
+
+        assert_eq!(std::mem::size_of::<StoredShape>(), 56);
+        let old_slot = std::mem::size_of::<std::sync::OnceLock<Shape>>();
+        let new_slot = std::mem::size_of::<std::sync::OnceLock<StoredShape>>();
+        let saved = old_slot - new_slot;
+        assert!(saved >= 40, "expected a material per-shape reduction, got {saved} bytes");
+        assert!(
+            super::SHAPES * saved >= 160 * 1024 * 1024,
+            "full shape table should save at least 160 MiB"
+        );
+    }
+
+    #[test]
+    fn compact_shape_comparison_remains_exact_after_hash_match() {
+        let shape = synthetic_shape(17);
+        let hash = super::shape_hash(&shape);
+        let mut maps = std::array::from_fn(|_| std::collections::HashMap::new());
+        let mut values: [Vec<u32>; super::COMPACT_SHAPE_WORDS] =
+            std::array::from_fn(|_| Vec::new());
+        let stored = encode_test_shape(&shape, hash, &mut maps, &mut values).unwrap();
+
+        let mut changed_compact = shape;
+        changed_compact.1[1] ^= 0x0001_0000;
+        assert!(!stored.matches_with(&changed_compact, hash, |word, code| {
+            values[word][usize::from(code)]
+        }));
+
+        let mut changed_raw = shape;
+        changed_raw.1[0] ^= 1;
+        assert!(!stored.matches_with(&changed_raw, hash, |word, code| {
+            values[word][usize::from(code)]
+        }));
+    }
+
+    #[test]
+    fn shape_table_publishes_compact_dictionaries_before_shape_entries() {
+        let shape = synthetic_shape(0x1234_5678);
+        let hash = super::shape_hash(&shape);
+        let index = super::VIEWS.lock().unwrap().shape(shape, hash).unwrap();
+
+        let stored = super::shape_at(index as usize).unwrap();
+        assert!(stored.matches(&shape, hash));
+        assert_eq!(stored.to_shape(), shape);
+
+        for word in 0..super::SHAPE_WORDS {
+            let mut changed = shape;
+            match word {
+                0 => changed.0 = !changed.0,
+                1..=14 => changed.1[word - 1] ^= 1,
+                15..=28 => changed.2[word - 15] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(!stored.matches(&changed, hash), "shape word {word} was not compared");
+        }
+
+        let same_index = super::VIEWS.lock().unwrap().shape(shape, hash).unwrap();
+        assert_eq!(same_index, index, "identical shapes must reuse their table entry");
+    }
+
+    #[test]
+    fn full_compact_dictionary_uses_the_existing_fallback() {
+        let mut maps = std::array::from_fn(|_| std::collections::HashMap::new());
+        let mut values: [Vec<u32>; super::COMPACT_SHAPE_WORDS] =
+            std::array::from_fn(|_| Vec::new());
+
+        for value in 0..super::SHAPE_DICTIONARY_VALUES {
+            let mut shape = synthetic_shape(0);
+            shape.1[1] = 0xC000_0000 | value as u32;
+            let hash = super::shape_hash(&shape);
+            assert!(
+                encode_test_shape(&shape, hash, &mut maps, &mut values).is_some(),
+                "all 256 byte codes must be usable"
+            );
+        }
+
+        let mut overflow = synthetic_shape(0);
+        overflow.1[1] = 0xC000_0000 | super::SHAPE_DICTIONARY_VALUES as u32;
+        let hash = super::shape_hash(&overflow);
+        assert!(
+            encode_test_shape(&overflow, hash, &mut maps, &mut values).is_none(),
+            "a 257th distinct value must fall back, never truncate"
+        );
     }
 }

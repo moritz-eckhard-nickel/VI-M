@@ -837,10 +837,13 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+/// The colour space a plane in HDR10 has: PQ over BT.2020
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -1042,8 +1045,30 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the planes' first resources in our window, the later planes laid
-/// over the first (`crate::planes`).
+/// The plane the others are laid over: the first in the HDR10 colour space
+/// that has a resource, else the first plane.
+///
+/// Under its HDR output mode with an interface plane of its own (which a
+/// custom output size brings, through the legacy 4K interface flag), the
+/// title gives the interface first (sRGB, 8 bits) and its scene second
+/// (HDR10, 10 bits), and the console's display lays the interface over the
+/// scene. Taken as the base, the interface would set the swap chain's
+/// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
+/// Otherwise (SDR, where the scene comes first, or a first plane in the
+/// HDR10 colour space) the first plane stays the base.
+fn base_plane(planes: &[Plane]) -> usize {
+    planes
+        .iter()
+        .position(|plane| {
+            plane.colour_space == HDR10_COLOUR_SPACE
+                && plane.count > 0
+                && !plane.resources.is_null()
+        })
+        .unwrap_or(0)
+}
+
+/// Shows the planes' first resources in our window, the others laid over
+/// the base plane ([`base_plane`], `crate::planes`).
 ///
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
@@ -1115,9 +1140,24 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0
+    let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+        unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
+    } else {
+        &[]
+    };
+    let base = base_plane(all);
+    if base != 0 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                base,
+                planes,
+                "present: the plane in the HDR10 colour space is the base, the others are laid over it (said once)"
+            );
+        }
+    }
+    if let Some(plane) = all.get(base)
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -1129,16 +1169,14 @@ extern "system" fn present(
         if crate::capture::listed(frame) {
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
-            })
+        // The planes other than the base, in their order, each by its first
+        // resource.
+        let over: Vec<_> = all
+            .iter()
+            .enumerate()
+            .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
+            // SAFETY: each plane lists `count` resources.
+            .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
@@ -1373,6 +1411,129 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_wait_release_any_value_wait_and_queue_drop_stress() {
+        let _serial = lock(&TEST_LOCK);
+        {
+            let mut w = lock(&WAITING);
+            w.clear();
+            WAITING_NONEMPTY.store(false, Ordering::SeqCst);
+        }
+
+        // Real COM fences kept alive across the entire concurrent stress run.
+        let mut gate_fence: This = std::ptr::null_mut();
+        let mut out_fence: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null_mut(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut gate_fence,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null_mut(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut out_fence,
+            ),
+            S_OK
+        );
+        let gate_addr = gate_fence as usize;
+        let out_addr = out_fence as usize;
+
+        let active_workers = AtomicU64::new(4);
+        let active_ref = &active_workers;
+        let next_val = AtomicU64::new(1);
+        let next_val_ref = &next_val;
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+
+        std::thread::scope(|s| {
+            // 4 queue lifecycle threads: create real Queues, attach unmet fence
+            // waits + held signals (adding to WAITING), and race satisfying the
+            // fence vs destroying the Queue via `release()` while still listed
+            // in WAITING.
+            for tid in 0..4usize {
+                s.spawn(move || {
+                    for iter in 0..120usize {
+                        let mut q: This = std::ptr::null_mut();
+                        assert_eq!(
+                            create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q),
+                            S_OK
+                        );
+                        let target = next_val_ref.fetch_add(1, Ordering::Relaxed) + 10_000;
+                        assert_eq!(wait(q, gate_addr as This, target), S_OK);
+                        assert_eq!(signal(q, out_addr as This, target), S_OK);
+
+                        // Half the queues get their wait satisfied and drained;
+                        // the other half are released/freed while still armed
+                        // in `WAITING`, racing `any_value_wait_met` and
+                        // `release_held` raw-pointer inspection.
+                        if (iter + tid).is_multiple_of(2) {
+                            crate::fence::set(gate_addr as This, target);
+                            release_held(false, Releaser::Fence);
+                        }
+                        assert_eq!(release(q), 0);
+                    }
+                    active_ref.fetch_sub(1, Ordering::Release);
+                });
+            }
+
+            // Inspector thread: hammers `any_value_wait_met`, `held_report`,
+            // and verifies the `WAITING_NONEMPTY` mirror invariant under lock.
+            s.spawn(move || {
+                while active_ref.load(Ordering::Acquire) > 0 {
+                    let _ = any_value_wait_met();
+                    let _ = held_report();
+                    {
+                        let w = lock(&WAITING);
+                        assert_eq!(
+                            WAITING_NONEMPTY.load(Ordering::SeqCst),
+                            !w.is_empty(),
+                            "WAITING_NONEMPTY diverged from WAITING under lock"
+                        );
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            // Releaser thread: continuously runs speculative, synchronous, and
+            // present-forced release passes exercising RELEASING's reusable
+            // snapshot buffer and RECHECK handoff across concurrent drops.
+            s.spawn(move || {
+                let mut step = 0usize;
+                while active_ref.load(Ordering::Acquire) > 0 {
+                    match step % 4 {
+                        0 => release_held(false, Releaser::Queue),
+                        1 => release_held(false, Releaser::Watcher),
+                        2 => release_held(false, Releaser::Fence),
+                        _ => release_held_at_present(false),
+                    }
+                    step += 1;
+                    std::thread::yield_now();
+                }
+            });
+        });
+
+        release_held_at_present(false);
+        assert!(lock(&WAITING).is_empty());
+        assert!(!WAITING_NONEMPTY.load(Ordering::SeqCst));
+
+        // Release both COM test fences via IUnknown::Release (vtable slot 2).
+        for fence_ptr in [gate_fence, out_fence] {
+            // SAFETY: valid COM fence objects created above with refcount 1.
+            unsafe {
+                let vtbl = *(fence_ptr as *const *const *const ());
+                let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                assert_eq!(rel(fence_ptr), 0);
+            }
+        }
+    }
+
+    #[test]
     fn held_vecdeque_preserves_fifo_wait_and_signal_order() {
         let mut held: VecDeque<Held> = VecDeque::new();
         for i in 0..32u64 {
@@ -1562,5 +1723,62 @@ mod tests {
             new_drain.as_secs_f64() * 1e3,
             old_drain.as_secs_f64() / new_drain.as_secs_f64(),
         );
+    }
+
+
+    const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+
+    fn plane(colour_space: u32, resource: &This) -> Plane {
+        Plane {
+            token: 0,
+            count: 1,
+            resources: resource,
+            _source: std::ptr::null(),
+            _placement: std::ptr::null(),
+            colour_space,
+            _rest: [0; 7],
+        }
+    }
+
+    #[test]
+    fn the_first_plane_is_the_base_in_sdr() {
+        let resource: This = std::ptr::null();
+        // The scene, then the interface: both sRGB.
+        assert_eq!(
+            base_plane(&[plane(SRGB, &resource), plane(SRGB, &resource)]),
+            0
+        );
+        assert_eq!(base_plane(&[plane(SRGB, &resource)]), 0);
+    }
+
+    #[test]
+    fn the_hdr10_scene_is_the_base_when_the_interface_comes_first() {
+        let resource: This = std::ptr::null();
+        let planes = [plane(SRGB, &resource), plane(HDR10_COLOUR_SPACE, &resource)];
+        assert_eq!(base_plane(&planes), 1);
+    }
+
+    #[test]
+    fn an_hdr10_scene_given_first_stays_the_base() {
+        let resource: This = std::ptr::null();
+        let planes = [plane(HDR10_COLOUR_SPACE, &resource), plane(SRGB, &resource)];
+        assert_eq!(base_plane(&planes), 0);
+        assert_eq!(base_plane(&[plane(HDR10_COLOUR_SPACE, &resource)]), 0);
+    }
+
+    #[test]
+    fn an_hdr10_plane_without_a_resource_is_not_the_base() {
+        let resource: This = std::ptr::null();
+        let mut empty = plane(HDR10_COLOUR_SPACE, &resource);
+        empty.count = 0;
+        assert_eq!(base_plane(&[plane(SRGB, &resource), empty]), 0);
+        let mut unlisted = plane(HDR10_COLOUR_SPACE, &resource);
+        unlisted.resources = std::ptr::null();
+        assert_eq!(base_plane(&[plane(SRGB, &resource), unlisted]), 0);
+    }
+
+    #[test]
+    fn no_plane_gives_the_first() {
+        assert_eq!(base_plane(&[]), 0);
     }
 }
