@@ -96,25 +96,38 @@ $env:LARP_TRAINER = '1'
 # Xbox pad. To force one: 'playstation', 'xbox' or 'keys'.
 # $env:LARP_PROMPTS = 'playstation'
 
-# --- VI-M: what is on without a line here ---------------------------------------------------------
-#   pipelines drawn with in earlier runs are made at the menu and kept   (LARP_KEEP_USED=0 turns it off)
-#   pipelines made while the world loads are kept                         (LARP_KEEP_WORLD_LOAD=0)
-#   once per NVIDIA driver the menu's hold fills the driver's shader cache (LARP_PSO_PRECOMPILE=0)
-#   textures one level lower on a card of 8 GB or less                    (menu F1 > texture detail)
-#   a 'hitch:' line in logs\play.log for every frame of 400 ms or more    (LARP_HITCH_MS=0)
+# The game's loading threads (DirectStorage, one per logical processor) run just below the
+# game's own threads: sound and pipeline compiles are not starved while the world streams in
+# (the VIctory fork's sound stopped crackling with this). '0' = as larp has it.
+$env:LARP_DSTORAGE_PRIORITY = '-1'
+
+# --- VI-M 2: what is on without a line here (the value in brackets turns it off) ------------------
+#   a draw no longer waits seconds for a pipeline that is still being made: once the game has been
+#   in play for 90 s, such a draw is left out until the pipeline is there (20 s at most), so things
+#   may show a moment late in place of a frozen picture                  (LARP_PIPELINE_WAIT_MS=0)
+#   the thread compiling a pipeline a draw asks for runs above the game's threads, and two threads
+#   are kept for such pipelines alone                (LARP_PIPELINE_ASKED_PRIORITY=below, ..._WORKERS=0)
+#   fade-in variants of pipelines are not waited for                         (LARP_QUAD_NO_WAIT=0)
+#   pipelines drawn with in earlier runs are made at the menu and kept          (LARP_KEEP_USED=0)
+#   pipelines made while the world loads are kept                          (LARP_KEEP_WORLD_LOAD=0)
+#   once per NVIDIA driver the menu's hold fills the driver's shader cache  (LARP_PSO_PRECOMPILE=0)
+#   sound: Opus streams decoded by libopus, less work on the audio thread    (LARP_OPUS_NATIVE=0)
+#   sound: denormal floats flushed to zero as on the console               (LARP_DENORMALS=keep)
+#   textures one level lower on a card of 8 GB or less                  (menu F1 > texture detail)
+#   streamed-texture budget a third of the card's memory on a card under 10 GB
+#                                                        (options.ini: stream_budget = a number)
+#   a 'hitch:' line in the run's log for every frame of 400 ms or more          (LARP_HITCH_MS=0)
 #
-# --- VI-M: to try when it still stutters, one at a time (remove the # in front) -------------------
-# A draw waits 8 ms at most for a pipeline that is still being made and is left out for that frame
-# (things may show a moment late in place of a frame of seconds):
-# $env:LARP_PIPELINE_WAIT_MS = '8'
+# --- to try, one at a time (remove the # in front) -------------------------------------------------
+# Draws are left out from the first second of play on, not only after 90 s:
+# $env:LARP_PIPELINE_DROP_AFTER_S = '0'
 # Pipelines the game creates while playing are made on the game's own job, not at the first draw:
 # $env:LARP_PSO_TITLE_JOBS = '1'
 # Also makes the fade-in variant of every pipeline at the menu (longer start, more memory):
 # $env:LARP_QUAD_PREWARM = '1'
 # More pipelines kept from earlier runs (4096 without this; each thousand is roughly 120 MB of RAM):
 # $env:LARP_KEEP_USED_MAX = '8192'
-# Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
-# $env:LARP_MFG_UNLOCKER = '1'
+# Optional: HDR10 output:
 # $env:LARP_HDR = '1'
 
 $logs = Join-Path $here 'logs'

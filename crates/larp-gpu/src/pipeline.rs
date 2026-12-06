@@ -955,6 +955,13 @@ pub(crate) fn made_counts() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::made_here()]
 }
+
+/// Since the start: pipelines made by the workers kept for what draws ask
+/// for, workers raised for one a draw asked for, and pipelines whose draws
+/// were skipped while they were made (`crate::stall`'s line of a long frame).
+pub(crate) fn asked_counts() -> [u64; 3] {
+    make::asked_counts()
+}
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;

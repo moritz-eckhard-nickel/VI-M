@@ -14,7 +14,7 @@ publish = false
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
-larp-hle = { path = "crates/larp-hle" }
+larp-hle = { path = "crates/larp-hle", default-features = false }
 larp-gpu = { path = "crates/larp-gpu" }
 larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
@@ -41,6 +41,9 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# libopus (built from its bundled source with CMake), for the audio decoder
+# unless `LARP_OPUS_NATIVE=0` (VI-M; `larp-hle`'s feature `libopus`).
+opus = "0.4.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,4 +1,4 @@
-VI-M - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 2 - lokaler Fork (larp v1.1.11 + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -8,24 +8,35 @@ Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
            Es wird keine geloescht.
 
-Erster Start dauert lange (einmalig):
-  - alle Shader werden neu uebersetzt (wegen der Schatten-Korrektur),
-  - danach fuellt das Menue-Warten einmal den Shader-Cache des NVIDIA-Treibers.
-  Einfach im Menue stehen lassen, bis es weitergeht. Ab dem zweiten Start ist es kurz.
-  Nach einem Treiber-Update passiert der zweite Teil noch einmal.
+Der erste Start von VI-M 2 dauert wieder laenger (einmalig): der Unterbau ist jetzt
+larp v1.1.11, dafuer werden Shader und Pipelines neu gebaut. Im Menue stehen lassen,
+bis es weitergeht. Ab dem zweiten Start ist es kurz.
 
 Empfohlen: NVIDIA Systemsteuerung > 3D-Einstellungen > Shader-Cache-Groesse = Unbegrenzt.
 
-Was anders ist als in larp v1.1.8:
-  - Schatten/Sonnenlicht: die blockigen Kacheln sind korrigiert (Schatten-Shader fuer NVIDIA).
-  - Ruckler: Pipelines aus frueheren Laeufen werden im Menue geladen und behalten,
-    ebenso die beim Laden der Welt. Ruckelt es trotzdem, steht in logs\play.log
-    zu jedem langen Bild eine Zeile "hitch: ..." mit dem Grund.
-  - Texturen: auf Karten bis 8 GB eine Stufe niedriger (Menue F1 > Texturdetail aendert das).
-  - Menue ist schwarz, F1 oeffnet es.
-  - PS4-Symbole auch dann, wenn der Controller erst nach dem Start angeht.
+Neu in VI-M 2:
+  - Haenger (die Sekunden-Standbilder, z. B. im Feuergefecht): Ein Objekt, dessen Shader
+    noch gebaut wird, wird fuer diese Zeit weggelassen, statt dass das ganze Bild steht.
+    Es kann also etwas kurz spaeter auftauchen. Gilt ab 90 s nach dem Laden.
+    Der Shader-Bau fuer so ein Objekt hat ausserdem Vorrang vor allem anderen.
+  - Ton: Knistern-Korrektur von larp (PR #1143), die schnellere Ton-Engine aus dem
+    Victory-Fork (libopus) und Lade-Threads eine Stufe unter dem Spiel.
+  - Texturen: Budget passt sich an die 8-GB-Karte an (ein Drittel des Kartenspeichers).
+    Die alten Werte 2000/6144 aus dem Startmenue sind entfernt (Sicherung liegt daneben:
+    data\7952987A\menu_style.ini.vim1). Bitte dort nichts mehr einstellen.
+  - Schatten: weitere Korrektur am Schatten-Shader (PR #1198).
+  - Bewegungsunschaerfe und Zwischenbilder sind aus (deine Einstellung bleibt so).
+  - Alles aus larp v1.1.9 bis v1.1.11.
 
-Wenn es noch ruckelt: bin\launch.ps1 oeffnen, dort stehen vier Schalter zum Ausprobieren
-(jeweils das # am Zeilenanfang entfernen), immer nur einen auf einmal.
+Aus VI-M 1 geblieben: schwarzes Menue auf F1, PS4-Symbole, Pipelines aus frueheren
+Laeufen werden im Menue geladen, Texturen eine Stufe niedriger auf Karten bis 8 GB,
+"hitch:"-Zeile im Log zu jedem langen Bild.
+
+Zwischenbilder (Frame Generation): bei 15-16 Bildern Grundtempo zieht jede Technik
+Schlieren, das liegt am Verfahren. Aus lassen, bis das Grundtempo ueber 30 liegt.
+
+Wenn etwas schlechter ist als vorher: bin\launch.ps1 oeffnen. Oben steht zu jeder
+Neuerung der Schalter, der sie abstellt.
 
 Der larp-Ordner (larp-v1.1.8-windows-nvidia-FULL) bleibt unveraendert und laeuft weiter.
+Spielstand und Einstellungen in data\ wurden nicht angefasst (ausser den zwei Budgets oben).

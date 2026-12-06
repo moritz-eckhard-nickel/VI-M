@@ -405,10 +405,115 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
     );
 }
 
+/// Whether streams are decoded by libopus: on unless `LARP_OPUS_NATIVE=0`
+/// (VI-M; with the feature `libopus`, else the Rust decoder `opus_pure`).
+///
+/// The console decodes in its audio chip. Here a packet is decoded when its
+/// command is queued, on the title's audio thread: a quarter of that
+/// thread, which runs at nine tenths of a core in the open world (a
+/// profile of the VIctory fork: `OpusDecoder::decode` 26 % of its samples).
+/// libopus has SSE and AVX paths, picked at run time; the Rust decoder has
+/// none.
+#[cfg(feature = "libopus")]
+fn native_opus() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_native_opus(std::env::var("LARP_OPUS_NATIVE").ok().as_deref());
+        tracing::info!(
+            on,
+            version = opus::version(),
+            "audio decoder: Opus streams are decoded by libopus (LARP_OPUS_NATIVE=0: by the Rust decoder)"
+        );
+        on
+    })
+}
+
+/// `LARP_OPUS_NATIVE`'s value: off only for `0`.
+#[cfg(feature = "libopus")]
+fn parse_native_opus(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+/// A stream's Opus decoder, at 48 kHz: the Rust one, or libopus
+/// ([`native_opus`]).
+enum Decoder {
+    /// (Boxed: its state is 10 KiB, libopus' a pointer.)
+    Pure(Box<OpusDecoder>),
+    /// With its channels.
+    #[cfg(feature = "libopus")]
+    Native(NativeDecoder, usize),
+}
+
+/// libopus' decoder state, which one thread at a time uses (a stream's,
+/// under its connection's lock).
+#[cfg(feature = "libopus")]
+struct NativeDecoder(opus::Decoder);
+
+// SAFETY: the state is plain memory owned by the decoder, with no thread of
+// its own and nothing tied to the thread that made it; every use is through
+// `&mut` under the lock.
+#[cfg(feature = "libopus")]
+unsafe impl Send for NativeDecoder {}
+
+impl Decoder {
+    /// A decoder for `channels` (1 or 2). libopus unless turned off, else
+    /// (or if it cannot be made) the Rust decoder.
+    fn new(channels: usize) -> Option<Decoder> {
+        #[cfg(feature = "libopus")]
+        if native_opus() {
+            let layout = if channels == 2 { opus::Channels::Stereo } else { opus::Channels::Mono };
+            match opus::Decoder::new(48_000, layout) {
+                Ok(decoder) => return Some(Decoder::Native(NativeDecoder(decoder), channels)),
+                Err(error) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(%error, "audio decoder: libopus made no decoder; the Rust decoder decodes")
+                    });
+                }
+            }
+        }
+        OpusDecoder::new(48_000, channels).ok().map(|decoder| Decoder::Pure(Box::new(decoder)))
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Decoder::Pure(decoder) => decoder.channels(),
+            #[cfg(feature = "libopus")]
+            Decoder::Native(_, channels) => *channels,
+        }
+    }
+
+    /// Back to as made.
+    fn reset_state(&mut self) {
+        match self {
+            Decoder::Pure(decoder) => {
+                let _ = decoder.reset_state();
+            }
+            #[cfg(feature = "libopus")]
+            Decoder::Native(decoder, _) => {
+                let _ = decoder.0.reset_state();
+            }
+        }
+    }
+
+    /// Decodes `packet` into `pcm` (interleaved floats), at most `most`
+    /// frames: the frames decoded, or `Err` for a packet that is none.
+    fn decode(&mut self, packet: &[u8], most: usize, pcm: &mut [f32]) -> Result<usize, ()> {
+        match self {
+            Decoder::Pure(decoder) => decoder.decode(packet, most, pcm).map_err(|_| ()),
+            #[cfg(feature = "libopus")]
+            Decoder::Native(decoder, channels) => {
+                let room = (most * *channels).min(pcm.len());
+                decoder.0.decode_float(packet, &mut pcm[..room], false).map_err(|_| ())
+            }
+        }
+    }
+}
+
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
 }
 
@@ -420,7 +525,7 @@ impl Stream {
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => Some(Decoder::new(channels)?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
         Some(Stream { decoder, converter })
@@ -439,7 +544,7 @@ impl Stream {
     /// converter at `start_pitch`, their memory kept.
     fn restart(&mut self, start_pitch: f32) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter {
             c.restart(start_pitch);
@@ -450,7 +555,7 @@ impl Stream {
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -651,7 +756,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, scratch: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut Decoder, scratch: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -1194,6 +1299,51 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    /// libopus decodes a stream as the Rust decoder does (to rounding), and
+    /// starts over after a reset.
+    #[cfg(feature = "libopus")]
+    #[test]
+    fn libopus_decodes_what_the_rust_decoder_decodes() {
+        assert!(parse_native_opus(None));
+        assert!(parse_native_opus(Some("1")));
+        assert!(!parse_native_opus(Some(" 0 ")));
+        let tone: Vec<f32> = (0..960)
+            .flat_map(|i| {
+                let t = i as f32 * std::f32::consts::TAU / 48_000.0;
+                [(t * 440.0).sin() * 0.5, (t * 660.0).sin() * 0.25]
+            })
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut pure = Decoder::Pure(Box::new(OpusDecoder::new(48_000, 2).unwrap()));
+        let mut native = Decoder::Native(NativeDecoder(opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap()), 2);
+        assert_eq!((pure.channels(), native.channels()), (2, 2));
+        let mut packets = Vec::new();
+        for _ in 0..6 {
+            let mut packet = [0u8; 1500];
+            let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+            packets.push(packet[..n].to_vec());
+        }
+        let mut first = Vec::new();
+        for (k, packet) in packets.iter().enumerate() {
+            let (mut a, mut b) = (vec![0f32; MAX_FRAMES * 2], vec![0f32; MAX_FRAMES * 2]);
+            let frames = (pure.decode(packet, MAX_FRAMES, &mut a).unwrap(), native.decode(packet, MAX_FRAMES, &mut b).unwrap());
+            assert_eq!(frames, (960, 960));
+            let apart = a[..1920].iter().zip(&b[..1920]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(apart < 2e-3, "packet {k}: the decoders are {apart} apart");
+            if k == 0 {
+                first = b[..1920].to_vec();
+            }
+        }
+        // Reset: the first packet decodes as it did the first time.
+        native.reset_state();
+        let mut again = vec![0f32; MAX_FRAMES * 2];
+        assert_eq!(native.decode(&packets[0], MAX_FRAMES, &mut again), Ok(960));
+        assert_eq!(&again[..1920], &first[..]);
+        // No room for the packet's frames: an error, nothing written past the room.
+        let mut small = vec![0f32; 2 * 100];
+        assert!(native.decode(&packets[0], 100, &mut small).is_err());
     }
 }
 

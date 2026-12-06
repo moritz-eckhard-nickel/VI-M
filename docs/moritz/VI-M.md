@@ -6,7 +6,8 @@ Lokaler Fork. Stand 2026-12-06. Nur lokal: nichts davon wird gepusht oder irgend
 
 VI-M ist der Code von **larp** (`gamingwithhomie/larp`, main `ddee671`, das ist v1.1.8 plus Doku-Commits)
 auf der Git-Historie von **VIctory-NVIDIA-M** (Stand R29c, `36f061b04`). Dazu 54 offene larp-PRs und
-eigene Änderungen.
+eigene Änderungen. Seit VI-M 2 ist larp main `ab2b8f9` (v1.1.11) eingemischt, dazu vier weitere PRs
+(#1075, #1122, #1143, #1198).
 
 Warum larp die technische Basis ist und nicht umgekehrt: larp steht auf einem viel neueren Stand von
 VIctory (449.000 gegen 228.000 Zeilen Rust, nur 16 Dateien sind noch gleich). Ein Zusammenführen Datei
@@ -20,6 +21,78 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-base-larp-ddee671` | larp main, unverändert |
 | `vim-stage-a`, `-b`, `-c` | nach den PR-Stufen A, B, C |
 | `vim-1` | erste fertige VI-M-Version |
+| `vim-2` | VI-M 2: larp v1.1.11, Fix für die Sekunden-Hänger, Ton, Texturbudget |
+
+## VI-M 2 (2026-12-06)
+
+Nach dem ersten Spieltest von VI-M 1 (zwei Läufe, 48 und 17 Minuten, Series-S-Modus, 15 bis 16 Bilder).
+
+**Was die Logs zeigen.** Die Zeile `hitch:` aus VI-M 1 nennt für jedes lange Bild den Grund:
+
+| | Lauf 1 | Lauf 2 |
+|---|---|---|
+| lange Bilder (ab 0,4 s) | 146, zusammen 188 s | 44, zusammen 89 s |
+| davon mit Pipeline-Bau | 90, zusammen 140 s | 23, zusammen 58 s |
+| ohne Pipeline | Menü-Umstellungen (Upscaler, Zwischenbilder) | ebenso, 21 Stück |
+
+Ein typischer Hänger im Spiel ist **eine einzige** Grafik-Pipeline, die 2 bis 5 s braucht, im Feuergefecht
+bis 11 s. Der zeichnende Thread des Spiels baut sie selbst oder wartet auf einen Arbeiter, der sie baut.
+Der Prozessor steht dabei auf 95 bis 98 %, und larps Arbeiter laufen im Spiel unter normaler Priorität:
+Sie kommen kaum dran, während das Spiel auf sie wartet. Nicht die Ursache: die Platten (beides SSD), die
+Größe des NVIDIA-Caches (973 von 1024 MB, wächst), der Shader-Heap (2048 MiB gesetzt). Die behaltenen
+Pipelines aus VI-M 1 wirken (Lauf 2 hat 3028 Stück im Menü geladen); die Hänger sind die, die in dem Lauf
+zum ersten Mal vorkommen.
+
+**Was VI-M 2 dagegen tut.**
+
+| Was | Schalter (Wert stellt es ab) | Wo |
+|---|---|---|
+| Ab 90 s im Spiel wartet ein Zeichenaufruf höchstens 6 ms pro Bild auf seine Pipeline und wird sonst ausgelassen, bis sie fertig ist (längstens 20 s, dann wartet er doch). Compute-Pipelines und das Einbacken der Haut warten immer. | `LARP_PIPELINE_WAIT_MS=0`, `LARP_PIPELINE_DROP_AFTER_S`, `LARP_PIPELINE_DROP_GRACE_MS` | `larp-gpu` `pipeline/make.rs` |
+| Der Arbeiter, der eine Pipeline baut, auf die ein Zeichenaufruf wartet, läuft über den Threads des Spiels; baut er sie schon, wird er hochgestuft. | `LARP_PIPELINE_ASKED_PRIORITY=below` | ebenda (`asked_level`, `hurry`) |
+| Zwei Arbeiter nur für solche Pipelines, damit keine hinter dem Hintergrund-Bau ansteht. | `LARP_PIPELINE_ASKED_WORKERS=0` | ebenda |
+| Einblend-Varianten (Quad-Maske) werden nicht abgewartet, das Objekt wird solange ohne Maske gezeichnet (larp PR #1075, in VI-M ohne Schalter an). | `LARP_QUAD_NO_WAIT=0` | ebenda |
+| Log: `pipeline: its draws are skipped ...` und `pipeline: made after ...` für jede ausgelassene Pipeline; die `hitch:`-Zeile zählt mit. | | `make.rs`, `stall.rs` |
+
+Der Preis: Ein Objekt, dessen Pipeline fehlt, erscheint später statt dass das Bild steht. larp wartet mit
+Absicht auf alles, weil ausgelassene **erste** Bilder der Welt Dinge kaputt lassen können, die das Spiel
+einmal aufbaut (Haare, Himmel, Lichter). Deshalb gilt das Auslassen erst 90 s nach dem Aufbau der
+Render-Phasen. Sieht etwas dauerhaft falsch aus: `LARP_PIPELINE_WAIT_MS=0` in `bin\launch.ps1`.
+
+**Ton.** Drei Dinge zusammen:
+
+- larp PR #1143: Die Threads des Spiels rechnen wie auf der Konsole ohne Denormalzahlen (FTZ/DAZ).
+  Ausklingende Stimmen und Hall werden sonst zu Denormalzahlen, die 10- bis 100-mal langsamer rechnen;
+  der Mixer verpasst dann seine 5-ms-Blöcke und es knistert, je länger die Sitzung, desto mehr. Dazu
+  keine Speicheranforderungen mehr im Ton-Pfad.
+- libopus aus dem Victory-Fork (`VICTORY_OPUS_NATIVE`, hier `LARP_OPUS_NATIVE`, ohne Schalter an): Die
+  Opus-Dekodierung läuft auf dem Ton-Thread des Spiels und war dort ein Viertel der Arbeit. libopus hat
+  SSE- und AVX-Pfade, der Rust-Dekoder nicht. Der Bau braucht CMake (`build.ps1` kümmert sich darum).
+- `LARP_DSTORAGE_PRIORITY=-1` im Startskript: Die zwölf Lade-Threads laufen eine Stufe unter dem Spiel.
+  Im Victory-Fork (R25b) war das der Schritt, nach dem der Ton sauber war.
+
+**Texturen.** larp PR #1122: Ohne eigenes Budget nimmt das Spiel auf Karten unter 10 GB ein Drittel des
+Kartenspeichers als Stream-Budget (hier etwa 2300 MB statt 3977). In Lauf 1 (kein Budget) war die Karte
+voll (6,4 bis 6,6 von 6,9 GB, dazu 1,1 GB ausgelagert), in Lauf 2 (2000 MB und Kartenbudget 6144 aus dem
+Startmenü) blieben 1,4 bis 2 GB frei und Texturen kamen und gingen. Beide Werte sind aus
+`data\7952987A\menu_style.ini` entfernt (Sicherung `menu_style.ini.vim1`), es gilt die Automatik. Ob das
+das Nachladen bessert, ist **nicht gemessen**.
+
+**Sonst.** larp main v1.1.11 (52 Commits seit v1.1.8: unter anderem DLSS-Verlauf wird nach ausgelassenen
+Bildern zurückgesetzt, das TAA des Spiels läuft nicht mehr doppelt neben DLSS/FSR, offiziell behaltene
+gezeichnete Pipelines, eingebauter MFG-Unlocker). PR #1198 (Schatten-Shader liest die Kaskaden-Liste als
+Ganzzahl). Vorlage `settings-vorlage.ini` für einen neuen Datenordner: Bewegungsunschärfe und
+Zwischenbilder aus, 1664x936, Upscaler „performance“, Reflex „boost“.
+
+**Angesehen und nicht übernommen.** #1074 (mehrfaches Auslassen: deckt die Gnadenfrist von 20 s ab),
+#1110 und #1173 (PipelineLibrary-Cache und Sammel-PR: groß, ohne Spieltest nicht zu beurteilen), #1234
+(LUT-Workaround, nur auf Wunsch), #1240, #1219, #1109, #1165, #1162, #1161, #1171, #1090. Fremde Werkzeuge:
+„SCSKiller“ füllt den Treiber-Cache von PC-Spielen vor dem Start; für larp bringt es nichts, das macht
+hier schon `LARP_PSO_PRECOMPILE`. Ein Werkzeug gegen das Ton-Knistern gibt es nicht.
+
+**Offen.** Im Lauf 1 kam zweimal im normalen Spiel die Fehlerzeile `regions: a window of title memory
+outside buffers is made partly over a buffer the GPU owns` (im larp-v1.1.8-Log nie). Verdacht PR #905,
+nicht belegt; v1.1.11 hat die Diagnose dazu verfeinert. Zwischenbilder ziehen bei 15 Bildern Grundtempo
+Schlieren, das ist dem Verfahren eigen. Alles in VI-M 2 ist kompiliert und getestet, **nicht gespielt**.
 
 ## Die zwei Probleme von larp v1.1.8
 
@@ -65,7 +138,7 @@ Aus, weil sie Nebenwirkungen haben können. In `bin\launch.ps1` des Spielordners
 
 | Schalter | Wirkung | Risiko |
 |---|---|---|
-| `LARP_PIPELINE_WAIT_MS=8` | Zeichnen wartet höchstens 8 ms auf eine Pipeline | Dinge erscheinen kurz verspätet; larp merkt an, dass ausgelassene erste Bilder Haare und Licht minutenlang falsch lassen können |
+| `LARP_PIPELINE_DROP_AFTER_S=0` | Auslassen (seit VI-M 2 an) schon ab dem ersten Bild im Spiel, nicht erst nach 90 s | larp merkt an, dass ausgelassene erste Bilder Haare und Licht minutenlang falsch lassen können |
 | `LARP_PSO_TITLE_JOBS=1` | Neue Pipelines im Spiel baut der Job des Spiels, nicht das Zeichnen | hängt an Adressen dieses Spiel-Builds, warnt im Log wenn sie nicht passen |
 | `LARP_QUAD_PREWARM=1` | Einblend-Varianten aller Pipelines im Menü | längerer Start, mehr Speicher |
 | `LARP_KEEP_USED_MAX=8192` | mehr behaltene Pipelines | etwa 120 MB RAM pro tausend |
@@ -157,12 +230,16 @@ Stufe C, Grafikspeicher, Nachladen, Fehler:
 ## Bauen und Spielordner
 
 ```powershell
-cargo test --release --workspace
+powershell -ExecutionPolicy Bypass -File tools\moritz\vim-paket\build.ps1 -Test
 ```
 
 ```powershell
-cargo build --release -p larp
+powershell -ExecutionPolicy Bypass -File tools\moritz\vim-paket\build.ps1
 ```
+
+`build.ps1` setzt, was libopus zum Bauen braucht (CMake aus dem Pfad oder aus Pythons `cmake`-Paket,
+`CMAKE_POLICY_VERSION_MINIMUM=3.5`), und ruft dann `cargo test --release --workspace` oder
+`cargo build --release -p larp`. Ohne CMake: `-NoLibopus`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\moritz\vim-paket\paket.ps1

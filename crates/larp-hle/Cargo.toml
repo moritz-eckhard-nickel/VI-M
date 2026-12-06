@@ -15,6 +15,7 @@ larp-pe.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true
 opus-pure.workspace = true
+opus = { workspace = true, optional = true }
 zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
@@ -45,6 +46,10 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
+# VI-M: Opus streams decoded by libopus (SSE and AVX paths) in place of the
+# Rust decoder. Building it needs CMake; without the feature the build needs
+# none and the Rust decoder decodes. On by `apps/larp`'s default features.
+libopus = ["dep:opus"]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).

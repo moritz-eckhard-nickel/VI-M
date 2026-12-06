@@ -7,7 +7,7 @@
 #         libraries and the C++ runtime (bin\D3D12, bin\dlss, bin\fsr, bin\*.dll), and on the first
 #         run a copy of its cache and data (saves). The larp package is only read.
 # The program (target\release\larp.exe) and the compiled replacement shaders (target\shader-replace)
-# come from this repository: build first with `cargo build --release -p larp`.
+# come from this repository: build first with tools\moritz\vim-paket\build.ps1.
 param(
     [string]$To = 'E:\gta6\VI-M-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
@@ -17,8 +17,8 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 $exe = Join-Path $repo 'target\release\larp.exe'
 $shaders = Join-Path $repo 'target\shader-replace'
-if (-not (Test-Path $exe)) { throw "no $exe : cargo build --release -p larp" }
-if (-not (Test-Path $shaders)) { throw "no $shaders : cargo build --release -p larp" }
+if (-not (Test-Path $exe)) { throw "no $exe : run tools\moritz\vim-paket\build.ps1 first" }
+if (-not (Test-Path $shaders)) { throw "no $shaders : run tools\moritz\vim-paket\build.ps1 first" }
 if (-not (Test-Path (Join-Path $From 'bin\larp.exe'))) { throw "no larp package at $From" }
 if ((Resolve-Path $From).Path -eq (Resolve-Path -LiteralPath $To -ErrorAction SilentlyContinue).Path) {
     throw 'the play folder must not be the larp package itself'
@@ -66,10 +66,20 @@ foreach ($dir in 'data', 'cache') {
     Copy-Item -LiteralPath $src -Destination $dst -Recurse
 }
 
+# A data folder without settings of its own gets VI-M's (motion blur and frame generation off,
+# 1664x936 with the upscaler at performance, Reflex boost): a folder that has some keeps them.
+$titleData = Join-Path $To 'data\7952987A'
+$settings = Join-Path $titleData 'settings.ini'
+if (-not (Test-Path $settings)) {
+    New-Item -ItemType Directory -Force $titleData | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'settings-vorlage.ini') -Destination $settings
+    Write-Host "settings: VI-M's template written to $settings"
+}
+
 $head = (& git -C $repo rev-parse --short HEAD).Trim()
 $dirty = if (& git -C $repo status --porcelain --untracked-files=no) { ' + uncommitted changes' } else { '' }
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bin 'larp.exe')).Hash
-"VI-M (local fork: larp main ddee671 + PRs + VIctory-NVIDIA-M pieces) - commit $head$dirty - built $(Get-Date -Format 'yyyy-MM-dd HH:mm') - bin\larp.exe SHA-256 $hash" |
+"VI-M 2 (local fork: larp main v1.1.11 ab2b8f9 + PRs + VIctory-NVIDIA-M pieces) - commit $head$dirty - built $(Get-Date -Format 'yyyy-MM-dd HH:mm') - bin\larp.exe SHA-256 $hash" |
     Set-Content -LiteralPath (Join-Path $To 'BUILD.txt') -Encoding utf8
 Write-Host "play folder: $To"
 Get-Content -LiteralPath (Join-Path $To 'BUILD.txt')

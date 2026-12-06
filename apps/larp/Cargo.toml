@@ -26,6 +26,10 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
 [features]
+default = ["libopus"]
+# VI-M: the sound decoder libopus (`larp-hle`'s feature; its build needs CMake,
+# see tools/moritz/vim-paket/build.ps1). `--no-default-features` builds without.
+libopus = ["larp-hle/libopus"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

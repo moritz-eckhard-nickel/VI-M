@@ -386,9 +386,11 @@ impl Hitch {
             ),
             None => "card memory not reported".to_owned(),
         };
+        let [asked, raised, skipped] = crate::pipeline::asked_counts();
         tracing::info!(
             "hitch: frame {frame} took about {ms} ms; {}; pipelines made meanwhile: {} compiled, {loaded} from blobs, \
-             {here} of them on a title thread that waited; {card}",
+             {here} of them on a title thread that waited; {card}; since the start {asked} pipelines made by the \
+             workers kept for draws, {raised} workers raised for a draw, {skipped} pipelines with skipped draws",
             self.waits_text(),
             all.saturating_sub(loaded),
         );

@@ -67,6 +67,9 @@ pub(crate) struct Pending {
     /// not forever (#335). With a single drop, a pipeline still being made
     /// from nothing (0.3-1.2 s) at its next ask held that frame for the rest.
     dropped_at_ms: AtomicU64,
+    /// The worker making it now, as a thread handle of its own (0: none):
+    /// a draw that asks meanwhile raises that worker ([`hurry`]).
+    maker: AtomicUsize,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -93,6 +96,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_at_ms: AtomicU64::new(0),
+            maker: AtomicUsize::new(0),
             base: None,
         }
     }
@@ -113,6 +117,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_at_ms: AtomicU64::new(0),
+            maker: AtomicUsize::new(0),
             base: Some(base.clone()),
         }
     }
@@ -205,6 +210,14 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
+        }
+        let skipped_at = self.dropped_at_ms.load(Ordering::Relaxed);
+        if skipped_at != 0 && SKIPS_SAID[1].fetch_add(1, Ordering::Relaxed) < SKIPS_SAID_MOST {
+            tracing::info!(
+                ms = crate::host::now_ms().saturating_sub(skipped_at),
+                key = %self.key,
+                "pipeline: made after its draws were skipped meanwhile (ms since the first skipped one)"
+            );
         }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -494,24 +507,10 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
-        // The next start makes it at the menu and keeps it (`super::used`).
-        if !p.computes() {
-            super::used::note(&p.key);
-        }
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
-        }
-        if !p.computes() {
-            // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
-        }
-    }
+    first_ask(p, frame);
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        hurry(p);
         if !p.lasting()
             && may_drop(p)
             && let Some(budget) = pipeline_wait_budget()
@@ -521,7 +520,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // Lost a draw to the budget: within the grace the next asks
                 // may be dropped too, then they wait in full (below), so an
                 // unknown one-time draw is lost for the grace at most.
-                let _ = p.dropped_at_ms.compare_exchange(0, crate::host::now_ms().max(1), Ordering::Relaxed, Ordering::Relaxed);
+                let first = p
+                    .dropped_at_ms
+                    .compare_exchange(0, crate::host::now_ms().max(1), Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok();
+                if first && SKIPS_SAID[0].fetch_add(1, Ordering::Relaxed) < SKIPS_SAID_MOST {
+                    tracing::info!(
+                        frame,
+                        key = %p.key,
+                        "pipeline: its draws are skipped while it is being made (LARP_PIPELINE_WAIT_MS=0 waits instead)"
+                    );
+                }
             }
         } else if waits_for_all() {
             wait_for(p, frame);
@@ -535,17 +544,163 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// A pipeline's first ask of this run by a draw or dispatch, at `frame`:
+/// noted for the next start's lists.
+fn first_ask(p: &Arc<Pending>, frame: u64) {
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    // The next start makes it at the menu and keeps it (`super::used`).
+    if !p.computes() {
+        super::used::note(&p.key);
+    }
+    if let Some(base) = &p.base {
+        // The next start makes the variant with its pipeline ([`listed`]).
+        super::created::note_quad(&base.key);
+    }
+    if !p.computes() {
+        // The next start keeps it resident once made ([`drawn_before`]).
+        super::created::note_drawn(&p.key);
+    }
+}
+
+/// Pipelines whose first skipped draw was said, and those said as made
+/// after skipped draws; no more than [`SKIPS_SAID_MOST`] of each a run.
+static SKIPS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const SKIPS_SAID_MOST: u64 = 300;
+
+/// The thread priority of a worker making a pipeline a draw or dispatch
+/// asks for now: `LARP_PIPELINE_ASKED_PRIORITY=above|normal|below`
+/// (VI-M: `above`; `below` leaves it with the other workers, as larp has it).
+///
+/// The workers run below normal in play, under the title's threads. Two
+/// play runs on a processor the title filled (95 to 98 %) had frames of
+/// 4.7 to 11.2 s in which a title thread waited for one pipeline a worker
+/// was making: the worker hardly ran. Above the title's threads it has a
+/// core to itself for the compile, a second or two.
+fn asked_level() -> Option<i32> {
+    static LEVEL: OnceLock<Option<i32>> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = parse_asked_level(std::env::var("LARP_PIPELINE_ASKED_PRIORITY").ok().as_deref());
+        tracing::info!(
+            level = ?level,
+            asked_workers = asked_workers(),
+            "pipelines: a worker making a pipeline a draw asks for runs at this thread priority (none: below normal, \
+             as the others); workers kept for such pipelines alone (LARP_PIPELINE_ASKED_PRIORITY, \
+             LARP_PIPELINE_ASKED_WORKERS)"
+        );
+        level
+    })
+}
+
+/// [`asked_level`]'s value: 1 (above normal) when unset or unknown.
+fn parse_asked_level(raw: Option<&str>) -> Option<i32> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("below" | "0" | "off") => None,
+        Some("normal") => Some(0),
+        _ => Some(1),
+    }
+}
+
+/// How many workers are kept for the pipelines draws ask for, beside the
+/// others ([`workers`]): `LARP_PIPELINE_ASKED_WORKERS` (0 to 4; VI-M: 2).
+/// In play the other workers are busy with what the title creates as it
+/// streams, each for a whole compile, and a pipeline a draw asked for
+/// waited for one of them to come free.
+fn asked_workers() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| parse_asked_workers(std::env::var("LARP_PIPELINE_ASKED_WORKERS").ok().as_deref()))
+}
+
+/// [`asked_workers`]'s value: 2 when unset or not a number, 4 at most.
+fn parse_asked_workers(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(2, |n| n.min(4))
+}
+
+/// A draw or dispatch asks for `p` while a worker makes it: that worker is
+/// raised to [`asked_level`] until it is done (it sets its own level again
+/// with its next pipeline).
+fn hurry(p: &Pending) {
+    let maker = p.maker.load(Ordering::Relaxed);
+    if maker == 0 {
+        return;
+    }
+    let Some(level) = asked_level() else { return };
+    // Under the lock the worker takes when it is done with `p`
+    // ([`unhurried`]): it is raised before it looks, and so sets its own
+    // level again with its next pipeline. Once a pipeline.
+    let _held = HURRY.lock().unwrap_or_else(|e| e.into_inner());
+    let maker = p.maker.swap(0, Ordering::Relaxed);
+    if maker != 0 {
+        // SAFETY: a thread handle a worker duplicated for itself and never closes.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(maker as _, level);
+        }
+        HURRIED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+static HURRY: Mutex<()> = Mutex::new(());
+
+/// A worker is done with `p`: whether it made all of it at its own level
+/// (not raised by [`hurry`] meanwhile).
+fn unhurried(p: &Pending) -> bool {
+    let _held = HURRY.lock().unwrap_or_else(|e| e.into_inner());
+    p.maker.swap(0, Ordering::Relaxed) != 0
+}
+
+/// Workers raised by [`hurry`] (`super::made_counts`' line).
+static HURRIED: AtomicU64 = AtomicU64::new(0);
+
+/// A handle of the calling thread's own, for [`Pending::maker`] (0 if none
+/// can be made). Never closed: one a worker, for the run.
+fn own_thread_handle() -> usize {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: plain calls; the pseudo handles are always valid.
+    let made = unsafe {
+        let process = GetCurrentProcess();
+        DuplicateHandle(process, GetCurrentThread(), process, &mut handle, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if made == 0 { 0 } else { handle as usize }
+}
+
+/// The thread priority a worker makes its next pipeline at: normal while
+/// the title is held at its menu and asked to ([`raised_now`]), else
+/// [`asked_level`] for a pipeline a draw asks for, else below normal or
+/// lowest ([`pipelines_lowest`]).
+fn worker_level(raise: bool, asked: Option<i32>, lowest: bool) -> i32 {
+    if raise {
+        0
+    } else if let Some(level) = asked {
+        level
+    } else if lowest {
+        -2
+    } else {
+        -1
+    }
+}
+
 /// How long after its first budget drop a pipeline may still be dropped:
-/// `LARP_PIPELINE_DROP_GRACE_MS` (default 1500; 0 = a single drop).
+/// `LARP_PIPELINE_DROP_GRACE_MS` (VI-M: 20000, larp: 1500; 0 = a single drop).
 fn drop_grace() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| parse_drop_grace(std::env::var("LARP_PIPELINE_DROP_GRACE_MS").ok().as_deref()))
 }
 
-/// [`drop_grace`]'s value: whole ms, 1500 when unset or not a number.
+/// [`drop_grace`]'s value: whole ms, [`DROP_GRACE_MS`] when unset or not a
+/// number.
 fn parse_drop_grace(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1500)
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(DROP_GRACE_MS)
 }
+
+/// VI-M: a pipeline met first in play took 2 to 11 s to make in two play
+/// runs (a filled processor), so 1.5 s of skipped draws still left frames
+/// of many seconds.
+const DROP_GRACE_MS: u64 = 20_000;
 
 /// Whether a budgeted wait may drop a draw with `p` now ([`drop_grace`]).
 fn may_drop(p: &Pending) -> bool {
@@ -576,13 +731,9 @@ pub(crate) fn ready_or_queue(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         return made.as_ref();
     }
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, crate::frame::current(), Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
-    {
-        super::created::note_quad(&base.key);
-    }
+    first_ask(p, crate::frame::current());
     start(p, REQUESTED);
+    hurry(p);
     p.made.get()?.as_ref()
 }
 
@@ -591,7 +742,9 @@ pub(crate) fn ready_or_queue(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn quad_no_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_quad_no_wait(std::env::var("LARP_QUAD_NO_WAIT").ok().as_deref());
+        // VI-M: on unless set to something else than `1`.
+        let raw = std::env::var("LARP_QUAD_NO_WAIT").ok();
+        let on = raw.is_none() || parse_quad_no_wait(raw.as_deref());
         if on {
             tracing::info!("pipelines: quad mask variants being made are not waited for (LARP_QUAD_NO_WAIT)");
         }
@@ -610,20 +763,69 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// The per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
+/// non-lasting graphics pipelines; `0` keeps the full wait.
+///
+/// VI-M: unset, it is [`WAIT_BUDGET_MS`] once the title has been in play
+/// for [`drop_after`] (not before: the world's first frames set up what
+/// the title carries from frame to frame, see [`waits_for_all`]). Two play
+/// runs had 113 frames of 0.4 to 11.2 s (198 s together) in which one
+/// thread made or waited for one graphics pipeline; with the budget the
+/// draws with that pipeline are skipped until it is made ([`drop_grace`])
+/// and the frame goes on.
 fn pipeline_wait_budget() -> Option<Duration> {
-    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
-        if let Some(d) = budget {
-            tracing::info!(
-                budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
-            );
-        }
+    static BUDGET: OnceLock<(Option<Duration>, bool)> = OnceLock::new();
+    let (budget, asked) = *BUDGET.get_or_init(|| {
+        let (budget, asked) = wait_budget_setting(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        tracing::info!(
+            budget_ms = budget.map_or(0, |d| d.as_millis() as u64),
+            asked,
+            after_s = drop_after() / 1000,
+            grace_ms = drop_grace(),
+            "pipelines: per-frame wait budget for graphics pipelines in play, then their draws are skipped while \
+             they are made (0: full waits; not asked for: only once in play for after_s; LARP_PIPELINE_WAIT_MS)"
+        );
+        (budget, asked)
+    });
+    if asked || in_play_for(PLAY_SINCE_MS.load(Ordering::Relaxed), crate::host::now_ms(), drop_after()) {
         budget
-    })
+    } else {
+        None
+    }
+}
+
+/// VI-M's wait budget where none is asked for, in ms.
+const WAIT_BUDGET_MS: u64 = 6;
+
+/// `LARP_PIPELINE_WAIT_MS`'s budget and whether it was asked for: unset is
+/// [`WAIT_BUDGET_MS`], not asked for.
+fn wait_budget_setting(raw: Option<&str>) -> (Option<Duration>, bool) {
+    match raw {
+        None => (Some(Duration::from_millis(WAIT_BUDGET_MS)), false),
+        Some(_) => (parse_wait_budget(raw), true),
+    }
+}
+
+/// When (host ms, never 0) the title's render phases were built
+/// ([`wait_until_all_made`]); 0 before.
+static PLAY_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long the title is in play before the budget that was not asked for
+/// holds, in ms: `LARP_PIPELINE_DROP_AFTER_S` (seconds; 90 when unset).
+fn drop_after() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| parse_drop_after(std::env::var("LARP_PIPELINE_DROP_AFTER_S").ok().as_deref()))
+}
+
+/// [`drop_after`]'s value in ms: whole seconds, 90 when unset or not a number.
+fn parse_drop_after(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(90).saturating_mul(1000)
+}
+
+/// Whether the title, in play since host ms `since` (0: not yet), has been
+/// so for `after` ms at `now`.
+fn in_play_for(since: u64, now: u64, after: u64) -> bool {
+    since != 0 && now.saturating_sub(since) >= after
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -992,6 +1194,20 @@ fn make_here(p: &Pending) {
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines made by the workers kept for what draws ask for
+/// ([`asked_workers`]).
+static MADE_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// [`MADE_ASKED`], the workers raised for a pipeline a draw asked for
+/// ([`hurry`]) and the pipelines whose draws were skipped (the `hitch:` line).
+pub(super) fn asked_counts() -> [u64; 3] {
+    [
+        MADE_ASKED.load(Ordering::Relaxed),
+        HURRIED.load(Ordering::Relaxed),
+        SKIPS_SAID[0].load(Ordering::Relaxed),
+    ]
+}
 
 /// [`MADE_HERE`] (`super::made_counts`).
 pub(super) fn made_here() -> u64 {
@@ -1453,6 +1669,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    let _ = PLAY_SINCE_MS.compare_exchange(0, crate::host::now_ms().max(1), Ordering::Relaxed, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1700,12 +1917,21 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    /// The next pipeline a draw or dispatch asks for, if any.
+    fn pop_asked(&mut self) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        Some(p)
+    }
+
+    fn pop(&mut self) -> Option<Arc<Pending>> {
+        if let Some(p) = self.pop_asked() {
+            return Some(p);
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
+        let p = None
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
@@ -1720,6 +1946,9 @@ impl Queue {
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Woken for a pipeline a draw or dispatch asks for: the workers kept for
+/// those ([`asked_workers`]) wait here.
+static ASKED_AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1741,6 +1970,20 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        if priority == REQUESTED {
+            ASKED_AVAILABLE.notify_one();
+        }
+    }
+}
+
+/// [`next`] for the workers kept for what draws ask for.
+fn next_asked() -> Arc<Pending> {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(p) = queue.pop_asked() {
+            return p;
+        }
+        queue = ASKED_AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1879,7 +2122,8 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                    let mut raised: Option<bool> = None;
+                    let own = own_thread_handle();
+                    let mut level: Option<i32> = None;
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -1891,24 +2135,28 @@ fn workers() -> bool {
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]).
                         let raise = raised_now(holding_input(), raise_in_hold());
-                        if raised != Some(raise) {
-                            raised = Some(raise);
+                        // One a draw asks for now is made above the title's
+                        // threads ([`asked_level`]).
+                        let for_draw = if p.asked.load(Ordering::Relaxed) != u64::MAX { asked_level() } else { None };
+                        let wanted = worker_level(raise, for_draw, pipelines_lowest());
+                        // (Set again after a pipeline made at another level,
+                        // or one [`hurry`] may have raised this thread for.)
+                        if level != Some(wanted) {
+                            level = Some(wanted);
                             // SAFETY: a plain call on our own thread.
                             unsafe {
                                 use windows::Win32::System::Threading::*;
-                                let priority = if raise {
-                                    THREAD_PRIORITY_NORMAL
-                                } else if pipelines_lowest() {
-                                    THREAD_PRIORITY_LOWEST
-                                } else {
-                                    THREAD_PRIORITY_BELOW_NORMAL
-                                };
-                                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(wanted));
                             }
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
+                        p.maker.store(own, Ordering::Relaxed);
                         p.make();
+                        if !unhurried(&p) && own != 0 {
+                            // Raised meanwhile: set again with the next one.
+                            level = None;
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -1921,6 +2169,31 @@ fn workers() -> bool {
             } else {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
+            }
+        }
+        // The workers kept for what draws ask for ([`asked_workers`]).
+        for i in 0..if running { asked_workers() } else { 0 } {
+            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-asked-{i}"));
+            if let Some(stack) = worker_stack() {
+                builder = builder.stack_size(stack);
+            }
+            let spawned = builder.spawn(move || {
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(asked_level().unwrap_or(-1)));
+                }
+                loop {
+                    let p = next_asked();
+                    BUSY.fetch_add(1, Ordering::Relaxed);
+                    p.make();
+                    BUSY.fetch_sub(1, Ordering::Relaxed);
+                    MADE_ASKED.fetch_add(1, Ordering::Relaxed);
+                    finished();
+                }
+            });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "host pipeline workers: one for asked pipelines not started");
             }
         }
         running
@@ -2164,11 +2437,11 @@ mod tests {
     }
 
     #[test]
-    fn drop_grace_parses_whole_ms_and_defaults_to_1500() {
-        assert_eq!(parse_drop_grace(None), 1500);
-        assert_eq!(parse_drop_grace(Some("")), 1500);
-        assert_eq!(parse_drop_grace(Some("invalid")), 1500);
-        assert_eq!(parse_drop_grace(Some("-5")), 1500);
+    fn drop_grace_parses_whole_ms_and_has_a_default() {
+        assert_eq!(parse_drop_grace(None), DROP_GRACE_MS);
+        assert_eq!(parse_drop_grace(Some("")), DROP_GRACE_MS);
+        assert_eq!(parse_drop_grace(Some("invalid")), DROP_GRACE_MS);
+        assert_eq!(parse_drop_grace(Some("-5")), DROP_GRACE_MS);
         assert_eq!(parse_drop_grace(Some("0")), 0);
         assert_eq!(parse_drop_grace(Some(" 250 ")), 250);
     }
@@ -2205,6 +2478,58 @@ mod tests {
         assert_eq!(parse_title_job_wait(Some("18446744073709551615")), TITLE_JOB_WAIT_MAX_MS);
         let deadline = std::time::Instant::now().checked_add(Duration::from_millis(parse_title_job_wait(Some("18446744073709551615"))));
         assert!(deadline.is_some());
+    }
+
+    #[test]
+    fn the_wait_budget_not_asked_for_holds_only_in_settled_play() {
+        let default = Some(Duration::from_millis(WAIT_BUDGET_MS));
+        assert_eq!(wait_budget_setting(None), (default, false));
+        assert_eq!(wait_budget_setting(Some("0")), (None, true));
+        assert_eq!(wait_budget_setting(Some("")), (None, true));
+        assert_eq!(wait_budget_setting(Some("12")), (Some(Duration::from_millis(12)), true));
+        assert_eq!(parse_drop_after(None), 90_000);
+        assert_eq!(parse_drop_after(Some(" 30 ")), 30_000);
+        assert_eq!(parse_drop_after(Some("0")), 0);
+        assert_eq!(parse_drop_after(Some("soon")), 90_000);
+        // Not in play yet; in play for too short; long enough.
+        assert!(!in_play_for(0, 500_000, 90_000));
+        assert!(!in_play_for(1_000, 90_999, 90_000));
+        assert!(in_play_for(1_000, 91_000, 90_000));
+        assert!(in_play_for(1, 1, 0));
+    }
+
+    #[test]
+    fn a_worker_makes_what_a_draw_asks_for_above_the_others() {
+        assert_eq!(parse_asked_level(None), Some(1));
+        assert_eq!(parse_asked_level(Some(" Above ")), Some(1));
+        assert_eq!(parse_asked_level(Some("normal")), Some(0));
+        assert_eq!(parse_asked_level(Some("below")), None);
+        assert_eq!(parse_asked_level(Some("0")), None);
+        assert_eq!(parse_asked_workers(None), 2);
+        assert_eq!(parse_asked_workers(Some("0")), 0);
+        assert_eq!(parse_asked_workers(Some("9")), 4);
+        assert_eq!(parse_asked_workers(Some("x")), 2);
+        // Held at the menu and asked to: normal, whatever is made.
+        assert_eq!(worker_level(true, Some(1), true), 0);
+        // In play: asked for above, the rest below or lowest.
+        assert_eq!(worker_level(false, Some(1), true), 1);
+        assert_eq!(worker_level(false, None, true), -2);
+        assert_eq!(worker_level(false, None, false), -1);
+    }
+
+    #[test]
+    fn the_asked_lane_gives_only_what_draws_ask_for() {
+        let mut queue = Queue::new();
+        let (a, b) = (Arc::new(Pending::new(Vec::new(), None)), Arc::new(Pending::new(Vec::new(), None)));
+        assert_eq!(queue.push(&a, QUEUED), Some(true));
+        assert!(queue.pop_asked().is_none());
+        assert_eq!(queue.push(&b, REQUESTED), Some(true));
+        let got = queue.pop_asked().expect("the asked one");
+        assert!(Arc::ptr_eq(&got, &b));
+        assert_eq!(b.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(queue.pop_asked().is_none());
+        // The queued one is still there for the other workers.
+        assert!(Arc::ptr_eq(&queue.pop().expect("the queued one"), &a));
     }
 
     #[test]
