@@ -947,6 +947,14 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+
+/// Host pipelines made since the start: all of them, those of them created
+/// from their blobs, and those made by a title thread that waited for one
+/// (`crate::stall`'s line of a long frame).
+pub(crate) fn made_counts() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::made_here()]
+}
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;

@@ -146,7 +146,7 @@
     "menu.effect.now": "Se aplica al momento.",
     "menu.effect.reset": "Se aplica al momento: el juego vuelve a crear los recursos de su renderizador.",
     "menu.effect.start": "Se aplica en el próximo inicio ({0}).",
-    "menu.hints.browse": "Arriba/Abajo  Izq/Der página  A/Intro cambiar  B/Esc cerrar  F10 ocultar",
+    "menu.hints.browse": "Arriba/Abajo  Izq/Der página  A/Intro cambiar  B/Esc cerrar  F1 ocultar",
     "menu.hints.edit": "Izq/Der elegir   A/Intro aplicar   B/Esc cancelar",
     "menu.note.fixed_by_env": "Fijado por {0} en el entorno: aquí no se cambia.",
     "menu.page.picture": "Imagen",

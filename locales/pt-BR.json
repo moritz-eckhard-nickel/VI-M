@@ -146,7 +146,7 @@
     "menu.effect.now": "Passa a valer imediatamente.",
     "menu.effect.reset": "Passa a valer imediatamente: o jogo recria os recursos do renderizador.",
     "menu.effect.start": "Passa a valer na próxima inicialização ({0}).",
-    "menu.hints.browse": "Cima/Baixo   Esq/Dir página   A/Enter alterar   B/Esc fechar   F10 ocultar",
+    "menu.hints.browse": "Cima/Baixo   Esq/Dir página   A/Enter alterar   B/Esc fechar   F1 ocultar",
     "menu.hints.edit": "Esquerda/Direita escolher   A/Enter definir   B/Esc cancelar",
     "menu.note.fixed_by_env": "Definido por {0} no ambiente: não é alterado aqui.",
     "menu.page.picture": "Imagem",

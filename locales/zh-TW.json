@@ -146,7 +146,7 @@
     "menu.effect.now": "立即生效。",
     "menu.effect.reset": "立即生效：遊戲將重建算圖器資源。",
     "menu.effect.start": "將在下次啟動時生效（{0}）。",
-    "menu.hints.browse": "上/下移動   左/右翻頁   A/Enter 修改   B/Esc 關閉   F10 隱藏",
+    "menu.hints.browse": "上/下移動   左/右翻頁   A/Enter 修改   B/Esc 關閉   F1 隱藏",
     "menu.hints.edit": "左/右選擇   A/Enter 確認   B/Esc 取消",
     "menu.note.fixed_by_env": "由環境變數 {0} 固定：此處無法修改。",
     "menu.page.picture": "畫面",

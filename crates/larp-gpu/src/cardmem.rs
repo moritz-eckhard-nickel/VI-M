@@ -187,13 +187,58 @@ pub(crate) fn figures() -> Option<Figures> {
 /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
 /// whole with their resource have no bands and keep every level.
-static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+///
+/// VI-M: [`TEXTURE_DROP_DEFAULT`] while the player has chosen nothing, which
+/// is what the card's size gives ([`texture_drop_default`]).
+static TEXTURE_DROP: AtomicU64 = AtomicU64::new(TEXTURE_DROP_DEFAULT);
+
+/// [`TEXTURE_DROP`] left at its default.
+const TEXTURE_DROP_DEFAULT: u64 = u64::MAX;
+
+/// What [`texture_drop_default`] found for this card; [`TEXTURE_DROP_DEFAULT`]
+/// until the host's adapter is known.
+static TEXTURE_DROP_OF_CARD: AtomicU64 = AtomicU64::new(TEXTURE_DROP_DEFAULT);
+
+/// The default levels down for a card with `dedicated` bytes of its own
+/// memory: one for a card of 8 GB or less, none above (VI-M; larp's default
+/// is none on every card). One PC's log (RTX 2080 SUPER, 7987 MB, as a
+/// Series S) showed frames of 2 to 5 s every 20 to 40 s with no pipeline
+/// being made; the module comment has what a card past its budget does. A
+/// level down takes about three quarters off the nearest streamed textures.
+/// 0 bytes (no figure) keeps every level.
+fn default_drop_for(dedicated: u64) -> u32 {
+    const SMALL: u64 = 8704 << 20; // 8 GB cards report 7.8 to 8.2 GB
+    u32::from(dedicated != 0 && dedicated <= SMALL)
+}
+
+/// The levels down while the player has chosen nothing ([`default_drop_for`]
+/// of the host's card); 0 until the host is there.
+pub fn texture_drop_default() -> u32 {
+    match TEXTURE_DROP_OF_CARD.load(Relaxed) {
+        TEXTURE_DROP_DEFAULT => {
+            let Some(host) = crate::host::host() else { return 0 };
+            let levels = default_drop_for(host.dedicated_video_memory());
+            if TEXTURE_DROP_OF_CARD.swap(u64::from(levels), Relaxed) == TEXTURE_DROP_DEFAULT {
+                tracing::info!(
+                    "card memory: texture detail left at default, streamed textures {levels} levels below the title's choice                      for this card (texture_detail in the menu, LARP_TEXTURE_DETAIL)"
+                );
+            }
+            levels
+        }
+        levels => levels as u32,
+    }
+}
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player's texture detail: `levels` below the title's choice.
-pub fn ask_texture_drop(levels: u32) {
+/// The player's texture detail: `levels` below the title's choice; `None`:
+/// nothing chosen, the card's default ([`texture_drop_default`]).
+pub fn ask_texture_drop(levels: Option<u32>) {
+    let Some(levels) = levels else {
+        TEXTURE_DROP.store(TEXTURE_DROP_DEFAULT, Relaxed);
+        return;
+    };
     let levels = levels.min(MOST_TEXTURE_DROP);
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
@@ -207,7 +252,10 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    match TEXTURE_DROP.load(Relaxed) {
+        TEXTURE_DROP_DEFAULT => texture_drop_default(),
+        levels => levels as u32,
+    }
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -351,4 +399,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod texture_default_tests {
+    use super::default_drop_for;
+
+    #[test]
+    fn a_card_of_8_gb_or_less_streams_a_level_down() {
+        assert_eq!(default_drop_for(7987 << 20), 1); // RTX 2080 SUPER as the system reports it
+        assert_eq!(default_drop_for(8192 << 20), 1);
+        assert_eq!(default_drop_for(6144 << 20), 1);
+    }
+
+    #[test]
+    fn a_larger_card_or_one_without_a_figure_keeps_every_level() {
+        assert_eq!(default_drop_for(10240 << 20), 0);
+        assert_eq!(default_drop_for(12 << 30), 0);
+        assert_eq!(default_drop_for(0), 0);
+    }
 }

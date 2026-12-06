@@ -1,0 +1,178 @@
+# VI-M
+
+Lokaler Fork. Stand 2026-12-06. Nur lokal: nichts davon wird gepusht oder irgendwo hochgeladen.
+
+## Was es ist
+
+VI-M ist der Code von **larp** (`gamingwithhomie/larp`, main `ddee671`, das ist v1.1.8 plus Doku-Commits)
+auf der Git-Historie von **VIctory-NVIDIA-M** (Stand R29c, `36f061b04`). Dazu 54 offene larp-PRs und
+eigene Änderungen.
+
+Warum larp die technische Basis ist und nicht umgekehrt: larp steht auf einem viel neueren Stand von
+VIctory (449.000 gegen 228.000 Zeilen Rust, nur 16 Dateien sind noch gleich). Ein Zusammenführen Datei
+für Datei gibt es da nicht. larp ist außerdem schneller (im Spiellog vom 2026-12-06: 50 bis 58 ms pro
+Bild, R27b lag bei 89,5 ms). Die Stücke aus VIctory-NVIDIA-M sind deshalb neu auf larp gebaut, nicht
+kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta6\VIctory-NVIDIA-M`.
+
+| Marke | Was |
+|---|---|
+| `vim-base-victory-r29c` | VIctory-NVIDIA-M R29c |
+| `vim-base-larp-ddee671` | larp main, unverändert |
+| `vim-stage-a`, `-b`, `-c` | nach den PR-Stufen A, B, C |
+| `vim-1` | erste fertige VI-M-Version |
+
+## Die zwei Probleme von larp v1.1.8
+
+**Ruckler (17 bis 18 Bilder, dann kurz 4).** Im Log: alle 20 bis 40 s ein Bild von 2 bis 5 s, ohne dass
+eine Pipeline in Arbeit gemeldet wird. Ursache im Code: larp baut Grafik-Pipelines im Menü, wirft sie
+wieder weg (nur die Datei bleibt) und baut sie beim ersten Zeichnen neu, auf dem Thread, der zeichnet.
+Auf NVIDIA ist das Laden aus der Datei ein voller Neubau, wenn der Treiber-Cache sie nicht mehr hat
+(0,3 bis 3 s pro Stück). Dagegen in VI-M:
+
+- Pipelines, mit denen frühere Läufe gezeichnet haben, werden im Menü gebaut und behalten (#435, in VI-M
+  ohne Schalter an).
+- Pipelines, die beim Laden der Welt entstehen, bleiben (#967).
+- Einmal pro Treiber füllt das Menü-Warten den Shader-Cache des NVIDIA-Treibers (#966).
+- VRAM: Texturen auf Karten bis 8 GB eine Stufe niedriger, dazu #1017 und #905.
+- Im Log steht zu jedem Bild ab 400 ms eine Zeile `hitch:` mit dem Grund. Bleiben Ruckler, sagt das Log,
+  welche Art es ist.
+
+**Blockige Schatten.** Die gekachelten Schatten-Programme wurden für Karten mit 32 Lanes (NVIDIA) falsch
+übersetzt. Korrigiert durch #432, #710, #714, #730, #716, #1033.
+
+Beides ist **nicht im Spiel gemessen**. Kompiliert und getestet ist es, gespielt hat es noch niemand.
+
+## Eigene Änderungen
+
+| Was | Wo |
+|---|---|
+| F1 öffnet das Menü (F10 geht weiter) | `larp-hle` `gameinput.rs`, `mouse.rs`, `settings/menu.rs`, `locales/` |
+| Menü und Tafeln schwarz mit Weiß statt Pflaume und Blau | `larp-hle` `settings/look.rs`, `larp-gpu` `overlay.rs` |
+| PS-Symbole auch ohne Controller beim Start | `apps/larp` `run.rs` (`pick_prompt_style`) |
+| `LARP_KEEP_USED` ist an, `0` schaltet ab | `larp-gpu` `pipeline/used.rs` |
+| Texturdetail: Standard ist 1 Stufe runter bis 8 GB Karte | `larp-gpu` `cardmem.rs`, `larp-hle` `settings.rs` |
+| Zeile `hitch:` im Log (`LARP_HITCH_MS`, 400) | `larp-gpu` `stall.rs` |
+| Startskript, Paket-Skript | `tools/moritz/vim-paket/` |
+
+Zum Texturdetail: larp senkt die Stufe über die Band-Wahl des Spiels für alle gestreamten Texturen. Eine
+Ausnahme für Personen wie im alten Fork gibt es an dieser Stelle nicht (das Spiel sagt dort nicht, wem
+die Textur gehört). UI und Ladebilder sind nicht gestreamt und bleiben voll. Wer volle Texturen will:
+Menü F1, Texturdetail, „full“.
+
+## Schalter zum Ausprobieren
+
+Aus, weil sie Nebenwirkungen haben können. In `bin\launch.ps1` des Spielordners vorbereitet.
+
+| Schalter | Wirkung | Risiko |
+|---|---|---|
+| `LARP_PIPELINE_WAIT_MS=8` | Zeichnen wartet höchstens 8 ms auf eine Pipeline | Dinge erscheinen kurz verspätet; larp merkt an, dass ausgelassene erste Bilder Haare und Licht minutenlang falsch lassen können |
+| `LARP_PSO_TITLE_JOBS=1` | Neue Pipelines im Spiel baut der Job des Spiels, nicht das Zeichnen | hängt an Adressen dieses Spiel-Builds, warnt im Log wenn sie nicht passen |
+| `LARP_QUAD_PREWARM=1` | Einblend-Varianten aller Pipelines im Menü | längerer Start, mehr Speicher |
+| `LARP_KEEP_USED_MAX=8192` | mehr behaltene Pipelines | etwa 120 MB RAM pro tausend |
+
+## Übernommene larp-PRs
+
+Stufe A, Schatten und Pipeline-Ruckler:
+
+| PR | Titel |
+|---|---|
+| #432 | Shaders: the tiled shadow programs translate exactly on 32-lane hosts |
+| #710 | Fix conflicting writes to shadow tile flags |
+| #714 | Patch wave32 per-lane tile-list allocations in compute shaders |
+| #730 | fix(shaders): bind the cascade tile list as R32_UINT |
+| #716 | indirect: split oversized dispatches into four parts, not two (stale 16x16 tiles above 1440p render size) |
+| #1033 | Fix scalar UINT UAV typing in the shadow classifier |
+| #435 | pipelines: keep the graphics pipelines earlier runs drew with (LARP_KEEP_USED) |
+| #970 | perf(gpu): opt-in prewarm of quad-mask variants for every pipeline that can take the mask (LARP_QUAD_PREWARM) |
+| #575 | Keep quad pipeline keys separate after an interrupted append |
+| #1036 | fix(pipeline): LARP_PRELOAD runs a preload only when it is on |
+| #942 | perf(gpu): retry window for LARP_PIPELINE_WAIT_MS drops |
+| #969 | perf(gpu): make in-play pipelines on the title's pipeline job before it returns, bounded (LARP_PSO_TITLE_JOBS) |
+| #967 | perf(gpu): keep the pipelines the title creates during its world's load (LARP_KEEP_WORLD_LOAD) |
+| #966 | perf(gpu): fill NVIDIA's driver shader cache once per driver at the pipeline hold (LARP_PSO_PRECOMPILE) |
+
+Stufe B, Prozessor:
+
+| PR | Titel |
+|---|---|
+| #778 | perf(host): borrow release ranges until merge |
+| #768 | perf(rt): build live holds without intermediate clones |
+| #805 | perf(gpu): compact title memory copy metadata |
+| #809 | perf(gpu): compact table byte-slot indices |
+| #868 | perf(gpu): lock-free RangeSet for WC/coherent/committed heap queries and ANY_TAKEN cleanup |
+| #888 | perf: O(1) slot/bitset structures on the hottest GPU paths |
+| #899 | Shadow: accelerate changed_runs diffing with runtime-detected AVX2 |
+| #926 | [enhancement][windows-nvidia] Submission: send each buffer object once per submission |
+| #936 | perf(gpu): coalesce small fed-heap writes before upload staging |
+| #1014 | perf(gpu): adaptive gate watch, lock-free WAITING fast path, and VecDeque drain in queue |
+| #1025 | perf(gpu): eliminate O(/H/x/F/) Held::retain and hot-path Vec/Arc allocs in finals |
+| #1041 | perf(gpu): hoist invariant D3D12 state setup out of depth-twin plane pass loop |
+| #754 | perf(gpu): size readback and shared buffer heaps at 32 MiB |
+| #996 | Threads: the title's idle threads and the process run ahead of idle processors, pipeline workers behind them |
+| #999 | Shadow: wide-thread calls priced by their work; small ones run inline (LARP_WIDE_SMALL) |
+| #687 | Coalesce concurrent shader cache misses |
+| #394 | CPU: auto-free hybrid CPUs, BTreeMap RETIRED drain, 64k descriptor rings, and recording hot-path opts |
+| #674 | dstorage: inflate zlib requests beside the destination, then copy |
+
+Stufe C, Grafikspeicher, Nachladen, Fehler:
+
+| PR | Titel |
+|---|---|
+| #1017 | perf(gpu): adaptive 8 GB D3D12MA pool sizing, alias-pool Residency HIGH, and opt-in LARP_MEM_LOG |
+| #905 | VRAM: periodically unpin stale HostHeap::kept slots after descriptor::forget |
+| #615 | perf(gpu): eliminate tile-unmap queue stalls, upscaler reset hitches, and streaming lock stalls |
+| #667 | DirectStorage: enqueue without the scheduler's lock, kept read buffers, LARP_DSTORAGE_IO modes |
+| #666 | BCPack: 256-block strips, SWAR block rebuild, per-thread history rings |
+| #866 | perf(dstorage): reuse store read/write scratch buffers and fix error/recovery bugs |
+| #867 | perf(hle): lock-free drive mask, zero-alloc fread scratch, and verbatim/UNC path fixes |
+| #1043 | perf(rt): add RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES to translated RayQuery emissions |
+| #553 | Bug: tint lookup spins forever on a missing key (freeze when the house repairs task completes) |
+| #709 | fix(hooks): stop the range allocator's slot-ensure race (long-session freeze, -1 link crash) |
+| #727 | fix(xmem): preserve clustered physical page mappings |
+| #939 | fix(gpu): rebuild a placed view's slot at the title's create |
+| #665 | Descriptors: a sampler's record in a heap of views becomes a null view |
+| #911 | fix(gpu): accept unpadded final pipeline subobjects |
+| #747 | fix(frame): return S_FALSE when frame statistics are unavailable |
+| #994 | feat(advisor): warn when a low-VRAM GPU runs the title at its default 4K |
+| #933 | descriptor: opt-in LARP_OPT_SLOT_BLOCKS, per-thread blocks of dynamic descriptor slots |
+| #954 | [enhancement][windows-nvidia] LARP_TITLE_WORKERS: opt-in title worker pool sizes (split from #926) |
+| #1064 | gpu: make hashed descriptor lock striping opt-in |
+| #1065 | gpu: limit root constant updates to the changed word range |
+| #1066 | gpu: skip overlap sorting for ordered disjoint copy batches |
+| #1067 | gpu: index single-range coverage in large write-watch journals |
+
+## Nicht übernommen
+
+- **#424** (großer Prozessor-PR): 33 Konfliktstellen gegen den jetzigen Stand. Erster Kandidat für die
+  nächste Runde.
+- #608, #525, #526, #644, #645, #763, #779, #595, #393, #641, #887, #998, #1049, #1056, #403, #825, #959,
+  #1070: Konflikte über mehrere Dateien oder ohne Spieltest nicht zu beurteilen.
+- #923: vom Autor selbst zurückgenommen, die Messung ließ sich nicht wiederholen.
+- Alles nur für Linux oder AMD, reine Doku-PRs, Eingabe-Extras.
+- Aus VIctory-NVIDIA-M nicht übernommen: der eigene Mip-Abwurf (larp hat dafür Texturdetail und das
+  Stream-Budget) und fettes LTO (larp baut mit dünnem; den Unterschied hat hier niemand gemessen).
+- Die Mess-Skripte in `tools/moritz` und die alten Notizen in `docs/moritz` liegen weiter im Baum. Sie
+  sind für die alte `victory.exe` geschrieben und laufen mit VI-M nicht ohne Anpassung.
+
+## Bauen und Spielordner
+
+```powershell
+cargo test --release --workspace
+```
+
+```powershell
+cargo build --release -p larp
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\moritz\vim-paket\paket.ps1
+```
+
+Das letzte baut `E:\gta6\VI-M-spiel` aus dem Build und liest dafür das larp-Paket
+(`E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp`): D3D12-, DLSS- und FSR-Bibliotheken, beim ersten Mal
+eine Kopie von Cache und Spielständen. Das larp-Paket wird nur gelesen.
+
+## Erster Start
+
+Dauert lange, einmalig: Alle Shader werden neu übersetzt (die Schatten-Korrektur ändert den Übersetzer),
+danach baut das Menü-Warten einmal alle Pipelines für den Treiber-Cache. Ab dem zweiten Start kurz.

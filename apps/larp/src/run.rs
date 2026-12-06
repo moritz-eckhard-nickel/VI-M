@@ -134,7 +134,9 @@ pub fn run(
     //     LARP_CONTROLS=mnk                      -> keyboard key caps
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
     //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //     no controller at all                   -> PlayStation prompts (VI-M: the
+    //                                               pad is often switched on after the
+    //                                               start; larp shows key caps here)
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
@@ -565,9 +567,9 @@ impl LoaderLock {
 }
 
 /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
+/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`), PlayStation symbols
+/// for a DualSense/DS4 and when no controller is connected yet, else the
+/// stock Xbox prompts (`None`).
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
@@ -608,7 +610,12 @@ fn pick_prompt_style(
     } else if mode == ControlsMode::Pad || xinput_pad() {
         None
     } else {
-        Some(Style::KeyCaps)
+        // VI-M: no controller at the start. The style is chosen once, and a
+        // DualShock 4 that is switched on a minute later would be stuck with
+        // key caps for the whole session (as in larp), so the symbols of the
+        // pad this fork is played with are the default. Keyboard players set
+        // `prompts = keys` in the menu or `LARP_CONTROLS=mnk`.
+        Some(Style::PlayStation)
     }
 }
 
@@ -636,8 +643,8 @@ mod prompt_style_tests {
     }
 
     #[test]
-    fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+    fn no_controller_shows_playstation_symbols() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::PlayStation));
     }
 
     #[test]

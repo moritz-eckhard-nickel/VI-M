@@ -146,7 +146,7 @@
     "menu.effect.now": "Hemen etkili olur.",
     "menu.effect.reset": "Hemen etkili olur: oyun işleyici kaynaklarını yeniden oluşturur.",
     "menu.effect.start": "Sonraki başlatmada etkili olur ({0}).",
-    "menu.hints.browse": "Yukarı/Aşağı gez   Sol/Sağ sayfa   A/Enter değiştir   B/Esc kapat   F10 gizle",
+    "menu.hints.browse": "Yukarı/Aşağı gez   Sol/Sağ sayfa   A/Enter değiştir   B/Esc kapat   F1 gizle",
     "menu.hints.edit": "Sol/Sağ seç   A/Enter onayla   B/Esc iptal",
     "menu.note.fixed_by_env": "Ortamda {0} ile sabitlendi: buradan değiştirilemez.",
     "menu.page.picture": "Görüntü",

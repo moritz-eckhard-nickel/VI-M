@@ -146,7 +146,7 @@
     "menu.effect.now": "Prend effet immédiatement.",
     "menu.effect.reset": "Prend effet immédiatement : le titre recrée les ressources du moteur de rendu.",
     "menu.effect.start": "Prend effet au prochain démarrage ({0}).",
-    "menu.hints.browse": "Haut/Bas déplacer   Gauche/Droite page   A/Entrée modifier   B/Échap fermer   F10 masquer",
+    "menu.hints.browse": "Haut/Bas déplacer   Gauche/Droite page   A/Entrée modifier   B/Échap fermer   F1 masquer",
     "menu.hints.edit": "Gauche/Droite choisir   A/Entrée valider   B/Échap annuler",
     "menu.note.fixed_by_env": "Fixé par {0} dans l'environnement : non modifiable ici.",
     "menu.page.picture": "Image",

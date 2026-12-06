@@ -82,7 +82,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::TextureDetail => Some("full"),
+            Target::TextureDetail => Some("full; 1 level down on a card of 8 GB or less"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),

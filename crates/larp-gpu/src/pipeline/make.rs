@@ -774,6 +774,11 @@ fn make_here(p: &Pending) {
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
+
+/// [`MADE_HERE`] (`super::made_counts`).
+pub(super) fn made_here() -> u64 {
+    MADE_HERE.load(Ordering::Relaxed)
+}
 /// Title threads making a pipeline now ([`make_here`]), workers making one
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);

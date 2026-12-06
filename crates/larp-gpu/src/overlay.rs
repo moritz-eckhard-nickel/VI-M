@@ -230,11 +230,13 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
+// VI-M: the panels (the classic menu, the F9 figures) are black with grey
+// bands, as the overlay of VIctory-NVIDIA was, in place of larp's blue.
+const BACKGROUND: [u8; 3] = [0, 0, 0];
+const BORDER: [u8; 3] = [90, 90, 90];
+const TITLE_BAND: [u8; 3] = [22, 22, 22];
+const SELECTED_BAND: [u8; 3] = [56, 56, 56];
+const RULE: [u8; 3] = [48, 48, 48];
 const MARK: [u8; 3] = [238, 241, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {

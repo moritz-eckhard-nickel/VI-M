@@ -15,6 +15,12 @@
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
+//!
+//! VI-M: the same thread says a line for every long frame ([`Hitch`]): one
+//! that took `LARP_HITCH_MS` (400 by default; 0 turns it off) or more, with
+//! the waits of ours seen during it, the pipelines made meanwhile and the
+//! card's memory. A play log then says what a stutter was, with nothing to
+//! turn on and no test run.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -258,14 +264,24 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            let mut made = crate::pipeline::made_counts();
+            let mut hitch: Option<Hitch> = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
+                    if let Some(h) = hitch.take() {
+                        h.say(frame, since.elapsed().as_millis() as u64, made);
+                    }
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    made = crate::pipeline::made_counts();
                     continue;
+                }
+                let after = hitch_after_ms();
+                if after != 0 && since.elapsed().as_millis() as u64 >= after {
+                    hitch.get_or_insert_with(Hitch::default).look();
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
@@ -278,6 +294,105 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// The length from which a frame is said as a long one (`LARP_HITCH_MS`,
+/// 400 by default; 0: never). The thread looks every 100 ms, so lengths
+/// are to a tenth of a second.
+fn hitch_after_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_hitch_ms(std::env::var("LARP_HITCH_MS").ok().as_deref()))
+}
+
+/// [`hitch_after_ms`]'s value: whole ms, 400 when unset or not a number.
+fn parse_hitch_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(400)
+}
+
+/// The long frames said in a run at most: a run that only loads, or one
+/// whose every frame is long, does not fill the log.
+const HITCHES_SAID: u64 = 600;
+
+/// The kinds of [`Doing`].
+const KINDS: usize = 12;
+
+/// What was seen of our threads' waits while one frame went on past
+/// [`hitch_after_ms`], looked at every 100 ms.
+#[derive(Default)]
+struct Hitch {
+    /// By kind of wait: the most threads in it at one look, and the longest
+    /// one of them had been in it (ms).
+    waits: [(u32, u64); KINDS],
+}
+
+impl Hitch {
+    /// One look at the slots: plain loads, as [`say`]'s.
+    fn look(&mut self) {
+        let now = now_ms();
+        let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+        let mut threads = [0u32; KINDS];
+        for s in &SLOT[..taken] {
+            let what = s.what.load(Relaxed) as usize;
+            if what <= Doing::Idle as usize || what >= KINDS {
+                continue;
+            }
+            threads[what] += 1;
+            let ms = now.saturating_sub(s.since.load(Relaxed));
+            self.waits[what].1 = self.waits[what].1.max(ms);
+        }
+        for (kind, n) in threads.into_iter().enumerate() {
+            self.waits[kind].0 = self.waits[kind].0.max(n);
+        }
+    }
+
+    /// The waits as text: the kinds seen, the longest first.
+    fn waits_text(&self) -> String {
+        let mut seen: Vec<(Doing, u32, u64)> = self
+            .waits
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.0 != 0)
+            .map(|(kind, w)| (Doing::from(kind as u32), w.0, w.1))
+            .collect();
+        if seen.is_empty() {
+            return "no wait of ours noted (the title's own work, the driver or the system)".to_owned();
+        }
+        seen.sort_by_key(|w| std::cmp::Reverse(w.2));
+        let parts: Vec<String> =
+            seen.iter().map(|(what, threads, ms)| format!("{what:?} on {threads} thread(s) for up to {ms} ms")).collect();
+        format!("waits of ours seen: {}", parts.join(", "))
+    }
+
+    /// The line of frame `frame`, which took `ms`; `before`: the pipelines
+    /// made ([`crate::pipeline::made_counts`]) when it began.
+    fn say(&self, frame: u64, ms: u64, before: [u64; 3]) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let said = SAID.fetch_add(1, Relaxed);
+        if said >= HITCHES_SAID {
+            if said == HITCHES_SAID {
+                tracing::info!("hitch: {HITCHES_SAID} long frames said in this run; later ones are not");
+            }
+            return;
+        }
+        let made = crate::pipeline::made_counts();
+        let [all, loaded, here] = std::array::from_fn(|i| made[i].saturating_sub(before[i]));
+        let card = match crate::host::host().and_then(|h| h.video_memory()) {
+            // What the system moved off the card is in the shared figure.
+            Some([budget, used, _, shared]) => format!(
+                "card memory {} of {} MB in use, {} MB in the PC's memory shared with the card",
+                used >> 20,
+                budget >> 20,
+                shared >> 20
+            ),
+            None => "card memory not reported".to_owned(),
+        };
+        tracing::info!(
+            "hitch: frame {frame} took about {ms} ms; {}; pipelines made meanwhile: {} compiled, {loaded} from blobs, \
+             {here} of them on a title thread that waited; {card}",
+            self.waits_text(),
+            all.saturating_sub(loaded),
+        );
+    }
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
@@ -393,5 +508,36 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod hitch_tests {
+    use super::*;
+
+    #[test]
+    fn the_length_of_a_long_frame_is_400_ms_unless_set() {
+        assert_eq!(parse_hitch_ms(None), 400);
+        assert_eq!(parse_hitch_ms(Some("abc")), 400);
+        assert_eq!(parse_hitch_ms(Some(" 250 ")), 250);
+        assert_eq!(parse_hitch_ms(Some("0")), 0);
+    }
+
+    #[test]
+    fn every_kind_of_wait_has_its_place() {
+        assert_eq!(Doing::from(KINDS as u32 - 1), Doing::PipelineMake);
+        assert_eq!(Doing::from(KINDS as u32), Doing::Nothing);
+    }
+
+    #[test]
+    fn the_waits_are_said_the_longest_first() {
+        let mut h = Hitch::default();
+        assert!(h.waits_text().starts_with("no wait of ours noted"));
+        h.waits[Doing::CardWait as usize] = (2, 300);
+        h.waits[Doing::PipelineMake as usize] = (1, 2100);
+        assert_eq!(
+            h.waits_text(),
+            "waits of ours seen: PipelineMake on 1 thread(s) for up to 2100 ms, CardWait on 2 thread(s) for up to 300 ms"
+        );
     }
 }

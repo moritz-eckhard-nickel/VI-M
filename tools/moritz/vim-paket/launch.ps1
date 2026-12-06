@@ -1,0 +1,149 @@
+# VI-M (local fork: larp plus the pieces of VIctory-NVIDIA-M). The launcher of the larp package, with
+# the switches of VI-M below. See README-VI-M.txt beside the .cmd files.
+#
+# Starts the game with the program in this folder, in its window, and waits for it to end. Started by
+# series-x.cmd (the game sees an Xbox Series X) and series-s.cmd (which passes -SeriesS); both hand on
+# -Intro, which keeps the game's intro video.
+#
+# The game's folder is read from game-dir.txt; when that is missing or names no game (the first
+# start), a window asks for the folder and the answer is written there (-AskGame, spielordner.cmd:
+# asks again). The frame-rate cap and the stream budget are read from options.ini at each launch.
+# The shader cache, the game's saves and settings, and the logs stay in the package's folder too:
+# cache\, data\, logs\. Every run writes a log of its own, named by its start and the console:
+# logs\play-2026-12-06_15-30-00-series-s.log. None is removed here.
+param([switch]$Intro, [switch]$SeriesS, [switch]$AskGame)
+$ErrorActionPreference = 'Stop'
+$bin = $PSScriptRoot
+$here = Split-Path -Parent $bin
+
+# The first line of a text file, or '' when there is none.
+function First-Line([string]$file) {
+    if (-not (Test-Path -LiteralPath $file)) { return '' }
+    $line = Get-Content -LiteralPath $file -TotalCount 1
+    if ($null -eq $line) { return '' }
+    return ([string]$line).Trim().Trim('"')
+}
+function Has-Game([string]$dir) {
+    return [bool]$dir -and (Test-Path -LiteralPath (Join-Path $dir 'game_scarlett_master.exe'))
+}
+# Asks for the game's folder until one with the game in it is named: a folder window, or a line in
+# this window where none can be shown. Returns '' when the player gives up.
+function Ask-Game([string]$start) {
+    $what = 'Ordner des Spiels waehlen (der mit game_scarlett_master.exe)'
+    while ($true) {
+        $dir = ''
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dialog.Description = $what
+            $dialog.ShowNewFolderButton = $false
+            if ($start -and (Test-Path -LiteralPath $start)) { $dialog.SelectedPath = $start }
+            if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return '' }
+            $dir = $dialog.SelectedPath
+        } catch {
+            $dir = (Read-Host "$what, leer = abbrechen").Trim().Trim('"')
+            if (-not $dir) { return '' }
+        }
+        if (Has-Game $dir) { return (Resolve-Path -LiteralPath $dir).Path }
+        Write-Host "In $dir liegt keine game_scarlett_master.exe. Bitte noch einmal."
+        $start = $dir
+    }
+}
+
+$gameFile = Join-Path $here 'game-dir.txt'
+$gameDir = First-Line $gameFile
+if ($AskGame -or -not (Has-Game $gameDir)) {
+    if (-not $AskGame) { Write-Host 'Erster Start: wo liegt das Spiel? Es geht ein Fenster zur Ordnerwahl auf.' }
+    # What paket.ps1 found in the larp package, as the folder the window opens at.
+    $hint = if (Has-Game $gameDir) { $gameDir } else { First-Line (Join-Path $here 'game-dir-vorschlag.txt') }
+    $gameDir = Ask-Game $hint
+    if (-not $gameDir) { throw 'kein Spielordner gewaehlt' }
+    $gameDir | Set-Content -Encoding utf8 -LiteralPath $gameFile
+    Write-Host "Spielordner: $gameDir (steht jetzt in game-dir.txt)"
+}
+$title = Join-Path $gameDir 'game_scarlett_master.exe'
+
+# options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
+$ini = Join-Path $here 'options.ini'
+$opt = @{ frame_rate = '60'; stream_budget = 'default' }
+if (Test-Path $ini) {
+    foreach ($line in Get-Content $ini) {
+        $t = ($line -replace '[;#].*$', '').Trim()
+        if (-not $t) { continue }
+        $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
+        if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: not an option: $line" }
+        $opt[$k] = $v
+    }
+}
+if ($opt['frame_rate'] -notin '30', '40', '60') {
+    throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
+}
+if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
+    throw "${ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
+}
+
+# Only these switches: none taken over from the shell this is started in.
+Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+$env:LARP_CACHE_DIR = Join-Path $here 'cache'
+$env:LARP_DATA_DIR = Join-Path $here 'data'
+$env:LARP_FRAME_RATE = $opt['frame_rate']
+$env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
+$env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+$env:LARP_DS_TRIGGERS = '1'
+$env:LARP_TRAINER = '1'
+# Button symbols: not set here, so the menu's choice (F1 > prompts) counts. Left at auto, VI-M shows
+# PlayStation symbols for a DualShock/DualSense and when no pad is on at the start, Xbox ones for an
+# Xbox pad. To force one: 'playstation', 'xbox' or 'keys'.
+# $env:LARP_PROMPTS = 'playstation'
+
+# --- VI-M: what is on without a line here ---------------------------------------------------------
+#   pipelines drawn with in earlier runs are made at the menu and kept   (LARP_KEEP_USED=0 turns it off)
+#   pipelines made while the world loads are kept                         (LARP_KEEP_WORLD_LOAD=0)
+#   once per NVIDIA driver the menu's hold fills the driver's shader cache (LARP_PSO_PRECOMPILE=0)
+#   textures one level lower on a card of 8 GB or less                    (menu F1 > texture detail)
+#   a 'hitch:' line in logs\play.log for every frame of 400 ms or more    (LARP_HITCH_MS=0)
+#
+# --- VI-M: to try when it still stutters, one at a time (remove the # in front) -------------------
+# A draw waits 8 ms at most for a pipeline that is still being made and is left out for that frame
+# (things may show a moment late in place of a frame of seconds):
+# $env:LARP_PIPELINE_WAIT_MS = '8'
+# Pipelines the game creates while playing are made on the game's own job, not at the first draw:
+# $env:LARP_PSO_TITLE_JOBS = '1'
+# Also makes the fade-in variant of every pipeline at the menu (longer start, more memory):
+# $env:LARP_QUAD_PREWARM = '1'
+# More pipelines kept from earlier runs (4096 without this; each thousand is roughly 120 MB of RAM):
+# $env:LARP_KEEP_USED_MAX = '8192'
+# Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
+# $env:LARP_MFG_UNLOCKER = '1'
+# $env:LARP_HDR = '1'
+
+$logs = Join-Path $here 'logs'
+New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
+$console = if ($SeriesS) { 'series-s' } else { 'series-x' }
+$log = Join-Path $logs "play-$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')-$console.log"
+Set-Location $here
+$args_ = @('run', "`"$title`"", '--execute')
+if ($SeriesS) { $args_ += @('--console', 'series-s') }
+if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
+$args_ += '--'
+if (-not $Intro) { $args_ += '-skipToIIS' }
+Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
+Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget'])"
+Write-Host "log:  $log"
+# Until the hold at the menu has once made every pipeline for this driver, it writes this file.
+# (It lies in the blob folder of the adapter and driver, one level into cache\pipelines.)
+$pipelines = Join-Path $env:LARP_CACHE_DIR 'pipelines'
+if (-not ((Test-Path (Join-Path $pipelines 'driver-cache.txt')) -or (Test-Path (Join-Path $pipelines '*\driver-cache.txt')))) {
+    Write-Host ''
+    Write-Host 'Erster Start mit diesem Treiber: Shader werden uebersetzt und alle Pipelines einmal gebaut.'
+    Write-Host 'Das dauert (beim allerersten Mal bis zu einer halben Stunde). Im Menue stehen lassen, bis es weitergeht.'
+    Write-Host ''
+}
+$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
+    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+$null = $p.Handle
+$p.WaitForExit()
+Get-Content "$log.err" | Add-Content $log
+Remove-Item -LiteralPath "$log.err"
+Write-Host "exit $($p.ExitCode)"
+exit $p.ExitCode

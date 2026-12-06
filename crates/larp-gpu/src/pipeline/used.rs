@@ -1,5 +1,6 @@
 //! The graphics pipelines draws have asked for, across runs, made and kept
-//! at the start (`LARP_KEEP_USED=1`; off unless asked for).
+//! at the start (on in VI-M; `LARP_KEEP_USED=0` turns it off. In larp it
+//! is off unless `LARP_KEEP_USED=1`).
 //!
 //! A graphics pipeline made at the menu with nothing asking for it is
 //! released, its blob on disk (`super::make`, [`super::make::Pending`]'s
@@ -35,10 +36,17 @@ const FILE: &str = "used-pipelines.txt";
 /// The keys kept without `LARP_KEEP_USED_MAX`.
 const MAX: usize = 4096;
 
-/// `LARP_KEEP_USED=1`: off unless asked for.
+/// On unless `LARP_KEEP_USED=0` (VI-M; larp: off unless `LARP_KEEP_USED=1`).
+/// The frames of seconds this takes away are what the fork is for, and the
+/// limit of [`max`] keeps what it costs in memory small.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_KEEP_USED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_KEEP_USED").ok().as_deref()))
+}
+
+/// [`on`]'s value: off only for `0`.
+fn parse_on(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
 }
 
 /// `LARP_KEEP_USED_MAX`: how many keys are kept ([`MAX`] unless it is a
@@ -156,6 +164,15 @@ pub(crate) fn note(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_unless_turned_off() {
+        assert!(parse_on(None));
+        assert!(parse_on(Some("1")));
+        assert!(parse_on(Some("")));
+        assert!(!parse_on(Some("0")));
+        assert!(!parse_on(Some(" 0 ")));
+    }
 
     const A: &str = "0123456789abcdef0123456789abcdef";
     const B: &str = "ffffffffffffffffffffffffffffffff";
