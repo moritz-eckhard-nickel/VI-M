@@ -27,6 +27,49 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-4-vor-revert` | Zwischenstand von VI-M 4 vor dem Herausnehmen der neun Verdächtigen |
 | `vim-4` | VI-M 4: Bild wieder ganz, Intel-Umbau, larp main `8a8475301`, 18 neue PRs |
 | `vim-5` | VI-M 5: larp main `ed3d31d0a`, 14 weitere PRs; Shader unverändert |
+| `vim-6` | VI-M 6: larp main `56e8ad001` mit dem Shader-Stapel v1.2.0, #432, #1418; Shader-Vorrat neu |
+
+## VI-M 6 (2026-12-06)
+
+Moritz' Lauf mit VI-M 5 (22:04 bis 22:40): gut spielbar, die Zeile `holds no view` fehlt, 15 bis 21
+Bilder je nach Last. Geblieben sind Shader-Fehler: eckige Schattenblöcke, die hin und her springen
+(Bilder: Hauswand, Teppich, Boden unter der Figur), und die bunten Kanten vor Wasser. Im Gefecht fällt
+es auf 10 bis 13 Bilder, ohne langen Einzelruckler im Log (kein `hitch:` über 400 ms, keine Pipeline
+wird gebaut): Die Zeit „preparing" steigt von 8 auf 15 bis 29 ms, das ist CPU-Arbeit.
+
+VI-M 6 nimmt deshalb die Shader-Korrekturen. **Jede Änderung an `crates/larp-shader` ändert den
+Schlüssel des Shader-Vorrats: Der erste Start baut am Menü rund eine Stunde.** Darum alles, was an
+Shadern sinnvoll ist, in einem Schritt:
+
+- larp main `56e8ad001`. Darin larps eigener Stapel für v1.2.0 (PR #1505, „Cache: FULL"): #1042, #1043
+  (Raytracing), #1198, #1033 (ganzzahlige Ansichten für Schatten- und Raster-Kacheln), #1347, #1006,
+  #1293 (ganzzahlige Texturzugriffe), #1249 und #1090 (hatten wir schon), #1092, #1140, #780 (schnellerer
+  Übersetzer, gleiche Ausgabe). Dazu aus main: #1576, #1587 (weniger Arbeit pro Bild), #1525
+  (DualSense), #1563 (Einstellungen exportieren), #1507 (`LARP_COPY_MEMO`, nur auf Wunsch).
+- #432: die gekachelten Schatten-Programme (`CS_ShadowRenderTiledCascades*`, Haar) werden auf Karten
+  mit 32 Lanes genau übersetzt. Zielt auf larp Issue #391, die eckigen Blöcke auf NVIDIA.
+- #1418: drei Ersatz-Shader rechnen nicht mehr mit ungültigen Zahlen weiter (larp Issue #577, die
+  farbigen Kanten; dort von einem Nutzer mit RTX 5070 als behoben gemeldet).
+- #1582: Ersatz-Shader ohne Debug-Daten.
+
+Entscheidungen beim Zusammenführen:
+
+- `shaders/replace/191ecaed66eea3b1.compute.hlsl`: unsere Fassung bleibt (die Kachelliste als
+  `RWBuffer<uint>`, aus #730), main liest sie als `float4` mit Umdeutung.
+- `watch.rs`: larps #1587 statt des Deckungs-Index, den wir aus einem älteren PR trugen
+  (`watch/ahead.rs` ist entfernt). Beide lösen dasselbe.
+- #1493 wieder heraus: main stoppt das Rütteln der Pads beim Beenden mit #1525 auf eigene Art.
+
+Wenn die eckigen Schatten bleiben: larps Ausweg für NVIDIA in `data\7952987A\settings.ini`:
+`directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`,
+`shadow_soft_shadows = low` (bei ihm stehen alle drei auf `default`).
+
+Noch offen, ohne Folgen für den Shader-Vorrat (können später ohne neuen Neubau dazu): #1585 (Ton:
+weniger Arbeit beim XMA-Dekodieren und im Hall, 5 Dateien mit Konflikten), #1611 (Listen-Zwischenspeicher
+im Kartenspeicher für Karten ohne großes BAR, wie seine), #1602, #1574, #1629 und die großen Umbauten
+aus dem Abschnitt VI-M 5. Shader-PRs, die bewusst draußen sind: die Leistungs-PRs am Übersetzer
+(#1634 bis #1636, #1509, #1511, #1512, #1396; er hängt an der CPU, nicht an der Karte) und die Entwürfe
+#1570, #1482, #457, #521.
 
 ## VI-M 5 (2026-12-06)
 

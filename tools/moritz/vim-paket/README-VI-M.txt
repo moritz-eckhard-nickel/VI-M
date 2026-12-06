@@ -21,7 +21,7 @@ VI-M 6 ist VI-M 5 plus die Shader-Korrekturen:
     rechnen nicht mehr mit ungueltigen Zahlen weiter (larp Issue #577).
   - larp main vom 6.12. spaet: #1576, #1587 (weniger Arbeit pro Bild), DualSense (#1525).
 Wenn die eckigen Schatten bleiben, larps eigener Ausweg fuer NVIDIA, in
-data952987A\settings.ini:  directional_screen_space_shadow_quality = 0,
+data\7952987A\settings.ini:  directional_screen_space_shadow_quality = 0,
 rt_directional_shadows = low,  shadow_soft_shadows = low.
 
 VI-M 5 ist VI-M 4 plus larp main vom 6.12. abends und 14 weitere PRs. An den Shadern ist
