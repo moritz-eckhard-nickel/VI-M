@@ -132,6 +132,12 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 #   the title's file reads go through the Windows file cache            (LARP_FILES_BUFFERED=0)
 #   volume textures are read through their copy, not a format cast      (LARP_CAST_VOLUMES=1)
 #
+# --- VI-M 7 ---------------------------------------------------------------------------------------
+# New in larp PR #1611: on a card without resizable BAR (his RTX 2080 Super) the per-draw constants
+# would get a second copy in the card's memory, copied up ahead of every list. He is short of CPU,
+# not of bus speed, so it stays as it was. To try it: put a # in front of the next line.
+$env:LARP_SCRATCH_ON_CARD = '0'
+#
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:
 # $env:LARP_PIPELINE_DROP_AFTER_S = '0'
@@ -143,6 +149,8 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 # $env:LARP_KEEP_USED_MAX = '8192'
 # Sound without the reverb worked out on the processor (less work for it; sounds drier):
 # $env:LARP_DSP_REVERB = '0'
+# The game's worker threads poll briefly before they sleep (larp PR #1629; 50 to 200, costs CPU):
+# $env:LARP_WAIT_SPIN_US = '100'
 # The game's own lowest-priority threads (texture streaming among them) one step up:
 # $env:LARP_TITLE_PRIORITIES = '1'
 # Optional: HDR10 output:
