@@ -26,6 +26,68 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-3.1` | VI-M 3.1: schwarzes Fenster behoben (#1230 heraus) |
 | `vim-4-vor-revert` | Zwischenstand von VI-M 4 vor dem Herausnehmen der neun Verdächtigen |
 | `vim-4` | VI-M 4: Bild wieder ganz, Intel-Umbau, larp main `8a8475301`, 18 neue PRs |
+| `vim-5` | VI-M 5: larp main `ed3d31d0a`, 14 weitere PRs; Shader unverändert |
+
+## VI-M 5 (2026-12-06)
+
+VI-M 4 plus das, was am selben Abend bei larp dazukam und ohne Umbau unserer eigenen Teile passt.
+VI-M 4 bleibt als Rückfall liegen: Marke `vim-4`, Zweig `vim-4-stable`, eigener Spielordner
+`E:\gta6\VI-M-4-Stable` (exe `6A80ADE6...`, seine Einstellungen und Spielstände, Quelltext als
+`quelltext-vim-4.zip`).
+
+An `crates/larp-shader` und `shaders/` ist nichts geändert: Der Shader-Vorrat gilt weiter, der Start
+bleibt kurz.
+
+**Neu.**
+
+- larp main `ed3d31d0a`: #1492 (dasselbe wie #959), #1011 (kleine Leistungsanzeige), #1279
+  (`LARP_TEXTURE_AT_CACHE`, nur auf Wunsch), #1438, #1458.
+- Arbeit pro Bild: #1557 (gleiche Zustands-Aufrufe an die Karte fallen weg), #1537 (Puffer nachschlagen
+  ohne Sperre), #1419 (Lesen eines Descriptor-Eintrags wartet länger im Kreis, bevor es 1 ms schläft),
+  #1541 (keine Eingabe-Statistik ohne Debug-Log).
+- Speicher: #1534 (Grenzen für mehrere Zwischenspeicher), #1513 (Descriptor-Vorräte beendeter Threads
+  werden freigegeben).
+- Dateien: #998. Das Spiel öffnet seine Dateien ohne den Windows-Dateicache; jetzt gehen Lesezugriffe
+  hindurch, Windows liest voraus und bedient Wiederholungen aus dem RAM. `LARP_FILES_BUFFERED=0` stellt
+  es ab.
+- Bild: #997. 3D-Texturen, die Shader als `R32_UINT` schreiben, werden über ihre Kopie gelesen statt
+  über einen Format-Wechsel derselben Textur (1,80 gegen 0,42 ms in einem Compute-Schritt beim Autor).
+  `LARP_CAST_VOLUMES=1` stellt den alten Weg her.
+- Klein: #1552 (Statuszeile nennt gebaute Pipelines und Wartezeiten), #1538 (Mauszeiger weg im reinen
+  Gamepad-Betrieb), #1522, #1493, #1531 (Tests), #1234 (`LARP_NVIDIA_LUT_FRESH_PSO`, nur auf Wunsch).
+
+**Nicht in VI-M 5**, obwohl gewünscht („alle, die fehlen"):
+
+- #1400, #1432: bauen den Vorrat der „wide"-Arbeiter in `shadow.rs` um. Dort steht unser eigener Umbau
+  (`wide_small`, Zahl der Threads, gezieltes Wecken). Drei Umbauten derselben Warteschlange von Hand
+  ineinanderzuschieben braucht Ruhe und einen Spieltest.
+- #1501 (xmem): greift in die Sperr-Reihenfolge beim Einblenden von Spielspeicher, wo unsere Änderungen
+  aus #1162 und der Cluster-Korrektur stehen.
+- #1448: bringt den Schutz aus #1421 in anderer Form mit und baut den Present-Weg um (dort hat #1230
+  das schwarze Fenster gemacht).
+- #1410, #1526, #1555, #1566: Umbauten der Nachschlage-Wege (Descriptor-Heap, Regionen, Pieces,
+  Finals) auf Sequenz-Sperren, 7 bis 14 Konfliktstellen je Datei gegen ältere PRs derselben Art, die
+  wir schon haben. Ein Fehler dort zeigt sich als seltener Absturz oder falsches Bild.
+- #481 (Pipeline-Blobs schneller laden): 11 Konfliktstellen, 8 davon in `make.rs` in unserer
+  Auslass-Regel. #1344: von unserer Auslass-Regel abgedeckt. #1508: dasselbe wie #1485.
+- #1544, #1549 (DirectStorage): gegen unsere eigenen DirectStorage-Änderungen.
+- Der Shader-Stapel #1505 (larps eigener für v1.2.0, „Cache: FULL") und #1509, #1511, #1512, #1570:
+  jeder kostet den einstündigen Neubau am Menü. Geplant als eigener Schritt, den man über Nacht am
+  Menü stehen lässt.
+- Nicht gewollt: #1572 (5K), #1558 (DLSS-Übergabe an Streamline, Frame Generation ist aus), #1563,
+  #1561 (Menü), #1553 (mimalloc, nur beim Bauen wählbar), #1507, #1491 (nur auf Wunsch), #1564, #1560,
+  #1307 (Entwürfe).
+
+**Bekannt, nicht von uns.**
+
+- Bunte Klötzchen an Kanten vor Wasser bei Dämmerung und Nacht (Bild von Moritz, 2026-12-06): larp
+  Issue #577, offen. Dort gefunden: Wasserpixel direkt neben einem Vordergrund-Pixel, geschrieben vom
+  ersten Tiled-Lighting-Draw; bei einem Nutzer weg mit „Volumetric full resolution" = on (F1-Menü,
+  `volumetrics_raymarch_resolution_unclamped`), bei einem anderen nicht. Kostet Grafikkarte.
+- Knistern im Ton: im selben Issue („when the game asks for more CPU power"). Die Korrekturen #654,
+  #722, #1143 sind seit VI-M 3 drin. Am 2026-12-06 lief während seines Spiels mein Testbau im
+  Hintergrund (21:31 bis 21:38, niedrigste Priorität); ob das Knistern davon kam, ist offen.
+  Zum Probieren: `LARP_DSP_REVERB=0` (Hall aus, spart Arbeit auf dem Ton-Thread, ändert den Klang).
 
 ## VI-M 4 (2026-12-06)
 

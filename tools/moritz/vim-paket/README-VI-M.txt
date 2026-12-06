@@ -1,4 +1,4 @@
-VI-M 4 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 5 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,26 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 5 ist VI-M 4 plus larp main vom 6.12. abends und 14 weitere PRs. An den Shadern ist
+nichts geaendert, der Start bleibt kurz. Wenn VI-M 5 Aerger macht: VI-M 4 liegt
+unveraendert in E:\gta6\VI-M-4-Stable (dort series-s.cmd).
+
+Neu in VI-M 5:
+  - Weniger Arbeit pro Bild: #1557, #1537, #1419, #1541.
+  - Dateien: Das Spiel liest jetzt ueber den Windows-Dateicache (#998). Abstellen:
+    LARP_FILES_BUFFERED=0 in bin\launch.ps1.
+  - Bild: 3D-Texturen werden ueber ihre Kopie gelesen (#997). Alter Weg:
+    LARP_CAST_VOLUMES=1.
+  - Speicher: #1534, #1513. Klein: #1552, #1538, #1522, #1493, #1234.
+
+Bekannt (auch bei larp selbst, Issue #577):
+  - Bunte Kloetzchen an Kanten vor Wasser, nachts. Probieren: F1-Menue, "Volumetric
+    full resolution" auf on. Kostet Grafikkarte, nicht Prozessor.
+  - Knistern im Ton, wenn der Prozessor voll ist. Probieren: in bin\launch.ps1 die
+    Zeile  $env:LARP_DSP_REVERB = '0'  einschalten (Hall aus, aendert den Klang).
+
+Aus VI-M 4:
 
 VI-M 4 behebt die schwarzen und fehlenden Flaechen von VI-M 3 und 3.1 (Boeden, Waende,
 Figuren, Wasser) und ist wieder schneller. Neun der Aenderungen aus VI-M 3, die das
@@ -15,7 +35,7 @@ der Fehler war, ist nicht einzeln bestimmt.
 Der Start ist kurz (rund anderthalb Minuten): An den Shadern ist nichts geaendert, der
 Vorrat von VI-M 3.1 gilt weiter.
 
-Neu in VI-M 4:
+Neu in VI-M 4 (bleibt):
   - Intel-Umbau (PR #1386, #1439): Das Spiel benutzt Befehle, die nur der Prozessor der
     Konsole kennt. Auf deinem i5 wurden sie bisher bei jedem Aufruf einzeln abgefangen
     und nachgebildet. Jetzt werden sie beim Laden einmal in normalen Code umgeschrieben.

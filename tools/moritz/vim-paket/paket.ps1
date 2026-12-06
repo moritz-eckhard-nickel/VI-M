@@ -15,7 +15,7 @@ param(
     [string]$To = 'E:\gta6\VI-M-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
     [string]$DataFrom = '',
-    [string]$Label = 'VI-M 4',
+    [string]$Label = 'VI-M 5',
     [switch]$NoCacheCopy
 )
 $ErrorActionPreference = 'Stop'
@@ -83,9 +83,12 @@ if (-not (Test-Path $settings)) {
 }
 
 $head = (& git -C $repo rev-parse --short HEAD).Trim()
+# larp's main as this state holds it (the newest commit of larp/main that is an ancestor).
+$base = (& git -C $repo merge-base HEAD refs/remotes/larp/main)
+$base = if ($base) { $base.Trim().Substring(0, 9) } else { 'unknown' }
 $dirty = if (& git -C $repo status --porcelain --untracked-files=no) { ' + uncommitted changes' } else { '' }
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bin 'larp.exe')).Hash
-"$Label (local fork: larp main v1.1.12 0890fd3 + PRs + VIctory-NVIDIA-M pieces) - commit $head$dirty - built $(Get-Date -Format 'yyyy-MM-dd HH:mm') - bin\larp.exe SHA-256 $hash" |
+"$Label (local fork: larp main $base + PRs + VIctory-NVIDIA-M pieces) - commit $head$dirty - built $(Get-Date -Format 'yyyy-MM-dd HH:mm') - bin\larp.exe SHA-256 $hash" |
     Set-Content -LiteralPath (Join-Path $To 'BUILD.txt') -Encoding utf8
 Write-Host "play folder: $To"
 Get-Content -LiteralPath (Join-Path $To 'BUILD.txt')

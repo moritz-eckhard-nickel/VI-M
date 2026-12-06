@@ -128,6 +128,10 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 #                                                                    (LARP_PATCH_CONSOLE_INSNS=0)
 #   Windows evicts render targets and frame buffers from the card last  (LARP_RESIDENCY_PRIORITY=0)
 #
+# --- VI-M 5: what is on without a line here (the value in brackets turns it off) ------------------
+#   the title's file reads go through the Windows file cache            (LARP_FILES_BUFFERED=0)
+#   volume textures are read through their copy, not a format cast      (LARP_CAST_VOLUMES=1)
+#
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:
 # $env:LARP_PIPELINE_DROP_AFTER_S = '0'
