@@ -963,7 +963,7 @@ pub(crate) fn asked_counts() -> [u64; 3] {
     make::asked_counts()
 }
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
-mod created;
+pub(crate) mod created;
 pub(crate) mod host;
 mod make;
 mod used;
