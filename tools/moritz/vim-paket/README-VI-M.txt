@@ -1,3 +1,26 @@
+VI-M-Exp 1 - VERSUCHS-Fassung von VI-M 3. Nur lokal, nirgends hochladen.
+
+Das hier ist VI-M 3 plus die Stuecke, die mehr Risiko tragen. Eigener Ordner, eigener
+Cache, eigene Kopie von Spielstand und Einstellungen (Stand: als der Ordner angelegt
+wurde). Was du hier spielst, steht NICHT im Spielstand von VI-M-spiel und umgekehrt.
+
+Zusaetzlich zu VI-M 3:
+  - Shader-Uebersetzer: larp-PRs #758, #759, #780, #781, #782, #1092, #1140 (zur Haelfte),
+    dazu als Schalter #484 und #1221. Alle Shader werden anders erzeugt: der erste Start
+    baut alles neu, und neue Bildfehler sind moeglich.
+  - Aus zentros/larp-performance: Textur-Uebergaenge eines Aufrufs als eine Gruppe
+    (weniger Leerlauf der Karte pro Bild), Kartenspeicher der Schicht begrenzt
+    (LARP_SMALL_CARD=1), schon gespeicherte Pipelines werden im Menue uebersprungen,
+    schnellere Adress-Suche.
+  - Pipelines: larp-PRs #1109, #1219 (#1240 und #1265 sind seit v1.1.12 in larp selbst).
+
+Nicht drin (noch): der grosse Umbau #424 / #1173 (89 Konfliktstellen), #1110, #772.
+
+Bitte beim Testen auf Bildfehler achten und sagen, wo. Wenn etwas kaputt ist: VI-M-spiel
+laeuft unveraendert weiter.
+
+----- ab hier der Text von VI-M 3 -----
+
 VI-M 3 - lokaler Fork (larp v1.1.12 + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd

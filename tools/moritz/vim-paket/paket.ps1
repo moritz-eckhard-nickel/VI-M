@@ -12,10 +12,10 @@
 # The program (target\release\larp.exe) and the compiled replacement shaders (target\shader-replace)
 # come from this repository: build first with tools\moritz\vim-paket\build.ps1.
 param(
-    [string]$To = 'E:\gta6\VI-M-spiel',
+    [string]$To = 'E:\gta6\VI-M-Exp-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
-    [string]$DataFrom = '',
-    [string]$Label = 'VI-M 3',
+    [string]$DataFrom = 'E:\gta6\VI-M-spiel',
+    [string]$Label = 'VI-M-Exp 1',
     [switch]$NoCacheCopy
 )
 $ErrorActionPreference = 'Stop'

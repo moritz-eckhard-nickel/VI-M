@@ -3543,6 +3543,7 @@ mod tests {
             b,
             reads,
             writes,
+            ..
         } = kit();
         let (i32t, f32t) = (m.int(32), m.float());
         let (z, k1, k2, k3, k4, k5, k6, k7) = (
@@ -3617,6 +3618,7 @@ mod tests {
             b,
             reads,
             writes,
+            ..
         } = kit();
         let (z, k1, k2, k3, k4, k5, k6, k7) = (
             m.i32(0),
@@ -3661,6 +3663,7 @@ mod tests {
             b,
             reads,
             writes,
+            ..
         } = kit();
         let i32t = m.int(32);
         let fty = m.func_ty(i32t, vec![i32t, i32t]);
@@ -3720,6 +3723,7 @@ mod tests {
                 b,
                 reads,
                 writes,
+                ..
             } = kit();
             let z = m.i32(0);
             let preds: Vec<V> = (1..=10)

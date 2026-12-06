@@ -123,6 +123,17 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 #   the replaced sun-shadow shader is used on this card again (larp v1.1.12) (LARP_NVIDIA_SHADOW_REPLACE=0)
 #   unused texture levels are given back sooner, 128 to 512 MB of them kept       (LARP_KEPT_MIPS_MB=<MB>)
 #
+# --- VI-M-Exp 1: the experimental pieces (the value in brackets turns one off) --------------------
+#   the translator's new passes change every shader made: loop-invariant code moved out of loops,
+#   barriers and handles made once, 16-bit float ops where the card has them, shorter integer ops
+#                                                       (LARP_SHADER_OPT=127: the passes of VI-M 3)
+#   a call of the game with several texture transitions is one barrier group, not one drain of the
+#   card each (zentros/larp-performance)                                          (no switch)
+#   pipelines whose blob is on disk and that no earlier run drew with are not queued at the menu
+#   (zentros/larp-performance): shorter hold from the second start on            (no switch)
+#   the layer's own copies of game memory are bounded as on a small card (zentros): set below
+$env:LARP_SMALL_CARD = '1'
+#
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:
 # $env:LARP_PIPELINE_DROP_AFTER_S = '0'
