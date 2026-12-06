@@ -138,15 +138,41 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
+/// and the buffers placed in it from another 64 KiB line on
+/// ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
     bytes: u64,
-    /// By line: the buffer from that line to the heap's end. Made at the
-    /// first view that needs the line and kept while the copy stands.
+    /// By the heap byte it starts at: the buffer from there to the heap's
+    /// end. Made at the first view that needs it and kept while the copy
+    /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+}
+
+/// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
+/// lines, from which buffers start before the copy, for typed views in
+/// its first lines off the copy's element grid (12-byte elements move
+/// 4 bytes a line, so two lines below reach every dword) ([`grid_start`]).
+const LEAD: u64 = 2 << 16;
+
+/// For a view `offset` bytes into a copy placed `lead` bytes into its host
+/// heap, with elements of `element` bytes: the heap byte, on a 64 KiB line
+/// and not the copy's own first byte, from which a buffer has the view's
+/// first byte a whole number of elements in. Lines above the copy's start
+/// are tried before those below it, nearest first. `None` if no line up to
+/// the view's byte has it, or `element` is 0.
+fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
+    const LINE: u64 = 1 << 16;
+    if element == 0 {
+        return None;
+    }
+    let at = lead.checked_add(offset)?;
+    // The grid repeats within `element` lines either way.
+    let above = (1..element).map(|k| lead + k * LINE);
+    let below = (1..element).filter_map(|k| lead.checked_sub(k * LINE));
+    above.chain(below).find(|&from| from <= at && (at - from).is_multiple_of(element))
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1577,6 +1603,8 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // With the card's memory at its target, a window whose copy is in
+        // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
@@ -2045,7 +2073,7 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2078,9 +2106,9 @@ impl Shadow {
     /// the grid by 65,536 mod 12 = 4 bytes, so a buffer from the heap's 0th,
     /// 1st or 2nd line has such a view on an element.
     ///
-    /// The fed heap's copy is placed over a heap of the layer's for this
-    /// ([`Shadow::fed_copy`]): the buffers from its later lines take no
-    /// memory and show the copy's bytes, which
+    /// The fed heap's copy is placed in a heap of the layer's for this
+    /// ([`Shadow::fed_copy`]), [`LEAD`] bytes up: the buffers from its other
+    /// lines take no memory and show the copy's bytes, which
     /// reach the card through the copy's own buffer alone (the feed's
     /// copies, in submissions of their own ahead of the lists'; shaders'
     /// writes). No aliasing barrier is recorded between a list's write
@@ -2089,30 +2117,25 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Every other copy is a buffer of its own with no heap to
-    /// place in: its views off its elements are left null. Unordered views
-    /// off an element are not made here at all (`crate::descriptor::host`
-    /// `buffer_uav`).
+    /// A view in the copy's first lines has no line above the copy's start
+    /// below it: its buffer starts in the [`LEAD`] lines below the copy,
+    /// whose bytes no view reads (a view begins in the copy). Every other
+    /// copy is a buffer of its own with no heap to place in: its views off
+    /// its elements are left null. Unordered views off an element are not
+    /// made here at all (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
+        let from = grid_start(offset, element, LEAD)?;
+        let end = LEAD + lines.bytes;
+        if from >= end {
             return None;
         }
-        let bytes = lines.bytes - from;
+        let bytes = end - from;
+        let at = LEAD + offset - from;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+            return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2122,10 +2145,10 @@ impl Shadow {
             "fed graphics heap: a buffer of {} MB placed at {from:#x} of its host heap of {} MB for typed buffer views of \
              {element}-byte elements on its element grid",
             bytes >> 20,
-            lines.bytes >> 20
+            end >> 20
         );
-        made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        made.push((from, buffer.clone()));
+        Some((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -4749,6 +4772,15 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// The title memory an ask through a window reads, as (address, bytes):
+/// its own range `[address, end)`, or, for an ask without a length (a root
+/// view, which reads on to its copy's end), from its address to the
+/// window's end.
+fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (u64, u64) {
+    let until = if unsized_ask { window_end } else { end };
+    (address, until.max(address.saturating_add(1)) - address)
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4780,6 +4812,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
+        // Every ask is checked here as when a window is made: a buffer
+        // taken since the window was made may lie in its reach (an ask
+        // without a length reads on to the window's end; a sized ask may
+        // start below the buffer and run into it).
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
         note(shadow);
         return Some(shadow.clone());
     }
@@ -4796,7 +4842,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
+    // its bytes there title memory's (counted). That is wrong only for an
+    // ask that reads them: an ask inside a buffer gets the buffer's copy
+    // (`lookup`), and a view through the window reads its own range alone,
+    // so only an ask whose reach meets the taken buffer is said as an error.
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -4805,6 +4854,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             len as usize,
             std::panic::Location::caller(),
         );
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);
@@ -4985,5 +5044,131 @@ mod tests {
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
+    }
+}
+
+#[cfg(test)]
+mod window_reach_tests {
+    use super::window_reach;
+    use crate::regions::{take, touches_taken, untake};
+
+    /// Whether an ask through a window would be said as reading a taken
+    /// buffer, as `loose` decides it.
+    fn reaches_taken(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> bool {
+        let (at, bytes) = window_reach(address, end, window_end, unsized_ask);
+        touches_taken(at as usize, bytes as usize)
+    }
+
+    #[test]
+    fn a_sized_ask_reads_its_own_range() {
+        assert_eq!(window_reach(0x1000, 0x1800, 0x40_0000, false), (0x1000, 0x800));
+    }
+
+    #[test]
+    fn an_unsized_ask_reads_to_the_window_end() {
+        assert_eq!(window_reach(0x1000, 0x1001, 0x40_0000, true), (0x1000, 0x40_0000 - 0x1000));
+    }
+
+    #[test]
+    fn an_empty_ask_still_reads_a_byte() {
+        assert_eq!(window_reach(0x1000, 0x1000, 0x40_0000, false), (0x1000, 1));
+    }
+
+    /// The first case a play run said as an error: a 2 KiB view through a
+    /// 4 MiB window that holds a taken buffer 6.9 KB below it. Placed far
+    /// from other tests' addresses.
+    #[test]
+    fn a_view_beside_a_taken_buffer_does_not_reach_it() {
+        const BASE: u64 = 0x7e00_0000_0000;
+        let (window, window_end) = (BASE + 0x15cc0_0000, BASE + 0x15cc0_0000 + 0x40_0000);
+        let taken = BASE + 0x15cc2_b980;
+        assert!(take(taken as usize, 0x158));
+        // The window as a whole meets the taken buffer.
+        assert!(touches_taken(window as usize, (window_end - window) as usize));
+        // The view does not: it reads 0x15cc2d5d0+2048.
+        let view = BASE + 0x15cc2_d5d0;
+        assert!(!reaches_taken(view, view + 2048, window_end, false));
+        // A view over the taken buffer's end does.
+        assert!(reaches_taken(taken + 0x100, taken + 0x200, window_end, false));
+        // An unsized ask below the buffer reads on into it; one above does not.
+        assert!(reaches_taken(taken - 0x40, taken - 0x3f, window_end, true));
+        assert!(!reaches_taken(view, view + 1, window_end, true));
+        assert!(untake(taken as usize));
+    }
+
+    /// A sized ask through a window made before a buffer in it was taken,
+    /// starting below the buffer and running into it, reaches it: a
+    /// reused window checks it as a new one does.
+    #[test]
+    fn a_sized_ask_into_a_buffer_taken_later_reaches_it() {
+        const BASE: u64 = 0x7e00_0100_0000;
+        let window_end = BASE + 0x40_0000;
+        let ask = BASE + 0x1000;
+        assert!(!reaches_taken(ask, ask + 0x200, window_end, false));
+        let taken = ask + 0x100;
+        assert!(take(taken as usize, 0x100));
+        assert!(reaches_taken(ask, ask + 0x200, window_end, false));
+        // One that ends below the buffer does not.
+        assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
+        assert!(untake(taken as usize));
+    }
+}
+
+#[cfg(test)]
+mod grid_start_tests {
+    use super::{LEAD, grid_start};
+
+    const LINE: u64 = 1 << 16;
+
+    /// The view's first byte lies a whole number of elements into the
+    /// buffer from `from`, and inside the copy.
+    fn on_grid(offset: u64, element: u64, from: u64) -> bool {
+        let at = LEAD + offset;
+        from != LEAD && from % LINE == 0 && from <= at && (at - from) % element == 0
+    }
+
+    /// The two views two play runs left null: 12-byte elements in the
+    /// copy's first line, 8 and 4 bytes past an element.
+    #[test]
+    fn first_line_views_get_a_buffer_from_below_the_copy() {
+        for offset in [30_032, 8_656] {
+            let from = grid_start(offset, 12, LEAD).expect("a line below the copy");
+            assert!(from < LEAD, "offset {offset}: from {from:#x}");
+            assert!(on_grid(offset, 12, from), "offset {offset}");
+        }
+    }
+
+    /// Without the lines below, as before, they had none.
+    #[test]
+    fn without_a_lead_first_line_views_have_none() {
+        assert_eq!(grid_start(30_032, 12, 0), None);
+        assert_eq!(grid_start(8_656, 12, 0), None);
+    }
+
+    /// Views past the first lines keep the buffer above the copy's start
+    /// they had before (one line up for 4 past an element, two for 8).
+    #[test]
+    fn later_views_keep_their_line_above() {
+        let four_past = 3 * LINE + 4 * 12 + 4 - (3 * LINE) % 12;
+        let from = grid_start(four_past, 12, LEAD).unwrap();
+        assert!(from > LEAD && on_grid(four_past, 12, from));
+        assert_eq!(grid_start(four_past, 12, 0).map(|f| f + LEAD), Some(from));
+    }
+
+    /// Every dword of the copy's first lines is reached for 12-byte elements.
+    #[test]
+    fn every_dword_in_the_first_lines_is_reached() {
+        for offset in (0..2 * LINE).step_by(4) {
+            if offset % 12 == 0 {
+                continue;
+            }
+            let from = grid_start(offset, 12, LEAD).unwrap_or_else(|| panic!("offset {offset}"));
+            assert!(on_grid(offset, 12, from), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn no_element_no_grid() {
+        assert_eq!(grid_start(100, 0, LEAD), None);
     }
 }
