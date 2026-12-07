@@ -165,6 +165,10 @@ pub fn run(
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                // VI-M: the hotwiring prompt shows Q and E in place of D and the mouse.
+                if let Some(keys) = larp_hle::modules::gameinput::mouse::hotwire_keys() {
+                    larp_game::prompts::use_hotwire_keys(keys);
+                }
             }
             
             if let Some(b) = build {

@@ -1,4 +1,4 @@
-VI-M 12.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 12.2 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,14 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 12.2 (7.12. spaet): Knack-Hinweis und 720p hochgerechnet.
+  - Auto knacken: der Hinweis zeigt jetzt Q und E statt D und Maus (die zwei Symbole
+    "linker Stick nach rechts" und "rechter Stick nach links").
+  - Bild: das Spiel rechnet intern in 1280x720, DLSS rechnet auf 1920x1080 hoch
+    (upscaler = dlss, upscaler_mode = quality). Etwa +25 % fps gegenueber 1080 nativ.
+    Alte Einstellungen: data\7952987A\settings.ini.vor-720-dlss.
+  - Alter Stand: bin\larp.exe.vim12-1.
 
 VI-M 12.1 (7.12. abends): Auto knacken und Bild.
   - Auto knacken: auf dem Fahrersitz Q und E zusammen halten. Dann druecken beide Sticks nach

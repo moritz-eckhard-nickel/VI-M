@@ -277,8 +277,35 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// VI-M: the two `both_sticks_drag` keys (hotwiring a car, `gameinput::mouse`),
+/// when bound: the left one's, the right one's.
+static HOTWIRE_KEYS: OnceLock<[u8; 2]> = OnceLock::new();
+
+/// VI-M: has the hotwiring prompt show `keys` ([`hotwire_labels`]). Called
+/// before the hook is placed; `false` when given already.
+pub fn use_hotwire_keys(keys: [u8; 2]) -> bool {
+    HOTWIRE_KEYS.set(keys).is_ok()
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, mouse_icons())
+    hotwire_labels(HOTWIRE_KEYS.get().copied(), controls, mouse_icons())
+        .or_else(|| labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, mouse_icons()))
+}
+
+/// VI-M: the hotwiring minigame's prompt pictures the left stick pushed
+/// right and the right stick pushed left, inward; with `both_sticks_drag`
+/// bound (`keys`) those two icons show its keys (Q and E) in place of the
+/// key moving right (D) and the mouse. The icon movie is drawn once, so this
+/// holds wherever the title shows those two single directions. `None` for
+/// every other icon.
+fn hotwire_labels(keys: Option<[u8; 2]>, controls: &[PadControl], mouse_icons: bool) -> Option<Vec<&'static str>> {
+    let [left, right] = keys?;
+    let key = match controls {
+        [PadControl::LeftStickRight] => left,
+        [PadControl::RightStickLeft] => right,
+        _ => return None,
+    };
+    Some(vec![key_label_with(key, mouse_icons)?])
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -1123,6 +1150,24 @@ mod tests {
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), Some("F1"));
         assert_eq!(key_label(0xFF), None);
+    }
+
+    #[test]
+    fn hotwiring_shows_the_pair_drag_keys_on_the_inward_stick_icons() {
+        use super::hotwire_labels;
+        let keys = Some(*b"QE");
+        // Left stick right (was D) and right stick left (was the mouse).
+        assert_eq!(hotwire_labels(keys, &[PadControl::LeftStickRight], true), Some(vec!["Q"]));
+        assert_eq!(hotwire_labels(keys, &[PadControl::RightStickLeft], true), Some(vec!["E"]));
+        assert_eq!(controls(15), Some(&[PadControl::LeftStickRight][..]));
+        assert_eq!(controls(23), Some(&[PadControl::RightStickLeft][..]));
+        // Every other icon, the whole sticks included, keeps its keys.
+        assert_eq!(hotwire_labels(keys, &[PadControl::LeftStickLeft], true), None);
+        assert_eq!(hotwire_labels(keys, &[PadControl::RightStickRight], true), None);
+        assert_eq!(hotwire_labels(keys, controls(17).unwrap(), true), None);
+        assert_eq!(hotwire_labels(keys, controls(26).unwrap(), true), None);
+        // Not bound: nothing changes.
+        assert_eq!(hotwire_labels(None, &[PadControl::LeftStickRight], true), None);
     }
 
     #[test]

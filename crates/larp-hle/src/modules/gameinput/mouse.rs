@@ -1933,6 +1933,19 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     bound_keys_of(&cfg)
 }
 
+/// VI-M: the `both_sticks_drag` keys when exactly two are bound (Q, E):
+/// the hotwiring prompt shows them (`larp_game::prompts::use_hotwire_keys`).
+pub fn hotwire_keys() -> Option<[u8; 2]> {
+    hotwire_keys_of(&load_config())
+}
+
+fn hotwire_keys_of(cfg: &Bindings) -> Option<[u8; 2]> {
+    match cfg.pair_drag_vks.as_slice() {
+        &[left, right] => Some([left, right]),
+        _ => None,
+    }
+}
+
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
     // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
@@ -3648,6 +3661,8 @@ mod tests {
         assert_eq!(b.pair_drag_vks, vec![b'Q', b'E']);
         assert!(pair_held(&[ks(b'Q'), ks(b'E')], 0, &b.pair_drag_vks));
         assert!(!pair_held(&[ks(b'Q')], 0, &b.pair_drag_vks));
+        // The hotwiring prompt shows Q (left stick) and E (right stick).
+        assert_eq!(hotwire_keys_of(&b), Some(*b"QE"));
 
         // Hotwiring: both sticks inward, the mouse moves them up and down only.
         let (h, l, r) = hotwire_sticks(None, 0.0, 400.0, false);
