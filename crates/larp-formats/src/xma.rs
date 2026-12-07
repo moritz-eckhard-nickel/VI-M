@@ -492,6 +492,15 @@ fn log2(v: usize) -> u32 {
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx = std::arch::is_x86_feature_detected!("avx");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx = false;
+    imdct_half_with_simd(input, out, scale, use_avx);
+}
+
+#[inline(always)]
+fn imdct_half_with_simd(input: &[f32], out: &mut [f32], scale: f32, use_avx: bool) {
     let n = input.len();
     if n < 2 {
         return;
@@ -508,17 +517,17 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     match m {
         64 => {
             let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im, use_avx);
         }
         128 => {
             let (mut re, mut im) = ([0f64; 128], [0f64; 128]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im, use_avx);
         }
         256 => {
             let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im, use_avx);
         }
-        _ => imdct_half_heap(input, out, scale, rotations, m),
+        _ => imdct_half_heap(input, out, scale, rotations, m, use_avx),
     }
 }
 
@@ -530,10 +539,11 @@ fn imdct_half_heap(
     scale: f32,
     rotations: &Rotations,
     m: usize,
+    use_avx: bool,
 ) {
     let mut re = vec![0f64; m];
     let mut im = vec![0f64; m];
-    imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+    imdct_half_inner(input, out, scale, rotations, &mut re, &mut im, use_avx);
 }
 
 #[inline(always)]
@@ -544,6 +554,7 @@ fn imdct_half_inner(
     rotations: &Rotations,
     re: &mut [f64],
     im: &mut [f64],
+    use_avx: bool,
 ) {
     let m = re.len();
     let n = m * 2;
@@ -567,7 +578,7 @@ fn imdct_half_inner(
         re[to] = a * c - b * s;
         im[to] = a * s + b * c;
     }
-    rotations.butterflies(re, im);
+    rotations.butterflies_with_simd(re, im, use_avx);
     if m.is_multiple_of(2) {
         let half = m / 2;
         let (out_lo, out_hi) = out.split_at_mut(m);
@@ -683,7 +694,13 @@ impl Rotations {
 
     /// The butterfly stages of an in-place radix-2 forward DFT
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
-    fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
+    #[inline(always)]
+    fn butterflies_with_simd(
+        &self,
+        re: &mut [f64],
+        im: &mut [f64],
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] use_avx: bool,
+    ) {
         let m = re.len().min(im.len());
         if m < 2 {
             return;
@@ -720,8 +737,6 @@ impl Rotations {
             }
             len = 8;
         }
-        #[cfg(target_arch = "x86_64")]
-        let use_avx = std::arch::is_x86_feature_detected!("avx");
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
@@ -2879,6 +2894,8 @@ mod tests {
                 v[ROUNDS / 2]
             };
 
+            let mut imdct_s = [0.0; ROUNDS];
+            let mut imdct_v = [0.0; ROUNDS];
             let mut mono_s = [0.0; ROUNDS];
             let mut mono_v = [0.0; ROUNDS];
             let mut stereo_s = [0.0; ROUNDS];
@@ -2888,63 +2905,110 @@ mod tests {
             let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
 
             for r in 0..ROUNDS {
-                let t0 = std::time::Instant::now();
-                for _ in 0..ITERS {
-                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
-                    window_overlap_scalar(&mut buf_l, win);
-                    pcm.clear();
-                    for &s in &buf_l {
-                        pcm.push(to_i16(s));
+                let run_imdct = |use_avx: bool, buf: &mut [f32; FRAME_SAMPLES]| {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        imdct_half_with_simd(std::hint::black_box(&coeffs_l), buf, scale, use_avx);
+                        std::hint::black_box(buf[0]);
                     }
-                    std::hint::black_box(pcm[0]);
-                }
-                mono_s[r] = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
-
-                let t1 = std::time::Instant::now();
-                for _ in 0..ITERS {
-                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
-                    // SAFETY: runtime AVX2 feature check succeeded above.
-                    unsafe { window_overlap_avx2(&mut buf_l, win) };
-                    pcm.clear();
-                    push_pcm_mono(&buf_l, &mut pcm);
-                    std::hint::black_box(pcm[0]);
-                }
-                mono_v[r] = t1.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
-
-                let t2 = std::time::Instant::now();
-                for _ in 0..ITERS {
-                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
-                    imdct_half(std::hint::black_box(&coeffs_r), &mut buf_r, scale);
-                    window_overlap_scalar(&mut buf_l, win);
-                    window_overlap_scalar(&mut buf_r, win);
-                    pcm.clear();
-                    for (&l, &rv) in buf_l.iter().zip(&buf_r) {
-                        pcm.push(to_i16(l));
-                        pcm.push(to_i16(rv));
+                    t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64
+                };
+                let run_mono_s = |buf: &mut [f32; FRAME_SAMPLES], out: &mut Vec<i16>| {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        imdct_half_with_simd(std::hint::black_box(&coeffs_l), buf, scale, false);
+                        window_overlap_scalar(buf, win);
+                        out.clear();
+                        for &s in buf.iter() {
+                            out.push(to_i16(s));
+                        }
+                        std::hint::black_box(out[0]);
                     }
-                    std::hint::black_box(pcm[0]);
-                }
-                stereo_s[r] = t2.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
-
-                let t3 = std::time::Instant::now();
-                for _ in 0..ITERS {
-                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
-                    imdct_half(std::hint::black_box(&coeffs_r), &mut buf_r, scale);
-                    // SAFETY: runtime AVX2 feature check succeeded above.
-                    unsafe {
-                        window_overlap_avx2(&mut buf_l, win);
-                        window_overlap_avx2(&mut buf_r, win);
+                    t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64
+                };
+                let run_mono_v = |buf: &mut [f32; FRAME_SAMPLES], out: &mut Vec<i16>| {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        imdct_half_with_simd(std::hint::black_box(&coeffs_l), buf, scale, true);
+                        // SAFETY: runtime AVX2 feature check succeeded above.
+                        unsafe { window_overlap_avx2(buf, win) };
+                        out.clear();
+                        push_pcm_mono(buf, out);
+                        std::hint::black_box(out[0]);
                     }
-                    pcm.clear();
-                    push_pcm_stereo(&buf_l, &buf_r, &mut pcm);
-                    std::hint::black_box(pcm[0]);
+                    t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64
+                };
+                let run_stereo_s =
+                    |bl: &mut [f32; FRAME_SAMPLES],
+                     br: &mut [f32; FRAME_SAMPLES],
+                     out: &mut Vec<i16>| {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..ITERS {
+                            imdct_half_with_simd(
+                                std::hint::black_box(&coeffs_l),
+                                bl,
+                                scale,
+                                false,
+                            );
+                            imdct_half_with_simd(
+                                std::hint::black_box(&coeffs_r),
+                                br,
+                                scale,
+                                false,
+                            );
+                            window_overlap_scalar(bl, win);
+                            window_overlap_scalar(br, win);
+                            out.clear();
+                            for (&l, &rv) in bl.iter().zip(br.iter()) {
+                                out.push(to_i16(l));
+                                out.push(to_i16(rv));
+                            }
+                            std::hint::black_box(out[0]);
+                        }
+                        t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64
+                    };
+                let run_stereo_v =
+                    |bl: &mut [f32; FRAME_SAMPLES],
+                     br: &mut [f32; FRAME_SAMPLES],
+                     out: &mut Vec<i16>| {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..ITERS {
+                            imdct_half_with_simd(std::hint::black_box(&coeffs_l), bl, scale, true);
+                            imdct_half_with_simd(std::hint::black_box(&coeffs_r), br, scale, true);
+                            // SAFETY: runtime AVX2 feature check succeeded above.
+                            unsafe {
+                                window_overlap_avx2(bl, win);
+                                window_overlap_avx2(br, win);
+                            }
+                            out.clear();
+                            push_pcm_stereo(bl, br, out);
+                            std::hint::black_box(out[0]);
+                        }
+                        t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64
+                    };
+
+                if r % 2 == 0 {
+                    imdct_s[r] = run_imdct(false, &mut buf_l);
+                    imdct_v[r] = run_imdct(true, &mut buf_l);
+                    mono_s[r] = run_mono_s(&mut buf_l, &mut pcm);
+                    mono_v[r] = run_mono_v(&mut buf_l, &mut pcm);
+                    stereo_s[r] = run_stereo_s(&mut buf_l, &mut buf_r, &mut pcm);
+                    stereo_v[r] = run_stereo_v(&mut buf_l, &mut buf_r, &mut pcm);
+                } else {
+                    imdct_v[r] = run_imdct(true, &mut buf_l);
+                    imdct_s[r] = run_imdct(false, &mut buf_l);
+                    mono_v[r] = run_mono_v(&mut buf_l, &mut pcm);
+                    mono_s[r] = run_mono_s(&mut buf_l, &mut pcm);
+                    stereo_v[r] = run_stereo_v(&mut buf_l, &mut buf_r, &mut pcm);
+                    stereo_s[r] = run_stereo_s(&mut buf_l, &mut buf_r, &mut pcm);
                 }
-                stereo_v[r] = t3.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
             }
+            let (is, iv) = (median(imdct_s), median(imdct_v));
             let (ms, mv) = (median(mono_s), median(mono_v));
             let (ss, sv) = (median(stereo_s), median(stereo_v));
             eprintln!(
-                "XMA2 512-sample frame (median of {ROUNDS}x{ITERS}): mono scalar={ms:.2} us, avx2={mv:.2} us ({:.2}x); stereo scalar={ss:.2} us, avx2={sv:.2} us ({:.2}x)",
+                "XMA2 512-sample post-VLC path (median {ROUNDS}x{ITERS}): imdct scalar={is:.2} us, avx={iv:.2} us ({:.2}x); mono scalar={ms:.2} us, avx+avx2={mv:.2} us ({:.2}x); stereo scalar={ss:.2} us, avx+avx2={sv:.2} us ({:.2}x)",
+                is / iv,
                 ms / mv,
                 ss / sv
             );
