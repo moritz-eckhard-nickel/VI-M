@@ -2856,4 +2856,98 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "manual release benchmark: cargo test -p larp-formats --release -- --ignored xma_avx2_vs_scalar_bench --nocapture"]
+    fn xma_avx2_vs_scalar_bench() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next_f32 = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((seed >> 33) as i32) as f32) / (i32::MAX as f32) * 0.9
+            };
+            let coeffs_l: Vec<f32> = (0..FRAME_SAMPLES).map(|_| next_f32()).collect();
+            let coeffs_r: Vec<f32> = (0..FRAME_SAMPLES).map(|_| next_f32()).collect();
+            let win = &windows()[2];
+            let scale = 2.0 / FRAME_SAMPLES as f32 / 32768.0;
+            const ITERS: usize = 20_000;
+            const ROUNDS: usize = 5;
+
+            let median = |mut v: [f64; ROUNDS]| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[ROUNDS / 2]
+            };
+
+            let mut mono_s = [0.0; ROUNDS];
+            let mut mono_v = [0.0; ROUNDS];
+            let mut stereo_s = [0.0; ROUNDS];
+            let mut stereo_v = [0.0; ROUNDS];
+            let mut buf_l = [0.0f32; FRAME_SAMPLES];
+            let mut buf_r = [0.0f32; FRAME_SAMPLES];
+            let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
+
+            for r in 0..ROUNDS {
+                let t0 = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
+                    window_overlap_scalar(&mut buf_l, win);
+                    pcm.clear();
+                    for &s in &buf_l {
+                        pcm.push(to_i16(s));
+                    }
+                    std::hint::black_box(pcm[0]);
+                }
+                mono_s[r] = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+                let t1 = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
+                    // SAFETY: runtime AVX2 feature check succeeded above.
+                    unsafe { window_overlap_avx2(&mut buf_l, win) };
+                    pcm.clear();
+                    push_pcm_mono(&buf_l, &mut pcm);
+                    std::hint::black_box(pcm[0]);
+                }
+                mono_v[r] = t1.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+                let t2 = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
+                    imdct_half(std::hint::black_box(&coeffs_r), &mut buf_r, scale);
+                    window_overlap_scalar(&mut buf_l, win);
+                    window_overlap_scalar(&mut buf_r, win);
+                    pcm.clear();
+                    for (&l, &rv) in buf_l.iter().zip(&buf_r) {
+                        pcm.push(to_i16(l));
+                        pcm.push(to_i16(rv));
+                    }
+                    std::hint::black_box(pcm[0]);
+                }
+                stereo_s[r] = t2.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+                let t3 = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    imdct_half(std::hint::black_box(&coeffs_l), &mut buf_l, scale);
+                    imdct_half(std::hint::black_box(&coeffs_r), &mut buf_r, scale);
+                    // SAFETY: runtime AVX2 feature check succeeded above.
+                    unsafe {
+                        window_overlap_avx2(&mut buf_l, win);
+                        window_overlap_avx2(&mut buf_r, win);
+                    }
+                    pcm.clear();
+                    push_pcm_stereo(&buf_l, &buf_r, &mut pcm);
+                    std::hint::black_box(pcm[0]);
+                }
+                stereo_v[r] = t3.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+            }
+            let (ms, mv) = (median(mono_s), median(mono_v));
+            let (ss, sv) = (median(stereo_s), median(stereo_v));
+            eprintln!(
+                "XMA2 512-sample frame (median of {ROUNDS}x{ITERS}): mono scalar={ms:.2} us, avx2={mv:.2} us ({:.2}x); stereo scalar={ss:.2} us, avx2={sv:.2} us ({:.2}x)",
+                ms / mv,
+                ss / sv
+            );
+        }
+    }
 }
