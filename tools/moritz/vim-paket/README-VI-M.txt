@@ -1,4 +1,4 @@
-VI-M 11 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 11.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,9 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 11.1 (7.12. nachmittags): Leertaste in den Hinweisen als Zeichen (Linie runter, rueber,
+  hoch) statt "Space" (bin\symbole\space.svg). Alter Stand: bin\larp.exe.vim11.
 
 VI-M 11 (7.12. abends): larp-Neuestes, mehr CPU-Arbeit weg, schaerfer, Steuerung, Symbole.
   - ERSTER START: Die Shader werden am Menue neu gebaut (larp hat den Uebersetzer geaendert),

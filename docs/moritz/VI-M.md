@@ -34,6 +34,7 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-10` | VI-M 10: larp main `018661f50` (v1.2.3), Maus-und-Tastatur-PRs, eigene `controls.ini`; Shader-Vorrat neu |
 | `vim-10.1` | VI-M 10.1: `controls.ini` nach GTA V PC, Esc gibt die Maus frei; kein Neubau |
 | `vim-11` | VI-M 11: larp main `76b227c38`, 12 CPU-/Eingabe-PRs, volle Texturstufe, Stick-Ziehen mit Q+E, SVG-Maussymbole; Shader-Vorrat neu |
+| `vim-11.1` | VI-M 11 + Leertaste als gezeichnetes Zeichen (`mouse::SPACE`, `symbole/space.svg`); PR-Sichtung `PR-SICHTUNG-2026-12-07-abend.md` |
 
 ## VI-M 11 (2026-12-07 abends)
 

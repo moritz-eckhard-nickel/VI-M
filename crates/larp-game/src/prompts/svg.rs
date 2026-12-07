@@ -29,6 +29,7 @@ pub(super) const NAMES: &[(char, &str)] = &[
     (mouse::WHEEL_DOWN, "wheel-down"),
     (mouse::WHEEL, "wheel"),
     (mouse::MOVE, "mouse-move"),
+    (mouse::SPACE, "space"),
 ];
 
 /// Lines a curve or a quarter of an arc is drawn with.
@@ -514,7 +515,13 @@ mod tests {
         let (found, refused) = load(&dir);
         assert!(refused.is_empty(), "{refused:?}");
         assert_eq!(found.len(), NAMES.len());
-        for glyph in found.values() {
+        for (&character, glyph) in &found {
+            if character == mouse::SPACE {
+                // One line, wide and low.
+                assert_eq!(glyph.contours.len(), 1);
+                assert!(glyph.advance_ems > 1.5, "{}", glyph.advance_ems);
+                continue;
+            }
             assert!(glyph.contours.len() >= 2);
             assert!(glyph.advance_ems > 0.3 && glyph.advance_ems < 1.5, "{}", glyph.advance_ems);
         }

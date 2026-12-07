@@ -215,7 +215,8 @@ fn key_label_with(virtual_key: u8, mouse_icons: bool) -> Option<&'static str> {
         0x12 | 0xA4 | 0xA5 => "Alt",
         0x14 => "Caps",
         VK_ESCAPE => "Esc",
-        0x20 => "Space",
+        // VI-M: the space bar's sign, drawn (`mouse::SPACE`), not the word.
+        0x20 => "\u{E109}",
         0x21 => "PgUp",
         0x22 => "PgDn",
         0x23 => "End",
@@ -1138,7 +1139,7 @@ mod tests {
         // The left mouse button: its picture, or its name without pictures.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], true), Some(vec!["\u{E100}"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], false), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y], true), Some(vec!["Space", "5"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y], true), Some(vec!["\u{E109}", "5"]));
         // Not bound (the right stick is the mouse): the mouse moved, once for
         // all four directions; without pictures the gamepad picture stays.
         let look = [PadControl::RightStickUp, PadControl::RightStickLeft, PadControl::RightStickDown, PadControl::RightStickRight];

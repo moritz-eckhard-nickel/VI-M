@@ -57,6 +57,8 @@ PICTURES = {
     "mouse-move": mouse(),
     "mouse-back": mouse() + side(False),
     "mouse-forward": mouse() + side(True),
+    # the space bar: a line down, across and up again
+    "space": ["M4 60 H10 V74 H54 V60 H60 V80 H4 Z"],
 }
 
 here = os.path.dirname(os.path.abspath(__file__))

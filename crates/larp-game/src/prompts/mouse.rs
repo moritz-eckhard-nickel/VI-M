@@ -30,10 +30,14 @@ pub(super) const WHEEL_UP: char = '\u{E105}';
 pub(super) const WHEEL_DOWN: char = '\u{E106}';
 pub(super) const WHEEL: char = '\u{E107}';
 pub(super) const MOVE: char = '\u{E108}';
+/// VI-M: the space bar as the sign keyboards print on it, a line down,
+/// across and up again (like U+2423, which few fonts have). Drawn here like
+/// the mouse pictures, so it fills its cap as they do.
+pub(super) const SPACE: char = '\u{E109}';
 
-/// Whether `character` is one of the mouse pictures.
+/// Whether `character` is one of the mouse pictures (or VI-M's space bar).
 pub(super) fn is_mouse(character: char) -> bool {
-    ('\u{E100}'..='\u{E108}').contains(&character)
+    ('\u{E100}'..='\u{E109}').contains(&character)
 }
 
 /// A point of the drawing, y down, in units of the mouse's height.
@@ -84,6 +88,7 @@ pub(super) fn glyph(character: char) -> Option<Glyph> {
         MOVE => mouse(Pressed::None, Wheel::Small),
         BACK => with_side_buttons(mouse(Pressed::None, Wheel::Small), false),
         FORWARD => with_side_buttons(mouse(Pressed::None, Wheel::Small), true),
+        SPACE => vec![space_bar()],
         _ => return None,
     };
     Some(to_glyph(&filled))
@@ -110,6 +115,26 @@ enum Arrow {
     /// Two smaller ones there, one over the other.
     PalmUpper,
     PalmLower,
+}
+
+/// VI-M: the space sign, one filled line of [`STROKE`] in an open box,
+/// wide and low.
+fn space_bar() -> Piece {
+    const WIDE: f64 = 1.4;
+    const HIGH: f64 = 0.42;
+    Piece {
+        points: vec![
+            [0.0, 0.0],
+            [STROKE, 0.0],
+            [STROKE, HIGH - STROKE],
+            [WIDE - STROKE, HIGH - STROKE],
+            [WIDE - STROKE, 0.0],
+            [WIDE, 0.0],
+            [WIDE, HIGH],
+            [0.0, HIGH],
+        ],
+        filled: true,
+    }
 }
 
 /// A polygon and whether it is filled (else a hole).
