@@ -14145,6 +14145,7 @@ impl Meter {
                 tracing::info!("  the title's Sleep(0) polls parked since the last line (LARP_SPIN0_PARK): {parked}");
             }
             crate::cardzones::report();
+            crate::bgtame::start();
             crate::shadow::memory_line();
             crate::shadow::owned_copy_stats_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

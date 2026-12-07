@@ -1674,6 +1674,14 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
+/// Whether [`HOLD`] was taken and has ended.
+static HOLD_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the hold has ended ([`HOLD_ENDED`]).
+pub(crate) fn hold_over() -> bool {
+    HOLD_ENDED.load(Ordering::Relaxed)
+}
+
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
 /// with the listed pipelines queued. The title's menu shows and its world
@@ -1788,6 +1796,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     super::blobs::precompile_done();
                     HOLD.store(false, Ordering::Relaxed);
+                    HOLD_ENDED.store(true, Ordering::Relaxed);
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
@@ -1822,6 +1831,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
+        HOLD_ENDED.store(true, Ordering::Relaxed);
     }
 }
 
