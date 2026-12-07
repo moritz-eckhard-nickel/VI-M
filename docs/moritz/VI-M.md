@@ -32,6 +32,24 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-8` | VI-M 8: VI-M 7 plus #1691 (neun Rechen-Shader genau für 32er-Wellen); Shader-Vorrat neu |
 | `vim-9` | VI-M 9: weniger CPU-Last (Treiber-Hintergrund-Threads auf einen Kern, Fat-LTO-Bau); Shader unverändert |
 | `vim-10` | VI-M 10: larp main `018661f50` (v1.2.3), Maus-und-Tastatur-PRs, eigene `controls.ini`; Shader-Vorrat neu |
+| `vim-10.1` | VI-M 10.1: `controls.ini` nach GTA V PC, Esc gibt die Maus frei; kein Neubau |
+
+## VI-M 10.1 (2026-12-07)
+
+Moritz nach dem ersten Spiel mit VI-M 10 (12:01 bis 12:41, rund 20 Bilder, 2 Hänger im Spiel; der
+Shader-Neubau dauerte 40 Minuten): Shift sprang statt zu rennen, und er kam mit der Maus nicht mehr
+aus dem Fenster. Er wollte die Steuerung von GTA V am PC, 1:1, soweit dieses Spiel sie hergibt.
+
+- `controls-vorlage.ini` neu: die Standardtasten von GTA V am PC (Liste nach BisectHosting 2024,
+  Samurai Gamers 2017) auf das Default-Pad-Schema des Spiels (A springt, L3 rennt, B duckt, X
+  Nahkampf, Y benutzt/einsteigen). Shift L3, Leertaste A, Strg B, F/E Y, R und Mouse3 X, Q RB, Tab
+  LB, C R3, Feststelltaste L3+R3, V Back, Pfeil hoch Handy, X/Z ohne Ersatz-Schuss/Zielen. Am
+  Steuer E Hupe, H Licht, Q Radio, Leertaste Handbremse. Pilotensitz W/S Schub, A/D Gieren,
+  Ziffernblock 8/5/4/6 Nicken/Rollen, Leertaste Feuer, G Fahrwerk. Nicht abbildbar: G Granate,
+  Alt Figurenwahl, M Interaktionsmenü, Radio vor/zurück. Test `vim_template_has_gta_v_pc_keys`.
+- `mouse.rs`: Esc lässt die Maus los (das Spiel bekommt Esc weiter als Pause), Esc noch mal holt
+  sie zurück, außer auf der Karte; Fokusverlust, Klick und F6 vergessen den Esc-Zustand.
+- Kein Eingriff in `crates/larp-shader`: der Shader-Vorrat bleibt.
 
 ## VI-M 10 (2026-12-07)
 

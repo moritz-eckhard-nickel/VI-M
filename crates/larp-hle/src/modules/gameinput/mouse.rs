@@ -66,6 +66,9 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+/// VI-M: capture was let go by Esc (the title's pause), as in GTA V on PC; Esc
+/// again (outside the map) or a click in the window takes the mouse back.
+static ESC_RELEASED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -2321,6 +2324,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            ESC_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
@@ -2329,6 +2333,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                ESC_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2343,6 +2348,7 @@ pub fn handle_window_message(
             }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                ESC_RELEASED.store(false, Ordering::Relaxed);
                 set_capture(hwnd, true);
                 return true;
             }
@@ -2441,6 +2447,7 @@ pub fn handle_window_message(
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    ESC_RELEASED.store(false, Ordering::Relaxed);
                     let next = !CAPTURED.load(Ordering::Relaxed);
                     set_capture(hwnd, next);
                     return true;
@@ -2450,6 +2457,20 @@ pub fn handle_window_message(
                     let next = crate::vehicle::cycle_auto_center();
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
+                } else if wparam == 0x1B /* VK_ESCAPE */ {
+                    // VI-M: Esc pauses the title (it still gets the key) and frees the
+                    // mouse; Esc again resumes and takes it back, as GTA V does on PC.
+                    // On the map Esc only steps back (the map keeps its own cursor).
+                    if CAPTURED.load(Ordering::Relaxed) {
+                        set_capture(hwnd, false);
+                        ESC_RELEASED.store(true, Ordering::Relaxed);
+                    } else if !crate::mapmouse::is_map_active()
+                        && ESC_RELEASED.swap(false, Ordering::Relaxed)
+                        && super::maps_keys()
+                    {
+                        set_capture(hwnd, true);
+                    }
+                    return false;
                 } else if CAPTURED.load(Ordering::Relaxed) {
                     if wparam == 0xDB /* '[' */ {
                         let next = adjust_sensitivity(1.0 / 1.15);
@@ -3377,6 +3398,56 @@ mod tests {
         assert_eq!(press(b'H'), 0);
     }
 
+    /// VI-M's controls.ini template (tools/moritz/vim-paket): GTA V's PC keys on
+    /// this game's Default pad scheme.
+    #[test]
+    fn vim_template_has_gta_v_pc_keys() {
+        let text = include_str!("../../../../../tools/moritz/vim-paket/controls-vorlage.ini");
+        let entries = parse_ini_text(text);
+        let names = binding_key_names();
+        for (k, v) in &entries {
+            if names.contains(&k.as_str()) && !v.eq_ignore_ascii_case("none") {
+                for part in v.split(',') {
+                    assert!(parse_vk(part.trim()).is_some(), "{k} = {v}: bad key {part}");
+                }
+            }
+        }
+        assert_eq!(infer_profile(&entries), Profile::Custom);
+        let b = build_bindings(&entries);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, Seat::None, false, false);
+        let drive = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, Seat::Driver, false, false);
+        assert_eq!(press(0x10), LEFT_STICK, "Shift runs (L3)");
+        assert_eq!(press(0x20), A, "Space jumps / acts (A)");
+        assert_eq!(press(0x11), B, "Ctrl ducks (B)");
+        assert_eq!(press(b'F'), Y);
+        assert_eq!(press(b'E'), Y, "E is the context action on foot");
+        assert_eq!(press(b'R'), X, "R is light melee");
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, Seat::None, false, false), X);
+        assert_eq!(press(b'Q'), RIGHT_SHOULDER);
+        assert_eq!(press(0x09), LEFT_SHOULDER);
+        assert_eq!(press(b'C'), RIGHT_STICK);
+        assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(press(b'X'), 0, "no shoot fallback key");
+        assert_eq!(press(b'Z'), 0, "no aim fallback key");
+        assert_eq!(press(b'G'), 0, "G only walks");
+        assert_eq!(drive(b'E'), LEFT_STICK, "E is the horn at the wheel");
+        assert_eq!(drive(b'Q'), LEFT, "Q is the radio at the wheel");
+        assert_eq!(drive(b'H'), B, "H is the headlights");
+        assert_eq!(drive(0x20), A, "Space is the handbrake");
+        assert_eq!(drive(b'F'), Y, "F gets out");
+        let f = &b.flight;
+        assert_eq!(f.throttle_up, vec![b'W']);
+        assert_eq!(f.throttle_down, vec![b'S']);
+        assert_eq!(f.yaw_left, vec![b'A']);
+        assert_eq!(f.yaw_right, vec![b'D']);
+        assert_eq!(f.pitch_down, vec![0x68]);
+        assert_eq!(f.pitch_up, vec![0x65]);
+        assert_eq!(f.roll_left, vec![0x64]);
+        assert_eq!(f.roll_right, vec![0x66]);
+        assert_eq!(f.fire, vec![0x20]);
+        assert_eq!(f.gear, vec![b'G']);
+    }
+
     #[test]
     fn walk_stick_keeps_direction_and_shortens() {
         let (x, y) = walk_stick(1.0, 1.0, 0.4);
@@ -4042,5 +4113,24 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+
+        // VI-M: Esc frees the mouse (the title still gets the key), mouse motion
+        // does not take it back, Esc again does; losing focus forgets the Esc.
+        ESC_RELEASED.store(false, Ordering::Relaxed);
+        CAPTURED.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, 0));
+        assert!(!mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        let repeat = 1isize << 30;
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, repeat));
+        assert!(!mouse_captured(), "a held Esc's repeats change nothing");
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, 0));
+        assert!(mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, 0));
+        assert!(!mouse_captured(), "after Alt+Tab, Esc does not grab the mouse");
+        ESC_RELEASED.store(false, Ordering::Relaxed);
     }
 }

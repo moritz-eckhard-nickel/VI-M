@@ -11,6 +11,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **VI-M: `Esc`** pauses the title and frees the mouse, as GTA V does on PC; `Esc` again (outside the map) or a click in the window takes it back. `F6` toggles capture by hand.
 
 ### Default PC Keyboard & Mouse Bindings
 

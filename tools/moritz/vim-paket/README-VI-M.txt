@@ -1,4 +1,4 @@
-VI-M 10 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 10.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,14 +7,25 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
+VI-M 10.1 (7.12.): Steuerung wie GTA V am PC (controls.ini, kein Shader-Neubau).
+  - Zu Fuss: Shift rennen, Leertaste springen/klettern/Aktion, Strg ducken, F einsteigen,
+    E benutzen, R oder mittlere Maus Nahkampf (ohne Waffe auch linke Maus), Q Deckung,
+    Tab Waffenrad, C nach hinten schauen, V Kamera, Feststelltaste Spezialfaehigkeit,
+    Pfeil hoch Handy, Esc/P Pause.
+  - Im Auto: W Gas, S Bremse/Rueckwaerts, A/D lenken, Leertaste Handbremse, E Hupe,
+    H Licht, Q Radio, F aussteigen, Shift/Strg lehnen.
+  - Flugzeug: W/S Schub, A/D seitlich drehen, Ziffernblock 8/5 Nase, 4/6 rollen,
+    Leertaste feuern, G Fahrwerk.
+  - Maus raus: Esc (Pause) gibt die Maus frei, Esc noch mal oder Klick ins Bild holt sie
+    zurueck. Ausserdem: F6 schaltet die Maus um, Alt+Tab geht immer.
+  - Die alte Belegung von VI-M 10 liegt als controls.ini.vim10 daneben.
+
 VI-M 10 (7.12.): larp v1.2.3 und bessere Maus-und-Tastatur-Steuerung.
   - ERSTER START: Die Shader werden am Menue neu gebaut, rund 50 Minuten (wie bei VI-M 8).
     Spiel dabei offen lassen; Schliessen behaelt, was fertig ist.
-  - Steuerung: controls.ini in diesem Ordner. Im Auto jetzt W Gas, S Bremse/Rueckwaerts,
-    A/D lenken, Leertaste Handbremse, G Hupe, H Licht, Q Radio. Die Kamera im Auto bleibt
-    kurz, wo du sie hindrehst. Zu Fuss alles wie bisher, dazu G = langsam gehen und linke
-    Maus = Schlag ohne Waffe. Im Flugzeug W/S/A/D/Q/E. Aendern: F10 > Steuerung oder die
-    Datei mit dem Editor. F5 = im Notfall die Belegung zu Fuss erzwingen.
+  - Steuerung: controls.ini in diesem Ordner (seit 10.1 wie GTA V, siehe oben). Die Kamera
+    im Auto bleibt kurz, wo du sie hindrehst (F8 wechselt). Aendern: F10 > Steuerung oder
+    die Datei mit dem Editor. F5 = im Notfall die Belegung zu Fuss erzwingen.
   - Haengende Maustasten und ein aus dem Fenster rutschender Mauszeiger werden repariert.
   - larp v1.2.3: rund 100 Aenderungen (weniger Arbeit pro Bild, Fehlerbehebungen).
 Wenn VI-M 10 Aerger macht: bin\larp.exe.vim9 ist VI-M 9 (dann wird der Shader-Vorrat aber
