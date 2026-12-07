@@ -9,18 +9,20 @@
 # -DataFrom: another play folder whose data (saves, settings) and cache a NEW play folder starts
 #         with, in place of the larp package's. Only read. For a second play folder (VI-M-Exp).
 # -Label: the name BUILD.txt gives this build.
+# -Exe:   another build of larp.exe in place of target\release\larp.exe (VI-M 9: target\release-fat\larp.exe).
 # The program (target\release\larp.exe) and the compiled replacement shaders (target\shader-replace)
 # come from this repository: build first with tools\moritz\vim-paket\build.ps1.
 param(
     [string]$To = 'E:\gta6\VI-M-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
     [string]$DataFrom = '',
-    [string]$Label = 'VI-M 8',
+    [string]$Label = 'VI-M 9',
+    [string]$Exe = '',
     [switch]$NoCacheCopy
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
-$exe = Join-Path $repo 'target\release\larp.exe'
+$exe = if ($Exe) { $Exe } else { Join-Path $repo 'target\release\larp.exe' }
 $shaders = Join-Path $repo 'target\shader-replace'
 if (-not (Test-Path $exe)) { throw "no $exe : run tools\moritz\vim-paket\build.ps1 first" }
 if (-not (Test-Path $shaders)) { throw "no $shaders : run tools\moritz\vim-paket\build.ps1 first" }

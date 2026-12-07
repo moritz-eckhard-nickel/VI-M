@@ -1,4 +1,4 @@
-VI-M 8 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 9 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,9 +7,19 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
-ACHTUNG, ERSTER START VON VI-M 8: Die Shader werden noch einmal komplett neu gebaut,
-am Menue rund 50 Minuten (oben steht "Kompiliere Pipelines x / 89400"). Einfach stehen
-lassen. Schliessen ist erlaubt: Was gebaut ist, bleibt. Danach sind die Starts kurz.
+VI-M 9 (Nachtarbeit 7.12.): weniger CPU-Last, Shader unveraendert, KEIN Neubau am Menue.
+  - Der NVIDIA-Treiber uebersetzt im Spiel Shader im Hintergrund nach und frass damit
+    fast 2 Kerne. Diese Threads laufen jetzt nach dem Menue nur noch auf einem Kern mit
+    niedrigster Prioritaet. Im Autotest rund 5 % weniger Bildzeit, Bild gleich.
+    Abschalten: in bin\launch.ps1  $env:LARP_D3D_BG = 'free'
+  - Schnellerer Bau des Programms (Fat-LTO), nochmal 3 bis 5 %.
+  - Ganz aus waere die Treiber-Nacharbeit mit $env:LARP_D3D12_BACKGROUND = 'off'
+    (bin\launch.ps1), das geht aber nur mit Windows-Entwicklermodus.
+  - Tipp: Dein RAM laeuft mit 2133 statt 2667 MT/s (XMP im BIOS aus). Einschalten
+    hilft der CPU; ist eine BIOS-Einstellung, deine Entscheidung.
+Wenn VI-M 9 Aerger macht: bin\larp.exe.vim8 ist VI-M 8 (gleiche Shader, kein Neubau).
+
+VI-M 8 hatte beim ersten Start einen Shader-Neubau (erledigt).
 
 VI-M 8 ist VI-M 7 plus larp PR #1691: Neun Rechen-Shader (Schattenmasken, Licht aus
 Sonden, gebuendelte Lichter, Wasser-Kacheln) werden fuer Karten mit 32er-Wellen (deine

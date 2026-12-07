@@ -138,6 +138,13 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 # not of bus speed, so it stays as it was. To try it: put a # in front of the next line.
 $env:LARP_SCRATCH_ON_CARD = '0'
 #
+# --- VI-M 9: what is on without a line here (the value in brackets turns it off) ------------------
+#   the driver's background recompile threads get the lowest priority and one core after the menu
+#                                                                    (LARP_D3D_BG=free)
+#   the game's Sleep(0) polls park after 32 rounds                   (LARP_SPIN0_PARK=0)
+# Turns the driver's background recompiles off entirely; works only with Windows' developer mode on:
+# $env:LARP_D3D12_BACKGROUND = 'off'
+#
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:
 # $env:LARP_PIPELINE_DROP_AFTER_S = '0'

@@ -30,6 +30,49 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-6` | VI-M 6: larp main `56e8ad001` mit dem Shader-Stapel v1.2.0, #432, #1418; Shader-Vorrat neu |
 | `vim-7` | VI-M 7: larp main `c8cbcec70`, 10 weitere PRs; Shader unverändert, kein Neubau |
 | `vim-8` | VI-M 8: VI-M 7 plus #1691 (neun Rechen-Shader genau für 32er-Wellen); Shader-Vorrat neu |
+| `vim-9` | VI-M 9: weniger CPU-Last (Treiber-Hintergrund-Threads auf einen Kern, Fat-LTO-Bau); Shader unverändert |
+
+## VI-M 9 (2026-12-07, Nachtarbeit)
+
+VI-M 8 plus die Nachtarbeit gegen die volle CPU (Zweig `cpu-nacht`). **Die Shader sind unverändert,
+kein Neubau am Menü.** Moritz' Spielstand vorher gesichert in
+`E:\gta6\VI-M-spielstand-sicherung\2026-12-07_00-35-vor-autotest`.
+
+Was die CPU frisst, gemessen mit einem Stichproben-Profiler im Autotest (45 s, die 24 heißesten Threads):
+**40 % der Stichproben liegen im Shader-Compiler des NVIDIA-Treibers (`nvgpucomp64.dll`)**, auf Threads
+namens „D3D Background Thread 0 … 5". Der Treiber übersetzt im Spiel Pipelines im Hintergrund noch einmal
+besser. Das kostete 1,75 Kerne, auf einem Prozessor, den das Spiel ohnehin ganz füllt (und wegen der
+geteilten SMT-Kerne bremst es die Spiel-Threads daneben zusätzlich).
+
+- **Neu, an ohne Schalter: Treiber-Hintergrund-Threads gezügelt** (`crates/larp-gpu/src/bgtame.rs`).
+  Sobald das Menü durch ist (Ende des Pipeline-Halts), bekommen diese Threads die niedrigste Priorität
+  und nur noch die letzten zwei logischen CPUs (ein Kern samt SMT-Zwilling). Die Arbeit läuft weiter,
+  nur langsamer. Gemessen: Treiber-Threads 1,75 → 0,93 Kerne, das frei gewordene Stück geht an das Spiel.
+  Bildzeit bei gleicher Szenenlast (8000 Draws): **frei 61,2 ms** (6 Läufe: 58,7 bis 64,2), **gezügelt
+  57,9 ms** (3 Läufe: 57,1 bis 58,7), also rund 5 % schneller und gleichmäßiger. Bild unverändert
+  (Screenshots alle 5 s). `LARP_D3D_BG=free` stellt es ab, `=idle` nimmt Leerlauf-Priorität (nicht
+  besser gemessen), `LARP_D3D_BG_CPUS=N` gibt ihnen N CPUs.
+- **Fat-LTO-Bau** (Profil `release-fat`, ein Codegen-Teil, wie larp PR #1657 vorschlägt): 3 bis 5 %
+  weniger Bildzeit bei gleicher Last. Der Spielordner bekommt diesen Bau.
+- `LARP_D3D12_BACKGROUND=off`: schaltet die Hintergrundarbeit des Treibers ganz ab
+  (`SetBackgroundProcessingMode`). **Geht nur, wenn Windows im Entwicklermodus ist** (sonst
+  `DXGI_ERROR_SDK_COMPONENT_MISSING` im Log); das ist Moritz' Entscheidung.
+- Spin-Park aus #1657 (die `Sleep(0)`-Schleifen des Spiels parken nach 32 Runden): eingebaut, greift
+  bei diesem Spiel aber praktisch nie (Zähler im Log). `LARP_SPIN0_PARK=0` stellt es ab.
+
+Geprüft und kein Hebel: die `monitorx`/`mwaitx`-Stellen des Spiels (je ein kurzes Warten, danach
+wartet das System; schon zu `pause` umgeschrieben), Kernzuteilung (`LARP_CORES`, alle Kerne gleich),
+das heißeste Stück in larp selbst (Kopieren von Spielspeicher, 2 %, schon ein einzelnes `rep movsb`).
+Die Ton-Threads des Spiels sind schon in Windows' Klasse für Ton-Threads (drei erkannt). Das Knacksen
+hängt an der Gesamtlast.
+
+**Hinweis aus dem Log:** Der Arbeitsspeicher läuft mit 2133 MT/s statt der möglichen 2667 MT/s (XMP im
+BIOS aus). Bei einem CPU-begrenzten Spiel ist das ein echter Hebel, aber eine BIOS-Einstellung: seine
+Entscheidung.
+
+Gemessen mit `scratchpad\scripts\queue.ps1` (Autotest ab dem Spielstand, 5 min, Screenshot alle 5 s,
+Thread-CPU ab Sekunde 230 für 60 s). Ein Fehler im Autotest-Skript ist dabei behoben: Ein Lauf ohne
+Schalter hatte die Schalter des vorigen Laufs geerbt.
 
 ## VI-M 8 (2026-12-07)
 
@@ -491,6 +534,8 @@ Aus, weil sie Nebenwirkungen haben können. In `bin\launch.ps1` des Spielordners
 | `LARP_PSO_TITLE_JOBS=1` | Neue Pipelines im Spiel baut der Job des Spiels, nicht das Zeichnen | hängt an Adressen dieses Spiel-Builds, warnt im Log wenn sie nicht passen |
 | `LARP_QUAD_PREWARM=1` | Einblend-Varianten aller Pipelines im Menü | längerer Start, mehr Speicher |
 | `LARP_KEEP_USED_MAX=8192` | mehr behaltene Pipelines | etwa 120 MB RAM pro tausend |
+| `LARP_D3D12_BACKGROUND=off` | Treiber übersetzt im Spiel nicht nach (VI-M 9) | braucht Windows-Entwicklermodus |
+| `LARP_D3D_BG=free` | Treiber-Hintergrund-Threads nicht zügeln (Zustand bis VI-M 8) | langsamer |
 
 ## Übernommene larp-PRs
 
