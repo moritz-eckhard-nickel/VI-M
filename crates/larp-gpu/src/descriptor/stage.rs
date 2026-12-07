@@ -529,9 +529,16 @@ struct Order {
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
+    /// Reused storage for entries made ready by the next retirement.
+    ready: Vec<Ended>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order {
+    serial: 0,
+    live: BTreeSet::new(),
+    ended: VecDeque::new(),
+    ready: Vec::new(),
+});
 
 /// Current monotonic command-list serial (`Order::serial`).
 pub(super) fn order_serial() -> u64 {
@@ -550,13 +557,23 @@ impl Order {
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.ready);
+        debug_assert!(ready.is_empty());
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
                 ready.push(ended);
             }
         }
         ready
+    }
+
+    /// Keeps the capacity of a small retirement batch for the next one.
+    /// The entries must already have been dropped outside ORDER's lock.
+    fn recycle_ready(&mut self, ready: Vec<Ended>) {
+        debug_assert!(ready.is_empty());
+        if ready.capacity() > self.ready.capacity() {
+            self.ready = ready;
+        }
     }
 }
 
@@ -639,11 +656,14 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
-fn let_go(ready: Vec<Ended>) {
+fn let_go(mut ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
         crate::host::reap_now(0, ready);
     } else {
-        drop(ready);
+        // Drop resources before taking ORDER again: their destructors may
+        // retire other staged objects.
+        ready.clear();
+        ORDER.lock().unwrap_or_else(|e| e.into_inner()).recycle_ready(ready);
     }
 }
 
@@ -2951,5 +2971,28 @@ mod tests {
             dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
             dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
         );
+    }
+}
+
+#[cfg(test)]
+mod ready_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn retirement_buffer_capacity_is_reused() {
+        let mut order = Order {
+            serial: 0,
+            live: BTreeSet::new(),
+            ended: VecDeque::new(),
+            ready: Vec::with_capacity(32),
+        };
+
+        let first = order.ready();
+        let capacity = first.capacity();
+        assert!(capacity >= 32);
+        order.recycle_ready(first);
+
+        let second = order.ready();
+        assert!(second.capacity() >= capacity);
     }
 }
