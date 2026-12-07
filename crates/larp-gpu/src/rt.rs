@@ -1099,11 +1099,11 @@ struct LiveGpu {
 /// Memory lifetime bound: `upload_live_tables` only runs in [`live`] when a top-level build
 /// observes a newer [`BOTTOMS`] generation (not on every individual BLAS insertion). Even with
 /// 2,000 live bottom levels (~40 KiB per snapshot), a single 2 MiB slab holds ~51 rebuilds
-/// (~15+ frames at 1–3 TLAS rebuilds/frame). Once `LIVE` advances to a newer generation, the
-/// old `Arc<Live>` is dropped immediately and only in-flight command lists retain an
-/// `Arc<LiveSlab>` via `l.keep`, releasing it as soon as their flight lands — so at most the
-/// active slab plus any slab referenced by in-flight frames (typically <= 2 slabs / 4 MiB)
-/// stay resident at once.
+/// (~15+ frames at 1–3 TLAS rebuilds/frame). Recorded command lists hold the underlying
+/// `ID3D12Resource` via `l.keep(res)`, and once the cursor and last [`Live`] referencing a slab
+/// drop, `LiveSlab::drop` calls `host::retire` so the resource is released as soon as running
+/// submissions finish — keeping resident slab memory bounded to the active slab plus any slab
+/// retired by in-flight frames (typically <= 2 slabs / 4 MiB).
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
     let existing = {
@@ -3136,12 +3136,6 @@ fn all_distinct_by<T>(items: &[T], key: impl Fn(&T) -> u64) -> bool {
     }
 }
 
-/// Whether all destination addresses in `dests` are pairwise distinct.
-#[cfg(test)]
-fn all_distinct_u64(dests: &[u64]) -> bool {
-    all_distinct_by(dests, |&d| d)
-}
-
 /// Snapshot of an existing `MAP` entry cloned under `map_read()` so placement
 /// (`Lease::take`) runs strictly outside `MAP`.
 type MappedSnap = (bool, bool, u64, ID3D12Resource, u64, Option<Arc<Lease>>);
@@ -3163,6 +3157,13 @@ enum BatchSlot {
     Prepped(JobPrep),
 }
 
+/// Whether `job` must be dropped early (missing top-level instance array or
+/// host instance table) before consulting `MAP` or placing a destination.
+#[inline]
+fn drops_early(job: &Job, has_instances: bool) -> bool {
+    job.top && job.count > 0 && (job.array.is_none() || !has_instances)
+}
+
 /// Resolves effective build flags, returning `(flags, downgraded)` when an
 /// `ALLOW_UPDATE`/`PERFORM_UPDATE` (`0x20`) request has no matching updatable
 /// mapped structure and must fall back to a full build.
@@ -3180,12 +3181,10 @@ fn resolve_job_flags(job_top: bool, flags: u32, mapped_top_updatable: Option<(bo
 /// Shared by both the single-job and batched-`MAP` paths; caller MUST NOT hold
 /// `MAP`.
 fn prep_job(job: &Job, has_instances: bool, mapped: Option<MappedSnap>) -> JobPrep {
-    if job.top && job.count > 0 && job.array.is_none() {
-        // No room for its instance array (counted).
-        return JobPrep::Drop;
-    }
-    if job.top && job.count > 0 && !has_instances {
-        Refusal::NoCopy.count();
+    if drops_early(job, has_instances) {
+        if job.array.is_some() {
+            Refusal::NoCopy.count();
+        }
         return JobPrep::Drop;
     }
     let (flags, downgraded) = resolve_job_flags(job.top, job.flags, mapped.as_ref().map(|s| (s.0, s.1)));
@@ -3458,8 +3457,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             } else {
                 // Skip `map_read()` when the job will drop early or when neither an update check
                 // nor a slab lookup needs it.
-                let early_drop = job.top && job.count > 0 && (job.array.is_none() || instances.is_none());
-                let mapped = if early_drop || (job.block.is_some() && job.flags & 0x20 == 0) {
+                let mapped = if drops_early(job, instances.is_some()) || (job.block.is_some() && job.flags & 0x20 == 0) {
                     None
                 } else {
                     map_read()
@@ -5383,8 +5381,7 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod live_parts_tests {
     use super::{
-        all_distinct_by, all_distinct_u64, live_parts, live_table_layout, needs_pool_barrier, next_table,
-        resolve_job_flags,
+        all_distinct_by, live_parts, live_table_layout, needs_pool_barrier, next_table, resolve_job_flags,
     };
 
     #[test]
@@ -5539,16 +5536,16 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn all_distinct_u64_covers_small_and_large_batches() {
-        assert!(all_distinct_u64(&[]));
-        assert!(all_distinct_u64(&[42]));
-        assert!(all_distinct_u64(&[1, 2, 3, 4]));
-        assert!(!all_distinct_u64(&[1, 2, 3, 2]));
+    fn all_distinct_by_covers_small_and_large_batches() {
+        assert!(all_distinct_by(&[] as &[u64], |&d| d));
+        assert!(all_distinct_by(&[42u64], |&d| d));
+        assert!(all_distinct_by(&[1u64, 2, 3, 4], |&d| d));
+        assert!(!all_distinct_by(&[1u64, 2, 3, 2], |&d| d));
         let big_unique: Vec<u64> = (0..64).collect();
-        assert!(all_distinct_u64(&big_unique));
+        assert!(all_distinct_by(&big_unique, |&d| d));
         let mut big_dup = big_unique;
         big_dup[63] = 7;
-        assert!(!all_distinct_u64(&big_dup));
+        assert!(!all_distinct_by(&big_dup, |&d| d));
     }
 
     #[test]
@@ -5573,162 +5570,5 @@ mod live_parts_tests {
         assert_eq!(resolve_job_flags(false, 0x25, None), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((true, true))), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((false, false))), (0x05, true));
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_batch_prep_layout_and_map_locks() {
-        use std::collections::BTreeMap;
-        use std::sync::RwLock;
-        use std::time::Instant;
-
-        #[derive(Clone, Copy)]
-        struct Entry {
-            top: bool,
-            updatable: bool,
-            size: u64,
-            gpu: u64,
-        }
-        #[derive(Clone, Copy)]
-        struct SimJob {
-            dest: u64,
-            top: bool,
-            flags: u32,
-            size: u64,
-        }
-        enum SimPrep {
-            Drop,
-            Ready { flags: u32, gpu: u64 },
-        }
-        enum SimSlot {
-            Mapped(Option<Entry>),
-            Prepped(SimPrep),
-        }
-
-        let map: RwLock<BTreeMap<u64, Entry>> = RwLock::new(
-            (0..256u64)
-                .map(|i| (0x1_0000 + i * 0x1000, Entry { top: false, updatable: true, size: 4096, gpu: 0x9_0000 + i * 0x1000 }))
-                .collect(),
-        );
-
-        for &n in &[1usize, 8, 32, 128] {
-            let jobs: Vec<SimJob> = (0..n)
-                .map(|i| SimJob { dest: 0x1_0000 + (i as u64) * 0x1000, top: false, flags: 0x21, size: 4096 })
-                .collect();
-            let iters = (400_000 / n).max(4_000);
-
-            // Baseline 1: original per-job lock (2N RwLock ops, 0 batch vecs).
-            let t0 = Instant::now();
-            let mut acc0 = 0u64;
-            for _ in 0..iters {
-                for job in &jobs {
-                    let mapped = map.read().unwrap().get(&job.dest).copied();
-                    let (flags, _) = resolve_job_flags(job.top, job.flags, mapped.map(|e| (e.top, e.updatable)));
-                    let mut m = map.write().unwrap();
-                    m.insert(job.dest, Entry { top: job.top, updatable: true, size: job.size, gpu: job.dest });
-                    acc0 = acc0.wrapping_add(u64::from(flags));
-                }
-            }
-            let per_job_dt = t0.elapsed();
-
-            // Baseline 2: previous 5-Vec batch layout (dests + mapped_all + 3 parallel Vecs).
-            let t1 = Instant::now();
-            let mut acc1 = 0u64;
-            for _ in 0..iters {
-                let dests: Vec<u64> = jobs.iter().map(|j| j.dest).collect();
-                let batch_map = jobs.len() > 1 && all_distinct_u64(&dests);
-                let mut batch_gpu = Vec::new();
-                let mut batch_flags = Vec::new();
-                let mut batch_drop = Vec::new();
-                if batch_map {
-                    let mapped_all: Vec<Option<Entry>> = {
-                        let m = map.read().unwrap();
-                        jobs.iter().map(|j| m.get(&j.dest).copied()).collect()
-                    };
-                    batch_gpu.reserve(jobs.len());
-                    batch_flags.reserve(jobs.len());
-                    batch_drop.reserve(jobs.len());
-                    for (job, mapped) in jobs.iter().zip(mapped_all) {
-                        let (flags, _) = resolve_job_flags(job.top, job.flags, mapped.map(|e| (e.top, e.updatable)));
-                        batch_gpu.push(mapped.filter(|e| e.size >= job.size).map_or(job.dest, |e| e.gpu));
-                        batch_flags.push(flags);
-                        batch_drop.push(false);
-                    }
-                    let mut m = map.write().unwrap();
-                    for (k, job) in jobs.iter().enumerate() {
-                        if !batch_drop[k] {
-                            m.insert(job.dest, Entry { top: job.top, updatable: true, size: job.size, gpu: batch_gpu[k] });
-                            acc1 = acc1.wrapping_add(u64::from(batch_flags[k]));
-                        }
-                    }
-                } else {
-                    for job in &jobs {
-                        let mapped = map.read().unwrap().get(&job.dest).copied();
-                        let (flags, _) = resolve_job_flags(job.top, job.flags, mapped.map(|e| (e.top, e.updatable)));
-                        let mut m = map.write().unwrap();
-                        m.insert(job.dest, Entry { top: job.top, updatable: true, size: job.size, gpu: job.dest });
-                        acc1 = acc1.wrapping_add(u64::from(flags));
-                    }
-                }
-            }
-            let five_vec_dt = t1.elapsed();
-
-            // New: single Vec<BatchSlot> reused in place, zero dests alloc for <= 32, zero allocs for N=1.
-            let t2 = Instant::now();
-            let mut acc2 = 0u64;
-            for _ in 0..iters {
-                let batch_map = jobs.len() > 1 && all_distinct_by(&jobs, |j| j.dest);
-                let mut batch_slots: Vec<SimSlot> = Vec::new();
-                if batch_map {
-                    batch_slots.reserve_exact(jobs.len());
-                    {
-                        let m = map.read().unwrap();
-                        for job in &jobs {
-                            batch_slots.push(SimSlot::Mapped(m.get(&job.dest).copied()));
-                        }
-                    }
-                    for (job, slot) in jobs.iter().zip(&mut batch_slots) {
-                        let mapped = match std::mem::replace(slot, SimSlot::Prepped(SimPrep::Drop)) {
-                            SimSlot::Mapped(e) => e,
-                            SimSlot::Prepped(_) => None,
-                        };
-                        let (flags, _) = resolve_job_flags(job.top, job.flags, mapped.map(|e| (e.top, e.updatable)));
-                        *slot = SimSlot::Prepped(SimPrep::Ready {
-                            flags,
-                            gpu: mapped.filter(|e| e.size >= job.size).map_or(job.dest, |e| e.gpu),
-                        });
-                    }
-                    let mut m = map.write().unwrap();
-                    for (job, slot) in jobs.iter().zip(batch_slots) {
-                        if let SimSlot::Prepped(SimPrep::Ready { flags, gpu }) = slot {
-                            m.insert(job.dest, Entry { top: job.top, updatable: true, size: job.size, gpu });
-                            acc2 = acc2.wrapping_add(u64::from(flags));
-                        }
-                    }
-                } else {
-                    for job in &jobs {
-                        let mapped = map.read().unwrap().get(&job.dest).copied();
-                        let (flags, _) = resolve_job_flags(job.top, job.flags, mapped.map(|e| (e.top, e.updatable)));
-                        let mut m = map.write().unwrap();
-                        m.insert(job.dest, Entry { top: job.top, updatable: true, size: job.size, gpu: job.dest });
-                        acc2 = acc2.wrapping_add(u64::from(flags));
-                    }
-                }
-            }
-            let one_vec_dt = t2.elapsed();
-            assert_eq!(acc0, acc1);
-            assert_eq!(acc0, acc2);
-
-            let old_allocs = if n == 1 { 1 } else if n <= 32 { 5 } else { 6 };
-            let new_allocs = if n == 1 { 0 } else if n <= 32 { 1 } else { 2 };
-            eprintln!(
-                "batch N={n:3} ({iters} iters): per-job={:.2} ms | 5-Vec({old_allocs} allocs)={:.2} ms | 1-Vec({new_allocs} allocs)={:.2} ms (vs per-job {:.2}x, vs 5-Vec {:.2}x)",
-                per_job_dt.as_secs_f64() * 1e3,
-                five_vec_dt.as_secs_f64() * 1e3,
-                one_vec_dt.as_secs_f64() * 1e3,
-                per_job_dt.as_secs_f64() / one_vec_dt.as_secs_f64(),
-                five_vec_dt.as_secs_f64() / one_vec_dt.as_secs_f64(),
-            );
-        }
     }
 }
