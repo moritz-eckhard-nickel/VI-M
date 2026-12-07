@@ -1,0 +1,7 @@
+Lies zuerst komplett E:\gta6\VI-M\docs\moritz\HANDOFF-2026-12-07.md und danach dein Gedächtnis
+(C:\Users\wcpbr\.claude\projects\E--gta6\memory\MEMORY.md mit den verlinkten Dateien).
+Arbeite dann die offenen Aufgaben aus Abschnitt 7 der Reihe nach ab, angefangen mit VI-M 12.2
+(beim Auto-Knacken die Symbole von Q und E zeigen statt Maus und D). Frag mich nichts, mach es
+einfach, wenn das Spiel zu ist und kein Bau läuft; volle Pipeline (Tests, Clippy, Bau, Doku, Paket,
+lokaler Commit + Tag, echter Spielstart). Nie pushen, VI-M-4-Stable nie anfassen. Antworte auf Deutsch,
+einfach und kurz.
