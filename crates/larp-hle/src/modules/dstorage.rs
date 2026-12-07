@@ -744,8 +744,8 @@ enum Room {
     /// The queue is full: the command comes back for the slow path.
     Full(Command),
     /// The queue was closed: the command is dropped (a status releases its
-    /// array, a read its file).
-    Closed,
+    /// array, a read its file; a mip read lands failed, [`drop_unrun`]).
+    Closed(Command),
 }
 
 /// Pushes `command` if the queue has room, without the scheduler's lock: the
@@ -754,7 +754,7 @@ enum Room {
 fn try_enqueue(shared: &Unsubmitted, command: Command) -> Room {
     let mut commands = shared.lock();
     if shared.closed.load(Ordering::Acquire) {
-        return Room::Closed;
+        return Room::Closed(command);
     }
     // One slot stays free, as the console's count of empty slots says.
     if shared.in_flight.load(Ordering::Relaxed) + commands.len() + 1 >= shared.room() {
@@ -1167,15 +1167,18 @@ impl Lanes {
     /// Returns the queue's commands, to be dropped after the scheduler's
     /// lock is let go: dropping them takes the commands lock, which must
     /// never be taken here (the lock order on [`Unsubmitted`]).
-    fn closed(&mut self, id: u64) -> Option<Arc<Unsubmitted>> {
+    fn closed(&mut self, id: u64, dropped: &mut Vec<Destination>) -> Option<Arc<Unsubmitted>> {
         let lane = self.lanes.get_mut(&id)?;
         lane.closed = true;
         // Nothing more is enqueued from here on.
         lane.unsubmitted.closed.store(true, Ordering::Release);
         let cleared = lane.reads.len();
         let mut ranges = ranges(&self.destinations);
-        for (_, r, _, _) in lane.reads.drain(..) {
+        for (_, r, _, into) in lane.reads.drain(..) {
             ranges.remove(r.address_destination());
+            if let Some(into) = into {
+                dropped.push(into);
+            }
         }
         drop(ranges);
         lane.statuses.clear(); // releases their arrays (atomic counts, no lock)
@@ -1237,6 +1240,15 @@ fn staging_bytes(request: &Request) -> u64 {
         + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
+/// Notifies `larp_gpu::mips` that an unrun read's transient mip buffer failed
+/// so its buffer and open mip-change counter are released. Must be called
+/// without holding the scheduler lock.
+fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        larp_gpu::mips::landed(into, false);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 ///
@@ -1247,8 +1259,9 @@ fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let mut dropped = Vec::new();
     let mut lanes = scheduler.lock();
-    let Some(shared) = lanes.closed(id) else {
+    let Some(shared) = lanes.closed(id, &mut dropped) else {
         return;
     };
     drop(lanes);
@@ -1259,13 +1272,15 @@ fn close_lane(id: u64) {
     let commands = take_commands(&shared);
     {
         let mut ranges = ranges(&scheduler.destinations);
-        for command in &commands {
-            if let Command::Read(r, _) = command {
+        for command in commands {
+            if let Command::Read(r, into) = command {
                 ranges.remove(r.address_destination());
+                if let Some(into) = into {
+                    dropped.push(into);
+                }
             }
         }
     }
-    drop(commands);
     let mut lanes = scheduler.lock();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes.finished_waiters += 1;
@@ -1281,6 +1296,12 @@ fn close_lane(id: u64) {
     // lock: each waiter counts itself while holding it).
     if lanes.finished_waiters > 0 {
         scheduler.finished.notify_all();
+    }
+    drop(lanes);
+    // Unrun mip reads land failed, so their buffers and counters are let go
+    // (larp #2231), with no lock held.
+    for into in dropped {
+        larp_gpu::mips::landed(into, false);
     }
 }
 
@@ -1441,6 +1462,7 @@ fn queue(this: QueueRef, command: Command) {
     // for the workers). Indexing before the push is what keeps a submit that
     // drains in between honest: it can only unindex a range that is there.
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     if let Some(dest) = dest {
@@ -1448,7 +1470,10 @@ fn queue(this: QueueRef, command: Command) {
     }
     let enqueued = match try_enqueue(shared, command) {
         Room::Open => true,
-        Room::Closed => false, // dropped (a status releases its array)
+        Room::Closed(command) => {
+            drop_unrun(command); // dropped (a status releases its array)
+            false
+        }
         Room::Full(command) => wait_for_room(scheduler, id, shared, command).is_some(),
     };
     if !enqueued {
@@ -1477,7 +1502,9 @@ fn wait_for_room(
         let drain = {
             let mut lanes = scheduler.lock();
             let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-                return None; // closed: dropped (a status releases its array)
+                drop(lanes);
+                drop_unrun(command);
+                return None; // closed: dropped (a status releases its array; mip reads land failed)
             };
             // Read without the commands lock: `queued` is the list's length
             // and `in_flight` its submitted entries.
@@ -1522,7 +1549,10 @@ fn wait_for_room(
         // Room, as of the check above: the fast path first.
         match try_enqueue(shared, command) {
             Room::Open => return Some(()),
-            Room::Closed => return None,
+            Room::Closed(command) => {
+                drop_unrun(command);
+                return None;
+            }
             Room::Full(returned) => command = returned,
         }
     }
@@ -2468,7 +2498,7 @@ mod queue_tests {
         read(&mut lanes, 0, 0, 16);
         submitted(&mut lanes, 0);
         assert_eq!(lanes.pending, 2);
-        let shared = lanes.closed(0).expect("a lane");
+        let shared = lanes.closed(0, &mut Vec::new()).expect("a lane");
         assert_eq!(lanes.pending, 1, "-cleared reads on close");
         assert!(
             shared.closed.load(Ordering::Acquire),

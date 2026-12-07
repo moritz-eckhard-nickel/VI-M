@@ -453,7 +453,7 @@ fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         file.read_exact(&mut last)?;
-        if last != [b'\n'] {
+        if last != *b"\n" {
             batch.push('\n');
         }
     }

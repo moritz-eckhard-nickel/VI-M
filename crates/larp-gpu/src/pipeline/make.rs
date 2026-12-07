@@ -1545,10 +1545,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
-    // that the hold and the load make both. Without it, on a start with no
-    // list of variants (a new install) each variant's first draw compiled
-    // it from nothing on the draw thread. `shared` and the queue hand back
-    // the one already queued or made, so a variant is never queued twice.
+    // that the hold and the load make both, and keep it (`keeps_quad_variant`,
+    // under the commit guard). Without it, on a start with no list of
+    // variants (a new install) each variant's first draw finds none: drawn
+    // whole with its base pipeline until the workers have made it
+    // (`BudgetedWait::SkipQuadVariant`, the dithered fade-in flickering), or
+    // made on the draw thread with `LARP_QUAD_VARIANT_WAIT=1`. `shared` and
+    // the queue hand back the one already queued or made, so a variant is
+    // never queued twice.
     if quad_prewarm()
         && !PHASES_DONE.load(Ordering::Relaxed)
         && let Some(g) = p.graphics.as_deref()
@@ -1683,9 +1687,13 @@ fn listed() {
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
-            // an earlier run's draw asked a variant of: an unseen variant is
-            // compiled on the draw thread at its first fade-in draw, 0.3-1.8 s
-            // each (83 of one run's 93 in-play compiles). Guessing is why it
+            // an earlier run's draw asked a variant of. An unseen variant is
+            // not ready at its first fade-in draw: since v1.2.1 that draw is
+            // drawn whole with the base pipeline until the workers have made
+            // it (by default), or waits for it to be compiled on the draw
+            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
+            // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
+            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
             // is opt-in: #109 narrowed the startup prewarm to the variants
             // used before, as guessed ones caused real creations on warm
             // starts. `takes_quad_mask` keeps the guess to pipelines that can
@@ -1719,7 +1727,9 @@ fn listed() {
 /// (`GraphicsState::takes_quad_mask`), not only those a draw asked for in an
 /// earlier run. Opt-in: upstream's #109 narrowed the startup prewarm to
 /// previously used variants because guessing caused real creations on warm
-/// starts.
+/// starts. Since v1.2.1 every quad mask variant made is kept resident while
+/// the commit headroom holds (`keeps_quad_variant`), so the guessed ones cost
+/// memory too; the drawn-pipeline commit guard pauses that.
 fn quad_prewarm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2011,6 +2021,12 @@ fn progress() {
                         quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    if quad_prewarm() {
+                        tracing::info!(
+                            quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
+                            "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
+                        );
+                    }
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
