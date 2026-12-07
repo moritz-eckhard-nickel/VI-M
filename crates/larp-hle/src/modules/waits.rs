@@ -3,8 +3,8 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
-//! The optional `LARP_WAIT_SPIN_US` setting also lets title single-object waits poll briefly
-//! before blocking. It is off by default; see the FAQ before enabling it.
+//! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
+//! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -244,7 +244,9 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
+    };
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {
@@ -359,6 +361,38 @@ mod tests {
         );
         // SAFETY: close the handle created above.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    #[test]
+    fn abandoned_mutex_result_is_returned_and_ownership_is_granted_once() {
+        // SAFETY: create and close a mutex owned by this test.
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, std::ptr::null()) };
+        assert!(!mutex.is_null());
+
+        let mutex_handle = mutex as usize;
+        let owner = std::thread::spawn(move || {
+            // SAFETY: the parent keeps the mutex handle open until this thread joins.
+            assert_eq!(
+                unsafe { host_wait_for_single_object(mutex_handle as HANDLE, u32::MAX) },
+                WAIT_OBJECT_0
+            );
+            // Exiting while owning the mutex deliberately makes it abandoned.
+        });
+        owner.join().expect("mutex owner thread");
+
+        let mut calls = Vec::new();
+        let result = wait_ex_with_spin(1_000, 50, 0, |timeout, alertable| {
+            calls.push(timeout);
+            // SAFETY: the mutex remains valid and is not owned by another thread.
+            unsafe { host_wait_for_single_object_ex(mutex, timeout, alertable) }
+        });
+
+        assert_eq!(result, 0x80); // WAIT_ABANDONED_0
+        assert_eq!(calls, [0]);
+        // SAFETY: WAIT_ABANDONED granted ownership to this thread.
+        assert_ne!(unsafe { ReleaseMutex(mutex) }, 0);
+        // SAFETY: close the mutex created above.
+        assert_ne!(unsafe { CloseHandle(mutex) }, 0);
     }
 
     #[test]

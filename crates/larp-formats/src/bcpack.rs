@@ -17,6 +17,7 @@
 //! straight into the caller's destination while the 256-entry history is
 //! kept across strips, and each block is rebuilt with SWAR helpers.
 
+
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

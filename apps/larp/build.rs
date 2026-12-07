@@ -15,7 +15,9 @@
 //! default, stated); validation on, which also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
-//! `-Qstrip_debug` drops unused debug info.
+//! `-Qstrip_debug` defensively ensures no debug container section is emitted
+//! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
+//! outputs byte-for-byte identical).
 //!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault

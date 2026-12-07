@@ -267,7 +267,7 @@ impl Object {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct HeapBounds {
     count: usize,
     min: usize,
@@ -287,6 +287,8 @@ impl HeapBounds {
 struct ObjectsTable {
     map: BTreeMap<usize, Arc<Object>>,
     heaps: [HeapBounds; 2],
+    #[cfg(test)]
+    boundary_rescans: usize,
 }
 
 impl ObjectsTable {
@@ -294,16 +296,65 @@ impl ObjectsTable {
         Self {
             map: BTreeMap::new(),
             heaps: [HeapBounds::EMPTY; 2],
+            #[cfg(test)]
+            boundary_rescans: 0,
         }
     }
 
-    fn recompute_bounds(&mut self) {
-        self.heaps = [HeapBounds::EMPTY; 2];
-        for o in self.map.values() {
-            let h = &mut self.heaps[o.heap as usize];
-            h.count += 1;
-            h.min = h.min.min(o.start);
-            h.max = h.max.max(o.start.saturating_add(o.len));
+    /// Updates per-heap bounds incrementally after removing `removed` from
+    /// `self.map`. Only rescans a heap's `min` or `max` when an extreme
+    /// boundary object of that heap was actually removed (at most 2/N of
+    /// removals).
+    fn note_removed(&mut self, removed: &[Arc<Object>]) {
+        let mut need_min = [false; 2];
+        let mut need_max = [false; 2];
+        for gone in removed {
+            let hi = gone.heap as usize;
+            let h = &mut self.heaps[hi];
+            h.count -= 1;
+            if h.count == 0 {
+                *h = HeapBounds::EMPTY;
+                need_min[hi] = false;
+                need_max[hi] = false;
+            } else {
+                if gone.start == h.min {
+                    need_min[hi] = true;
+                }
+                if gone.start.saturating_add(gone.len) == h.max {
+                    need_max[hi] = true;
+                }
+            }
+        }
+        // Objects do not overlap, so starts and ends are monotonically
+        // non-decreasing in `BTreeMap` key order.
+        for heap in [Heap::WcHeap, Heap::Coherent] {
+            let hi = heap as usize;
+            if self.heaps[hi].count == 0 {
+                continue;
+            }
+            if need_min[hi] {
+                #[cfg(test)]
+                {
+                    self.boundary_rescans += 1;
+                }
+                self.heaps[hi].min = self
+                    .map
+                    .values()
+                    .find(|o| o.heap == heap)
+                    .map_or(usize::MAX, |o| o.start);
+            }
+            if need_max[hi] {
+                #[cfg(test)]
+                {
+                    self.boundary_rescans += 1;
+                }
+                self.heaps[hi].max = self
+                    .map
+                    .values()
+                    .rev()
+                    .find(|o| o.heap == heap)
+                    .map_or(0, |o| o.start.saturating_add(o.len));
+            }
         }
     }
 
@@ -314,23 +365,27 @@ impl ObjectsTable {
             .map(|o| o.start)
             .collect();
         let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        if !stale.is_empty() {
+            self.note_removed(&stale);
+        }
         let prev = self.map.insert(object.start, object.clone());
-        let changed = if !stale.is_empty() {
-            self.recompute_bounds();
-            true
-        } else if let Some(prev) = prev {
-            if Arc::ptr_eq(&prev, object) {
-                false
-            } else {
-                self.recompute_bounds();
+        let changed = match prev {
+            Some(prev) if Arc::ptr_eq(&prev, object) => !stale.is_empty(),
+            Some(prev) => {
+                self.note_removed(std::slice::from_ref(&prev));
+                let h = &mut self.heaps[object.heap as usize];
+                h.count += 1;
+                h.min = h.min.min(object.start);
+                h.max = h.max.max(end);
                 true
             }
-        } else {
-            let h = &mut self.heaps[object.heap as usize];
-            h.count += 1;
-            h.min = h.min.min(object.start);
-            h.max = h.max.max(end);
-            true
+            None => {
+                let h = &mut self.heaps[object.heap as usize];
+                h.count += 1;
+                h.min = h.min.min(object.start);
+                h.max = h.max.max(end);
+                true
+            }
         };
         (stale, changed)
     }
@@ -353,31 +408,7 @@ impl ObjectsTable {
             return None;
         }
         let gone = self.map.remove(&start)?;
-        let heap = gone.heap;
-        let h = &mut self.heaps[heap as usize];
-        h.count -= 1;
-        let end = gone.start.saturating_add(gone.len);
-        if h.count == 0 {
-            *h = HeapBounds::EMPTY;
-        } else {
-            // Objects do not overlap, so starts and ends are monotonically
-            // non-decreasing in `BTreeMap` key order.
-            if gone.start == h.min {
-                h.min = self
-                    .map
-                    .values()
-                    .find(|o| o.heap == heap)
-                    .map_or(usize::MAX, |o| o.start);
-            }
-            if end == h.max {
-                h.max = self
-                    .map
-                    .values()
-                    .rev()
-                    .find(|o| o.heap == heap)
-                    .map_or(0, |o| o.start.saturating_add(o.len));
-            }
-        }
+        self.note_removed(std::slice::from_ref(&gone));
         Some(gone)
     }
 
@@ -387,7 +418,7 @@ impl ObjectsTable {
             return Vec::new();
         }
         let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
-        self.recompute_bounds();
+        self.note_removed(&stale);
         stale
     }
 }
@@ -422,6 +453,17 @@ impl ObjectsFast {
         }
     }
 
+    /// Publishes `table.heaps` under the seqlock writer protocol (C++11
+    /// `[atomics.fences]` / Boehm 2012 §4). Caller MUST serialize writers
+    /// via `ObjectIndex::table.write()`.
+    ///
+    /// Writer ordering:
+    /// 1. Store odd `seq` (`Relaxed`) to mark an in-progress update.
+    /// 2. `fence(Release)` so the odd `seq` store cannot sink past the payload
+    ///    stores and pairs with both the reader's `Acquire` payload loads and
+    ///    the reader's `fence(Acquire)`.
+    /// 3. Store the 6 bounds fields (`Relaxed`).
+    /// 4. Store even `seq` (`Release`) to publish the completed snapshot.
     fn publish(&self, table: &ObjectsTable) {
         let s = self.seq.load(Relaxed);
         debug_assert_eq!(s & 1, 0);
@@ -437,6 +479,22 @@ impl ObjectsFast {
         self.seq.store(s.wrapping_add(2), Release);
     }
 
+    /// Reads a consistent bounds snapshot, or returns `None` if a concurrent
+    /// publish is observed so the caller falls back to `table.read()`.
+    ///
+    /// Reader ordering:
+    /// 1. `s1 = seq.load(Acquire)` synchronizes with the writer's even
+    ///    `seq.store(..., Release)` so all stores from generation `<= s1`
+    ///    happen-before step 2. Bail if `s1` is odd.
+    /// 2. Load each of the 6 bounds fields with `Acquire`. An `Acquire` load
+    ///    orders subsequent accesses (including step 4's `seq` re-check) after
+    ///    itself AND synchronizes directly with `publish`'s `fence(Release)`
+    ///    (C++11 `[atomics.fences]`), so observing any field from a newer
+    ///    generation `> s1` guarantees the writer's odd `seq` store
+    ///    happens-before step 4, forcing `s2 != s1`.
+    /// 3. `fence(Acquire)` before `seq.load(Acquire)` preserves the matching
+    ///    fence-to-fence edge as well. On x86_64 all `Acquire` loads and
+    ///    `fence(Acquire)` compile to plain `mov` instructions with no barriers.
     #[inline]
     fn snapshot(&self) -> Option<[HeapBounds; 2]> {
         let s1 = self.seq.load(Acquire);
@@ -444,17 +502,17 @@ impl ObjectsFast {
             return None;
         }
         let wc = HeapBounds {
-            count: self.wc_count.load(Relaxed),
-            min: self.wc_min.load(Relaxed),
-            max: self.wc_max.load(Relaxed),
+            count: self.wc_count.load(Acquire),
+            min: self.wc_min.load(Acquire),
+            max: self.wc_max.load(Acquire),
         };
         let coh = HeapBounds {
-            count: self.coh_count.load(Relaxed),
-            min: self.coh_min.load(Relaxed),
-            max: self.coh_max.load(Relaxed),
+            count: self.coh_count.load(Acquire),
+            min: self.coh_min.load(Acquire),
+            max: self.coh_max.load(Acquire),
         };
         fence(Acquire);
-        if self.seq.load(Relaxed) != s1 {
+        if self.seq.load(Acquire) != s1 {
             return None;
         }
         Some([wc, coh])
@@ -1614,6 +1672,209 @@ mod tests {
                 }
                 done_ref.store(true, Release);
             });
+        });
+    }
+
+    #[test]
+    fn object_index_concurrent_min_max_removal_cross_heap_replace_and_rescan_rate() {
+        use std::sync::Barrier;
+
+        const READERS: usize = 4;
+        const ITERS: usize = 1_500;
+        let idx = ObjectIndex::new();
+
+        // Stationary interior sentinels in both heaps that are never removed.
+        let sent_wc = make_obj(0x2000_0000, 0x10_0000, Heap::WcHeap, false);
+        let sent_coh = make_obj(0x6000_0000, 0x10_0000, Heap::Coherent, false);
+        idx.insert_replacing(&sent_wc);
+        idx.insert_replacing(&sent_coh);
+
+        let done = AtomicBool::new(false);
+        let start = Barrier::new(READERS + 1);
+        let (idx_ref, done_ref, start_ref) = (&idx, &done, &start);
+
+        std::thread::scope(|s| {
+            for _ in 0..READERS {
+                s.spawn(move || {
+                    start_ref.wait();
+                    let mut checks = 0u64;
+                    while !done_ref.load(Acquire) || checks < 64 {
+                        // Stationary sentinels must ALWAYS be found by `in_one`.
+                        assert!(idx_ref.in_one(0x2000_1000, 0x2000));
+                        assert!(idx_ref.in_one(0x6000_1000, 0x2000));
+                        // Any consistent snapshot must cover both stationary sentinels and stay well-formed.
+                        if let Some([wc, coh]) = idx_ref.fast.snapshot() {
+                            assert!(wc.count >= 1 && wc.min <= 0x2000_0000 && wc.max >= 0x2010_0000);
+                            assert!(coh.count >= 1 && coh.min <= 0x6000_0000 && coh.max >= 0x6010_0000);
+                        }
+                        // Addresses below all possible min objects and above all max objects stay false.
+                        assert!(!idx_ref.in_one(0x0100_0000, 0x1000));
+                        assert!(!idx_ref.in_one(0x9000_0000, 0x1000));
+                        checks += 1;
+                    }
+                });
+            }
+
+            s.spawn(move || {
+                start_ref.wait();
+                for step in 0..ITERS {
+                    // 1. Insert & remove the CURRENT min and max objects of BOTH heaps.
+                    let wc_min = make_obj(0x1000_0000, 0x1_0000, Heap::WcHeap, false);
+                    let wc_max = make_obj(0x3000_0000, 0x1_0000, Heap::WcHeap, false);
+                    let coh_min = make_obj(0x5000_0000, 0x1_0000, Heap::Coherent, false);
+                    let coh_max = make_obj(0x7000_0000, 0x1_0000, Heap::Coherent, false);
+                    idx_ref.insert_replacing(&wc_min);
+                    idx_ref.insert_replacing(&wc_max);
+                    idx_ref.insert_replacing(&coh_min);
+                    idx_ref.insert_replacing(&coh_max);
+                    assert!(idx_ref.remove_key(wc_min.start, false).is_some());
+                    assert!(idx_ref.remove_key(wc_max.start, false).is_some());
+                    assert!(idx_ref.remove_key(coh_min.start, false).is_some());
+                    assert!(idx_ref.remove_key(coh_max.start, false).is_some());
+
+                    // 2. Replacement spanning BOTH heaps simultaneously:
+                    // place adjacent WcHeap + Coherent objects near 0x4000_0000 and replace/evict both together.
+                    let cross_wc = make_obj(0x3F00_0000, 0x1_0000, Heap::WcHeap, false);
+                    let cross_coh = make_obj(0x3F01_0000, 0x1_0000, Heap::Coherent, false);
+                    idx_ref.insert_replacing(&cross_wc);
+                    idx_ref.insert_replacing(&cross_coh);
+                    if step & 1 == 0 {
+                        let repl = make_obj(0x3F00_0000, 0x2_0000, Heap::WcHeap, false);
+                        let stale = idx_ref.insert_replacing(&repl);
+                        assert_eq!(stale.len(), 2);
+                        assert!(idx_ref.remove_key(repl.start, false).is_some());
+                    } else {
+                        let gone = idx_ref.allocated_over(0x3F00_0000, 0x2_0000);
+                        assert_eq!(gone.len(), 2);
+                    }
+                }
+                done_ref.store(true, Release);
+            });
+        });
+
+        // Verify final published bounds match exact map contents.
+        let snap = idx.fast.snapshot().unwrap();
+        assert_eq!((snap[0].count, snap[0].min, snap[0].max), (1, 0x2000_0000, 0x2010_0000));
+        assert_eq!((snap[1].count, snap[1].min, snap[1].max), (1, 0x6000_0000, 0x6010_0000));
+
+        // Measure boundary-rescan frequency over realistic interior+boundary churn (512 objects, 2,000 mutations).
+        let churn = ObjectIndex::new();
+        for i in 0..256usize {
+            churn.insert_replacing(&make_obj(0x2_0000_0000 + i * 0x2_0000, 0x1_0000, Heap::WcHeap, false));
+            churn.insert_replacing(&make_obj(0x6_0000_0000 + i * 0x2_0000, 0x1_0000, Heap::Coherent, false));
+        }
+        assert_eq!(churn.read().boundary_rescans, 0, "disjoint inserts perform 0 rescans");
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const MUTATIONS: usize = 2_000;
+        for _ in 0..MUTATIONS {
+            let slot = (next() % 256) as usize;
+            let heap = if next() & 1 == 0 { Heap::WcHeap } else { Heap::Coherent };
+            let base = if heap == Heap::WcHeap { 0x2_0000_0000 } else { 0x6_0000_0000 } + slot * 0x2_0000;
+            if churn.remove_key(base, false).is_none() {
+                churn.insert_replacing(&make_obj(base, 0x1_0000, heap, false));
+            }
+        }
+        let rescans = churn.read().boundary_rescans;
+        // Expected rate <= 2/256 (~0.8%) of removals, i.e. well under 2% of total mutations.
+        assert!(
+            rescans * 50 < MUTATIONS,
+            "boundary rescan frequency too high: {rescans} rescans in {MUTATIONS} mutations"
+        );
+    }
+
+    #[test]
+    fn objects_fast_seqlock_litmus_never_accepts_mixed_generation() {
+        use std::sync::Barrier;
+
+        let fast = ObjectsFast::new();
+
+        // Helper encoding generation `g` across all 6 bounds fields.
+        let publish_gen = |f: &ObjectsFast, g: usize| {
+            let mut table = ObjectsTable::new();
+            table.heaps = [
+                HeapBounds {
+                    count: g,
+                    min: g << 12,
+                    max: (g << 12) + 0x1000,
+                },
+                HeapBounds {
+                    count: g + 1,
+                    min: 0x8000_0000usize.wrapping_add(g << 12),
+                    max: 0x8000_1000usize.wrapping_add(g << 12),
+                },
+            ];
+            f.publish(&table);
+        };
+
+        // 1. Deterministic odd-sequence rejection litmus: an in-progress publish
+        //    (odd seq) must always yield `None`, and completion restores `Some`.
+        publish_gen(&fast, 1);
+        assert!(fast.snapshot().is_some());
+        let even_seq = fast.seq.load(Acquire);
+        assert_eq!(even_seq & 1, 0);
+        fast.seq.store(even_seq + 1, Release);
+        assert!(fast.snapshot().is_none(), "odd seq must never yield a snapshot");
+        fast.seq.store(even_seq, Release);
+        let [wc, coh] = fast.snapshot().expect("even seq must yield snapshot");
+        assert_eq!((wc.count, coh.count), (1, 2));
+
+        // 2. Concurrent multi-reader generation-coherence litmus: every accepted
+        //    snapshot must agree across all 6 fields on a single generation `g`
+        //    and advance monotonically per reader.
+        const READERS: usize = 4;
+        const GENS: usize = 10_000;
+        let done = AtomicBool::new(false);
+        let start = Barrier::new(READERS + 1);
+        let (fast_ref, done_ref, start_ref) = (&fast, &done, &start);
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..READERS {
+                handles.push(s.spawn(move || {
+                    start_ref.wait();
+                    let mut accepted = 0u64;
+                    let mut last_g = 0usize;
+                    while !done_ref.load(Acquire) || accepted == 0 {
+                        if let Some([wc, coh]) = fast_ref.snapshot() {
+                            let g = wc.count;
+                            assert!(
+                                g >= last_g,
+                                "non-monotonic generation observed: {g} < {last_g}"
+                            );
+                            assert_eq!(
+                                (wc.min, wc.max, coh.count, coh.min, coh.max),
+                                (
+                                    g << 12,
+                                    (g << 12) + 0x1000,
+                                    g + 1,
+                                    0x8000_0000usize.wrapping_add(g << 12),
+                                    0x8000_1000usize.wrapping_add(g << 12),
+                                ),
+                                "torn/mixed seqlock snapshot across fields for gen={g}: wc={wc:?} coh={coh:?}"
+                            );
+                            last_g = g;
+                            accepted += 1;
+                        }
+                    }
+                    accepted
+                }));
+            }
+            s.spawn(move || {
+                start_ref.wait();
+                for g in 2..=GENS {
+                    publish_gen(fast_ref, g);
+                }
+                done_ref.store(true, Release);
+            });
+            for h in handles {
+                assert!(h.join().unwrap() > 0);
+            }
         });
     }
 
