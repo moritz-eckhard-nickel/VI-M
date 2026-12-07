@@ -245,11 +245,107 @@ thread_local! {
     static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
 }
 
+/// How many `Sleep(0)`s of one poll a thread makes before the poll parks
+/// (see [`Spin0`]). From larp PR #1657.
+const SPIN0_FREE: u32 = 32;
+
+/// The gap between a `Sleep(0)`'s return and this thread's next `Sleep(0)`
+/// at which the thread did work between the two, so they are not one poll:
+/// a poll tests a word and sleeps again, inside a microsecond.
+const WORK_GAP: Duration = Duration::from_micros(10);
+
+/// One thread's run of `Sleep(0)` polls: its consecutive calls with no
+/// work between returns and recalls, and when the last returned.
+///
+/// The title's render thread polls the fence's memory with `Sleep(0)` at
+/// the end of a frame. The fence lands from the relay thread, on the
+/// card's completion, milliseconds later; a yield loop only burns the
+/// logical core it runs on (and the physical core's other half) until
+/// then, on a PC whose cores are all busy. A poll not met within
+/// [`SPIN0_FREE`] yields sleeps 1 ms per call instead (the timer runs at
+/// 1 ms: `timeBeginPeriod(1)` at start). Work between yields resets the
+/// run. `LARP_SPIN0_PARK=0`: every `Sleep(0)` is made as asked.
+#[derive(Clone, Copy)]
+struct Spin0 {
+    streak: u32,
+    returned: Option<Instant>,
+}
+
+impl Spin0 {
+    /// Whether the `Sleep(0)` entered at `entry` parks.
+    fn park(&mut self, entry: Instant) -> bool {
+        let worked = self.returned.is_none_or(|returned| entry.saturating_duration_since(returned) >= WORK_GAP);
+        if worked {
+            self.streak = 0;
+        }
+        self.streak += 1;
+        self.streak > SPIN0_FREE
+    }
+}
+
+thread_local! {
+    /// This thread's run of `Sleep(0)` polls ([`Spin0`]).
+    static SPIN0: Cell<Spin0> = const { Cell::new(Spin0 { streak: 0, returned: None }) };
+}
+
+/// Whether `Sleep(0)` polls park ([`Spin0`]; `LARP_SPIN0_PARK`, on unless `0`), read once.
+fn spin0_park() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SPIN0_PARK").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            free = SPIN0_FREE,
+            "the title's Sleep(0) polls: after this many yields with no work between, 1 ms each (LARP_SPIN0_PARK=0: as asked)"
+        );
+        on
+    })
+}
+
+/// Parked polls since the last frame-rate line (for the log).
+static PARKED: AtomicU64 = AtomicU64::new(0);
+
+/// The `Sleep(0)` polls [`Spin0`] parked since the last call.
+pub fn parked_polls() -> u64 {
+    PARKED.swap(0, Relaxed)
+}
+
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
-/// its image; 0: from below it), and `sleep` makes the call.
-pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+/// its image; 0: from below it), and `sleep` makes the call for the
+/// milliseconds it is given: `ms`, or 1 for a `Sleep(0)` poll that
+/// [`Spin0`] parks.
+pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
+    let parks = ms == 0 && spin0_park();
+    let asked = if parks {
+        let entry = Instant::now();
+        let park = SPIN0.with(|cell| {
+            let mut spin = cell.get();
+            let park = spin.park(entry);
+            cell.set(spin);
+            park
+        });
+        if park {
+            PARKED.fetch_add(1, Relaxed);
+            1
+        } else {
+            0
+        }
+    } else {
+        ms
+    };
+    let noted = |returned: Instant| {
+        if parks {
+            SPIN0.with(|cell| {
+                let mut spin = cell.get();
+                spin.returned = Some(returned);
+                cell.set(spin);
+            });
+        }
+    };
     if !crate::cardzones::times() {
-        return sleep();
+        sleep(asked);
+        noted(Instant::now());
+        return;
     }
     let key = at + 1;
     let sums = place(key);
@@ -262,8 +358,9 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
             sums[2].fetch_add(gap.as_nanos() as u64, Relaxed);
         }
     }
-    sleep();
+    sleep(asked);
     let returned = Instant::now();
+    noted(returned);
     sums[0].fetch_add(1, Relaxed);
     sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
@@ -364,4 +461,35 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod spin0_tests {
+    use super::{SPIN0_FREE, Spin0, WORK_GAP};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn spin0_yields_first_then_parks_for_the_rest_of_a_poll() {
+        let mut spin = Spin0 { streak: 0, returned: None };
+        let mut entry = Instant::now();
+        for _ in 0..SPIN0_FREE {
+            assert!(!spin.park(entry));
+            spin.returned = Some(entry);
+            entry += Duration::from_micros(1);
+        }
+        for _ in 0..4 {
+            assert!(spin.park(entry));
+            spin.returned = Some(entry);
+            entry += Duration::from_micros(1);
+        }
+    }
+
+    #[test]
+    fn spin0_starts_over_after_work_between_yields() {
+        let mut spin = Spin0 { streak: SPIN0_FREE, returned: None };
+        let returned = Instant::now();
+        spin.returned = Some(returned);
+        assert!(!spin.park(returned + WORK_GAP));
+        assert_eq!(spin.streak, 1);
+    }
 }

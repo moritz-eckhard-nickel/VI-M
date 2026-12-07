@@ -2396,6 +2396,7 @@ fn create() -> windows::core::Result<Host> {
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let device = create_host_device()?;
         crate::tdr::log();
+        background_mode(&device);
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
@@ -2553,6 +2554,34 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
+}
+
+/// The runtime's and driver's background work (`LARP_D3D12_BACKGROUND`):
+/// `off` asks the device for none (`D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK`):
+/// the driver no longer compiles shaders again on the "D3D Background Thread"s
+/// for minutes after pipelines were made or loaded, which took 1.4 of 12
+/// logical processors in play on a 6-core PC whose processors were all busy
+/// (VI-M autotest, 2026-12-07). Unset or anything else: left as it is.
+fn background_mode(device: &ID3D12Device) {
+    let off = std::env::var("LARP_D3D12_BACKGROUND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off") || v.trim() == "0");
+    if !off {
+        return;
+    }
+    let result = device.cast::<ID3D12Device6>().and_then(|d6| {
+        // SAFETY: a live device; no event, no answer asked for.
+        unsafe {
+            d6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            )
+        }
+    });
+    match result {
+        Ok(()) => tracing::info!("host device: background work off (LARP_D3D12_BACKGROUND=off): no shader recompiles on the D3D Background Threads"),
+        Err(e) => tracing::warn!(%e, "host device: background work could not be turned off (LARP_D3D12_BACKGROUND=off)"),
+    }
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -14111,7 +14140,12 @@ impl Meter {
             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
                 tracing::info!("{line}");
             }
+            let parked = crate::framewaits::parked_polls();
+            if parked != 0 {
+                tracing::info!("  the title's Sleep(0) polls parked since the last line (LARP_SPIN0_PARK): {parked}");
+            }
             crate::cardzones::report();
+            crate::bgtame::start();
             crate::shadow::memory_line();
             crate::shadow::owned_copy_stats_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

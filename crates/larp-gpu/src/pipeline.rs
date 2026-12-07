@@ -1031,6 +1031,11 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether the pipeline hold has ended (`make::hold_over`): the title is past its menu.
+pub(crate) fn hold_over() -> bool {
+    make::hold_over()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
