@@ -2792,9 +2792,31 @@ static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    /// VI-M: the height both sticks are at while hotwiring ([`hotwire_sticks`]).
+    hotwire: Option<f32>,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, hotwire: None });
+
+/// VI-M: how far each stick is pushed inward while hotwiring a car: the left
+/// one right, the right one left, all the way.
+const HOTWIRE_INWARD: f32 = 1.0;
+
+/// VI-M: hotwiring a car (the `both_sticks_drag` keys held in the driver's
+/// seat). The game wants both sticks pressed inward (left stick right, right
+/// stick left) and moved up and down together; the mouse moves them up and
+/// down (it stays where the mouse leaves it, `range` counts from the middle to
+/// the top), its sideways motion does nothing. Gives the new height and the
+/// left and right sticks, each inside the unit circle.
+fn hotwire_sticks(height: Option<f32>, dy: f32, range: f32, invert_y: bool) -> (f32, (f32, f32), (f32, f32)) {
+    let y_sign = if invert_y { 1.0 } else { -1.0 };
+    let y = (height.unwrap_or(0.0) + dy * y_sign / range).clamp(-1.0, 1.0);
+    (
+        y,
+        normalize_unit_circle(HOTWIRE_INWARD, y),
+        normalize_unit_circle(-HOTWIRE_INWARD, y),
+    )
+}
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3088,13 +3110,27 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
+    // VI-M: the pair drag in the driver's seat is hotwiring ([`hotwire_sticks`]).
+    let hotwire = pair_drag_held && seat == Seat::Driver;
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         let range = drag_range();
-        (
-            advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
-            advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
-        )
+        if hotwire {
+            if d.hotwire.is_none() {
+                tracing::info!("controls: hotwiring: both sticks pressed inward, the mouse moves them up and down");
+            }
+            d.left = None;
+            d.right = None;
+            let (height, left, right) = hotwire_sticks(d.hotwire, dy, range, invert_y);
+            d.hotwire = Some(height);
+            (Some(left), Some(right))
+        } else {
+            d.hotwire = None;
+            (
+                advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
+                advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
+            )
+        }
     };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
@@ -3612,6 +3648,18 @@ mod tests {
         assert_eq!(b.pair_drag_vks, vec![b'Q', b'E']);
         assert!(pair_held(&[ks(b'Q'), ks(b'E')], 0, &b.pair_drag_vks));
         assert!(!pair_held(&[ks(b'Q')], 0, &b.pair_drag_vks));
+
+        // Hotwiring: both sticks inward, the mouse moves them up and down only.
+        let (h, l, r) = hotwire_sticks(None, 0.0, 400.0, false);
+        assert_eq!((h, l, r), (0.0, (1.0, 0.0), (-1.0, 0.0)));
+        let (h, l, r) = hotwire_sticks(Some(h), -400.0, 400.0, false);
+        assert_eq!(h, 1.0);
+        assert!(l.0 > 0.7 && l.1 > 0.7 && r.0 < -0.7 && r.1 > 0.7);
+        assert!((l.0.hypot(l.1) - 1.0).abs() < 1e-5);
+        let (h, _, _) = hotwire_sticks(Some(h), 10_000.0, 400.0, false);
+        assert_eq!(h, -1.0);
+        let (h, _, _) = hotwire_sticks(None, 200.0, 400.0, true);
+        assert_eq!(h, 0.5);
         assert_eq!(masked_keys(&b, true, false), vec![b'Q', b'E']);
         assert_eq!(b.left_drag_vks, vec![0x05]);
         assert_eq!(b.right_drag_vks, vec![0x06]);

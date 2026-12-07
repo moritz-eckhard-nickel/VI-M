@@ -1,4 +1,4 @@
-VI-M 12 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 12.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 12.1 (7.12. abends): Auto knacken und Bild.
+  - Auto knacken: auf dem Fahrersitz Q und E zusammen halten. Dann druecken beide Sticks nach
+    innen (linker nach rechts, rechter nach links), die Maus hoch/runter bewegt beide hoch/runter.
+  - Bild: 1920x1080, nativ gerechnet (DLSS nur als Kantenglaettung), Wassersimulation hoch
+    (gegen die bunten Wasserraender). Alte Einstellungen: data\7952987A\settings.ini.vor-1080-nativ.
+  - Alter Stand: bin\larp.exe.vim12.
 
 VI-M 12 (7.12. nachmittags): mehr CPU frei, DLSS billiger, Wasser-Fixes.
   - ERSTER START: Shader werden neu gebaut (Wasser-Korrekturen im Uebersetzer), zuletzt ~15 Min.
