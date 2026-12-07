@@ -20069,8 +20069,12 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+}
+
 #[cfg(test)]
 mod present_pacer_tests {
+    use super::Spare;
     use std::collections::VecDeque;
 
     use super::{

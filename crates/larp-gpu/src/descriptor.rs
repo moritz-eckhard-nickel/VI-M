@@ -402,7 +402,7 @@ pub(super) fn is_table_generation(generation: u32) -> bool {
 /// Returns the slot indices and keys from `candidates` (`(slot_index, table_index, generation)`)
 /// whose view table entry has ended (`VIEWS` generation mismatch).
 pub(super) fn filter_ended_entries(candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     filter_ended_in_list(&views.list, candidates)
 }
 
