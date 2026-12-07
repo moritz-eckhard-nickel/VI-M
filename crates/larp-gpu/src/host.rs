@@ -14679,7 +14679,11 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // VI-M: the name in the window title (`LARP_WINDOW_NAME`, launch.ps1 sets the build's,
+        // "VI-M 12"), else "larp".
+        static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let name = NAME.get_or_init(|| window_name(std::env::var("LARP_WINDOW_NAME").ok().as_deref()));
+        let text = format!(" | {name} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -17154,6 +17158,26 @@ mod target_views_and_card_before_tests {
         let large_dirty: Vec<usize> = (1..=32).collect();
         assert!(shadow_sets_disjoint(&large_dirty, &[(100, 200), (300, 400)]));
         assert!(!shadow_sets_disjoint(&large_dirty, &[(100, 200), (17, 400)]));
+    }
+}
+
+/// VI-M: the name the window title shows before its frame rate: `asked` trimmed, at most
+/// 32 characters, else "larp".
+fn window_name(asked: Option<&str>) -> String {
+    match asked.map(str::trim) {
+        Some(name) if !name.is_empty() => name.chars().take(32).collect(),
+        _ => "larp".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod window_name_tests {
+    #[test]
+    fn the_window_title_names_the_build_or_larp() {
+        assert_eq!(super::window_name(Some(" VI-M 12 ")), "VI-M 12");
+        assert_eq!(super::window_name(Some("")), "larp");
+        assert_eq!(super::window_name(None), "larp");
+        assert_eq!(super::window_name(Some(&"x".repeat(40))).len(), 32);
     }
 }
 

@@ -159,6 +159,13 @@ $env:LARP_KEEP_WORLD_LOAD = '1'
 # PlayStation symbols again: 'playstation' here and the next line with a # in front.
 $env:LARP_PROMPTS = 'keys'
 $env:LARP_PROMPT_MOUSE_ICONS = '1'
+# VI-M: the window title shows the build's name ("VI-M 12") in place of "larp": the start of
+# BUILD.txt in the play folder, up to " (".
+$buildTxt = Join-Path (Split-Path $bin -Parent) 'BUILD.txt'
+if (-not $env:LARP_WINDOW_NAME -and (Test-Path -LiteralPath $buildTxt)) {
+    $first = (Get-Content -LiteralPath $buildTxt -TotalCount 1) -replace ' \(.*$', ''
+    if ($first) { $env:LARP_WINDOW_NAME = $first.Trim() }
+}
 # Textures: full detail on an 8 GB card (VI-M 1 to 10: a level down, which blurred what is near),
 # and the stream budget in options.ini (3072). A level down again: F1 menu > texture detail.
 #
