@@ -1,4 +1,4 @@
-VI-M 12.2 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 13 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,21 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 13 (7./8.12. nachts): neuer larp-Stand und ausgewaehlte PRs.
+  - ERSTER START: Shader werden neu gebaut (zuletzt ~15 Min). Spiel offen lassen.
+  - Frame-Generation (FSR 2x): das eigene Auto zieht keine Schlieren mehr ueber die Strasse,
+    sein Schatten flackert nicht, kein verschmierter Rand beim Kameradrehen (larp #2306/#2307,
+    an von selbst; abschalten: LARP_FG_CAR_FIX=0, LARP_FG_EDGE_FIX=0).
+  - NVIDIA: Autos, Schilder, Gesichter werden nicht mehr schwarz/grau oder blinken (#2811).
+  - Reflex aus: 3 Bildpuffer, hoechstens 1 Bild Vorlauf, weniger Verzoegerung (#1962).
+  - Grafikspeicher voll: ungenutzte Reserven werden freigegeben (#2712), beim Umstellen der
+    Grafik werden alte Mip-Texturen geleert (#2784, nur dieser Teil).
+  - CPU: weniger Arbeit beim Texturwechsel (#2694), Deskriptor-Woerter gepackt (#2776),
+    Hall-Effekt mit AVX2 (#2264), XMA-Ton mit AVX (#2818), Slots aufgeraeumt (#2640).
+  - Weggelassen: #2772 (baut die Maussteuerung um, deine Q/E/Esc-Sachen bleiben), #2007,
+    #2586 (Schatten-Bloecke kamen damit frueher), #2791/#2819 (Ton), #2634 (zu tief).
+  - Alter Stand: bin\larp.exe.vim12-2.
 
 VI-M 12.2 (7.12. spaet): Knack-Hinweis und 720p hochgerechnet.
   - Auto knacken: der Hinweis zeigt jetzt Q und E statt D und Maus (die zwei Symbole

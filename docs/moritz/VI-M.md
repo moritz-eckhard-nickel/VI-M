@@ -38,6 +38,7 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-12` | larp main `54c5a3de1` (mimalloc #2100; #2007 ausgelassen: kollidiert mit unseren Pipeline-Arbeitern) + #2546 (DLSS Preset E auf Turing), #2563 (Dichte-Regler), #2469, #2478, #2479, #2505, #2514, #2544; Wasser #1418, #2410, #637 (nur Übersetzer-Teil, seine GPU-Dateien wären ein Rückschritt). Shader-Neubau |
 | `vim-12.1` | Kurzschließen: `both_sticks_drag` auf dem Fahrersitz drückt beide Sticks nach innen, die Maus bewegt sie hoch/runter (`hotwire_sticks`); Spielordner 1080p nativ, `water_simulation_quality = high` |
 | `vim-12.2` | Knack-Hinweis: die Symbole „linker Stick rechts“ (15) und „rechter Stick links“ (23) zeigen die `both_sticks_drag`-Tasten Q und E statt D und Maus (`prompts::hotwire_labels`, `mouse::hotwire_keys`; das Symbol-Movie wird einmal gemalt, also überall, wo diese Einzelrichtungen stehen); Spielordner 1280x720 intern, DLSS Qualität auf 1920x1080 |
+| `vim-13` | larp main `2502e452a` (#484 opt-in, #1448/#1557 final, #1230 opt-in, #1825, #2761 …; ohne #2007 und #2772) + #2766 (opt-in `LARP_DEFER_RECORD`), #2776, #2694, #2264, #2818, #2640, #2689, #2029, #1423, #2577, #2811, #1962, #2712, #2784 (nur Leeren beim Frame-Reset), FSR-FG-Auto-/Rand-Fix (#2306/#2307). Shader-Neubau. Sichtung: `PR-SICHTUNG-2026-12-07-nacht.md` |
 
 ## VI-M 11 (2026-12-07 abends)
 
