@@ -113,7 +113,7 @@ $env:LARP_DSTORAGE_PRIORITY = '-1'
 #   once per NVIDIA driver the menu's hold fills the driver's shader cache  (LARP_PSO_PRECOMPILE=0)
 #   sound: Opus streams decoded by libopus, less work on the audio thread    (LARP_OPUS_NATIVE=0)
 #   sound: denormal floats flushed to zero as on the console               (LARP_DENORMALS=keep)
-#   textures one level lower on a card of 8 GB or less                  (menu F1 > texture detail)
+#   textures one level lower on a card of 6 GB or less                  (menu F1 > texture detail)
 #   streamed-texture budget a third of the card's memory on a card under 10 GB
 #                                                        (options.ini: stream_budget = a number)
 #   a 'hitch:' line in the run's log for every frame of 400 ms or more          (LARP_HITCH_MS=0)
@@ -152,6 +152,15 @@ $env:LARP_KEEP_WORLD_LOAD = '1'
 # Mouse and keyboard: controls.ini in this folder (W/S gas and brake at the wheel, see README).
 # On foot the movement keys eased like a thumbstick (for minigames with both sticks; feels softer):
 # $env:LARP_SMOOTH_MOVEMENT = '1'
+#
+# --- VI-M 11 --------------------------------------------------------------------------------------
+# The game's button prompts show the keys and mouse buttons of controls.ini (key caps), the mouse
+# buttons as pictures from bin\symbole\*.svg (editable; see make-symbole.py there).
+# PlayStation symbols again: 'playstation' here and the next line with a # in front.
+$env:LARP_PROMPTS = 'keys'
+$env:LARP_PROMPT_MOUSE_ICONS = '1'
+# Textures: full detail on an 8 GB card (VI-M 1 to 10: a level down, which blurred what is near),
+# and the stream budget in options.ini (3072). A level down again: F1 menu > texture detail.
 #
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:

@@ -1,4 +1,4 @@
-VI-M 10.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 11 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,28 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 11 (7.12. abends): larp-Neuestes, mehr CPU-Arbeit weg, schaerfer, Steuerung, Symbole.
+  - ERSTER START: Die Shader werden am Menue neu gebaut (larp hat den Uebersetzer geaendert),
+    rund 40 Minuten. Spiel offen lassen.
+  - Weniger CPU pro Bild: larp #2416, #2252, #2263, #2266, #2267, #2269, #2165, #2214, #2337,
+    #2338, #2402 (Sperren, Suchen und Zuweisungen pro Zeichenbefehl gespart).
+  - Ton: larps neuer Hall (#1824, halb so viel Rechnen), unser Ueberspringen stiller Quellen
+    bleibt.
+  - Schaerfe: Texturen in voller Stufe (vorher eine Stufe groeber, das machte Nahes unscharf)
+    und mehr Platz fuer Texturen (options.ini stream_budget = 3072 statt 2406).
+    Wenn das Spiel sekundenlang haengt: stream_budget = default, oder F1 > texture detail.
+  - Steuerung (controls.ini):
+      M = Karte.
+      Waffenrad (Tab halten): E = naechster Reiter oben.
+      Auto kurzschliessen: Q und E zusammen halten und die Maus hoch/runter bewegen, dann
+      folgen beide Sticks der Maus. Ein Stick allein: Maus-Seitentasten.
+      Waffe aufheben: die Taste, die der Hinweis im Spiel jetzt als Tastenbild zeigt.
+  - Tasten-Symbole: Die Hinweise im Spiel zeigen jetzt deine Tasten statt PlayStation-Knoepfe,
+    die Maustasten als Bild einer Maus. Die Maus-Bilder sind SVG-Dateien in bin\symbole
+    (mit jedem Vektorprogramm aenderbar). PlayStation-Symbole zurueck: bin\launch.ps1.
+  - Die alte Belegung liegt als controls.ini.vim10-1 daneben, das alte Programm als
+    bin\larp.exe.vim10-1 (damit wird der Shader-Vorrat aber wieder umgebaut).
 
 VI-M 10.1 (7.12.): Steuerung wie GTA V am PC (controls.ini, kein Shader-Neubau).
   - Zu Fuss: Shift rennen, Leertaste springen/klettern/Aktion, Strg ducken, F einsteigen,

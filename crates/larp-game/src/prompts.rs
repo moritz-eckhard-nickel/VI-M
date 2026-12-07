@@ -29,6 +29,7 @@ mod font;
 pub mod hook;
 mod mouse;
 mod playstation;
+mod svg;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,7 +571,8 @@ pub(crate) fn key_caps(
     // The mouse pictures are drawn here; no font is asked for them.
     let glyph = |character: char| {
         if mouse::is_mouse(character) {
-            mouse::glyph(character)
+            // VI-M: a picture from an SVG file (`symbole`) before the drawn one.
+            svg::glyph(character).or_else(|| mouse::glyph(character))
         } else {
             glyph(character)
         }

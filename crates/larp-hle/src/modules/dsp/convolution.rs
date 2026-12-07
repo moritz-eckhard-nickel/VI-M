@@ -34,7 +34,7 @@ fn report() {
                 }
                 last = (convolved, skipped);
                 let all = convolved + skipped;
-                let percent = if all == 0 { 0 } else { skipped * 100 / all };
+                let percent = (skipped * 100).checked_div(all).unwrap_or(0);
                 tracing::info!(
                     convolved,
                     skipped,

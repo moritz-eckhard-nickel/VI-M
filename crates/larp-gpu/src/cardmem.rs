@@ -206,14 +206,17 @@ const TEXTURE_DROP_DEFAULT: u64 = u64::MAX;
 static TEXTURE_DROP_OF_CARD: AtomicU64 = AtomicU64::new(TEXTURE_DROP_DEFAULT);
 
 /// The default levels down for a card with `dedicated` bytes of its own
-/// memory: one for a card of 8 GB or less, none above (VI-M; larp's default
-/// is none on every card). One PC's log (RTX 2080 SUPER, 7987 MB, as a
-/// Series S) showed frames of 2 to 5 s every 20 to 40 s with no pipeline
-/// being made; the module comment has what a card past its budget does. A
+/// memory: one for a card of 6 GB or less, none above (VI-M; larp's default
+/// is none on every card). VI-M 1 to 10 dropped a level on 8 GB cards too:
+/// one PC's log (RTX 2080 SUPER, 7987 MB, as a Series S) had shown frames of
+/// 2 to 5 s every 20 to 40 s, before the stream budget was lowered for
+/// such cards (`pager::auto_stream_budget`). With that budget the level
+/// down only blurred what is near the camera (VI-M 11: the player close up
+/// blurry, people further off sharp), with 1.4 GB of the card unused. A
 /// level down takes about three quarters off the nearest streamed textures.
 /// 0 bytes (no figure) keeps every level.
 fn default_drop_for(dedicated: u64) -> u32 {
-    const SMALL: u64 = 8704 << 20; // 8 GB cards report 7.8 to 8.2 GB
+    const SMALL: u64 = 6656 << 20; // 6 GB cards report 5.8 to 6.2 GB
     u32::from(dedicated != 0 && dedicated <= SMALL)
 }
 
@@ -412,10 +415,15 @@ mod texture_default_tests {
     use super::default_drop_for;
 
     #[test]
-    fn a_card_of_8_gb_or_less_streams_a_level_down() {
-        assert_eq!(default_drop_for(7987 << 20), 1); // RTX 2080 SUPER as the system reports it
-        assert_eq!(default_drop_for(8192 << 20), 1);
+    fn a_card_of_6_gb_or_less_streams_a_level_down() {
         assert_eq!(default_drop_for(6144 << 20), 1);
+        assert_eq!(default_drop_for(4096 << 20), 1);
+    }
+
+    #[test]
+    fn an_8_gb_card_keeps_every_level() {
+        assert_eq!(default_drop_for(7987 << 20), 0); // RTX 2080 SUPER as the system reports it
+        assert_eq!(default_drop_for(8192 << 20), 0);
     }
 
     #[test]

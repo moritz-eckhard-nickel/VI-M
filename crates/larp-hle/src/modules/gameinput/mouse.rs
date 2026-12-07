@@ -392,6 +392,20 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "none",
     },
     ControlMeta {
+        key: "both_sticks_drag",
+        aliases: &[],
+        label: "Puzzle drag: both sticks (hold all)",
+        about: "VI-M: hold every key bound here together and move the mouse: both sticks follow it (hotwiring a car). While they are held together their own actions are off. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "wheel_panel",
+        aliases: &[],
+        label: "Weapon wheel: next panel",
+        about: "VI-M: while the weapon wheel is open, these keys press RB (the next panel) in place of their own action. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "flight_throttle_up",
         aliases: &[],
         label: "Aircraft: throttle up / climb",
@@ -611,6 +625,12 @@ struct Bindings {
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
+    /// Held all together: the mouse places both sticks, and these keys' own
+    /// actions are off (VI-M, hotwiring). None by default.
+    pair_drag_vks: Vec<u8>,
+    /// While the weapon wheel is open: RB (next panel) in place of their own
+    /// action (VI-M). None by default.
+    wheel_panel_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
 }
@@ -988,6 +1008,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         headlights_vks: optional_keys(&["headlights"]),
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
+        pair_drag_vks: optional_keys(&["both_sticks_drag"]),
+        wheel_panel_vks: optional_keys(&["wheel_panel"]),
         flight: FlightBinds {
             throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
             throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
@@ -1946,6 +1968,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.pair_drag_vks.contains(&vk)
+            || cfg.wheel_panel_vks.contains(&vk)
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -2694,6 +2718,8 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.pair_drag_vks.contains(&vk)
+            || cfg.wheel_panel_vks.contains(&vk)
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
@@ -2866,6 +2892,24 @@ fn apply_flight_overrides(
     }
 }
 
+/// Whether every key of a pair drag is held (none bound: never).
+fn pair_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
+    !vks.is_empty() && vks.iter().all(|&vk| bound_vk_held(keys, mb, vk))
+}
+
+/// The keys whose own binding is off this poll: a held pair drag's, and
+/// while the weapon wheel is open the panel keys (they press RB).
+fn masked_keys(cfg: &Bindings, pair_drag_held: bool, wheel_open: bool) -> Vec<u8> {
+    let mut masked = Vec::new();
+    if pair_drag_held {
+        masked.extend_from_slice(&cfg.pair_drag_vks);
+    }
+    if wheel_open {
+        masked.extend_from_slice(&cfg.wheel_panel_vks);
+    }
+    masked
+}
+
 /// Of a key axis and a mouse axis, the one pushed further.
 fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
@@ -2927,8 +2971,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
     let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    // VI-M: `both_sticks_drag` keys held all together drag both sticks.
+    let pair_drag_held = drag_ok && pair_held(keys, mb, &cfg.pair_drag_vks);
+    let left_drag_held = drag_ok && (pair_drag_held || any_bound_vk_held(keys, mb, &cfg.left_drag_vks));
+    let right_drag_held = drag_ok && (pair_drag_held || any_bound_vk_held(keys, mb, &cfg.right_drag_vks));
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -2937,11 +2983,25 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    let mut buttons = if flying {
-        eval_flight_buttons(&cfg, keys, mb, direct_active)
+    // VI-M: keys whose own action is off this poll (a held pair drag; the
+    // weapon wheel's panel keys while it is open, which press RB instead).
+    let panel_held = wheel_open && any_bound_vk_held(keys, mb, &cfg.wheel_panel_vks);
+    let masked = masked_keys(&cfg, pair_drag_held, wheel_open);
+    let kept_keys: Vec<KeyState>;
+    let keys_now: &[KeyState] = if masked.is_empty() {
+        keys
     } else {
-        eval_buttons(&cfg, keys, mb, driving_seat, cinematic, direct_active)
+        kept_keys = keys.iter().filter(|k| !masked.contains(&k.virtual_key)).cloned().collect();
+        &kept_keys
     };
+    let mut buttons = if flying {
+        eval_flight_buttons(&cfg, keys_now, mb, direct_active)
+    } else {
+        eval_buttons(&cfg, keys_now, mb, driving_seat, cinematic, direct_active)
+    };
+    if panel_held {
+        buttons |= RIGHT_SHOULDER;
+    }
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -3232,7 +3292,7 @@ mod tests {
     #[test]
     fn modern_map_default_keeps_menu_without_an_explicit_map_entry() {
         let cfg = build_bindings(&HashMap::new());
-        let pressed_m = eval_buttons(&cfg, &[ks(b'M')], 0, false, false, false);
+        let pressed_m = eval_buttons(&cfg, &[ks(b'M')], 0, Seat::None, false, false);
 
         assert_ne!(
             pressed_m & MENU,
@@ -3256,7 +3316,7 @@ mod tests {
             ("crouch".to_owned(), "cntrl".to_owned()),
         ]);
         let cfg = build_bindings(&custom);
-        let pressed = |vk| eval_buttons(&cfg, &[ks(vk)], 0, false, false, false);
+        let pressed = |vk| eval_buttons(&cfg, &[ks(vk)], 0, Seat::None, false, false);
 
         let map = pressed(b'M');
         assert_ne!(map & VIEW, 0, "map key should open the map, not menu: {map:#x}");
@@ -3545,6 +3605,25 @@ mod tests {
         assert_eq!(press(b'X'), 0, "no shoot fallback key");
         assert_eq!(press(b'Z'), 0, "no aim fallback key");
         assert_eq!(press(b'G'), 0, "G only walks");
+        assert_eq!(press(b'M'), VIEW, "M opens the map (View)");
+        assert_eq!(press(b'V'), 0);
+        // Hotwiring: Q and E held together drag both sticks, and only then are
+        // their own actions off; the side buttons drag one stick each.
+        assert_eq!(b.pair_drag_vks, vec![b'Q', b'E']);
+        assert!(pair_held(&[ks(b'Q'), ks(b'E')], 0, &b.pair_drag_vks));
+        assert!(!pair_held(&[ks(b'Q')], 0, &b.pair_drag_vks));
+        assert_eq!(masked_keys(&b, true, false), vec![b'Q', b'E']);
+        assert_eq!(b.left_drag_vks, vec![0x05]);
+        assert_eq!(b.right_drag_vks, vec![0x06]);
+        // The weapon wheel: E is the next panel (RB) only while it is open.
+        assert_eq!(b.wheel_panel_vks, vec![b'E']);
+        assert_eq!(masked_keys(&b, false, true), vec![b'E']);
+        assert!(masked_keys(&b, false, false).is_empty());
+        let in_wheel: Vec<KeyState> = [ks(0x09), ks(b'E')]
+            .into_iter()
+            .filter(|k| !masked_keys(&b, false, true).contains(&k.virtual_key))
+            .collect();
+        assert_eq!(eval_buttons(&b, &in_wheel, 0, Seat::None, false, false), LEFT_SHOULDER, "E's Y is off in the wheel");
         assert_eq!(drive(b'E'), LEFT_STICK, "E is the horn at the wheel");
         assert_eq!(drive(b'Q'), LEFT, "Q is the radio at the wheel");
         assert_eq!(drive(b'H'), B, "H is the headlights");
@@ -3687,6 +3766,8 @@ mod tests {
             headlights_vks: Vec::new(),
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
+            pair_drag_vks: Vec::new(),
+            wheel_panel_vks: Vec::new(),
             flight: FlightBinds::default(),
         }
     }

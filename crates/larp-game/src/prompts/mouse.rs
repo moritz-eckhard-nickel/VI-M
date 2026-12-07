@@ -37,7 +37,7 @@ pub(super) fn is_mouse(character: char) -> bool {
 }
 
 /// A point of the drawing, y down, in units of the mouse's height.
-type Unit = [f64; 2];
+pub(super) type Unit = [f64; 2];
 
 /// The mouse's width and the radius of its corners, in its heights.
 const WIDTH: f64 = 0.66;
@@ -113,9 +113,9 @@ enum Arrow {
 }
 
 /// A polygon and whether it is filled (else a hole).
-struct Piece {
-    points: Vec<Unit>,
-    filled: bool,
+pub(super) struct Piece {
+    pub(super) points: Vec<Unit>,
+    pub(super) filled: bool,
 }
 
 /// Twice the signed area: above zero when the polygon runs clockwise on the
@@ -301,7 +301,7 @@ fn with_side_buttons(mut pieces: Vec<Piece>, forward: bool) -> Vec<Piece> {
 
 /// The pieces as a glyph: in ems, y up, each turned the way a font's
 /// outline is, its middle a capital letter's.
-fn to_glyph(pieces: &[Piece]) -> Glyph {
+pub(super) fn to_glyph(pieces: &[Piece]) -> Glyph {
     let points = pieces.iter().flat_map(|piece| &piece.points);
     let [left, top, right, bottom] = points.fold(
         [f64::MAX, f64::MAX, f64::MIN, f64::MIN],

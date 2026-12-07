@@ -33,6 +33,59 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-9` | VI-M 9: weniger CPU-Last (Treiber-Hintergrund-Threads auf einen Kern, Fat-LTO-Bau); Shader unverändert |
 | `vim-10` | VI-M 10: larp main `018661f50` (v1.2.3), Maus-und-Tastatur-PRs, eigene `controls.ini`; Shader-Vorrat neu |
 | `vim-10.1` | VI-M 10.1: `controls.ini` nach GTA V PC, Esc gibt die Maus frei; kein Neubau |
+| `vim-11` | VI-M 11: larp main `76b227c38`, 12 CPU-/Eingabe-PRs, volle Texturstufe, Stick-Ziehen mit Q+E, SVG-Maussymbole; Shader-Vorrat neu |
+
+## VI-M 11 (2026-12-07 abends)
+
+Moritz: alles von der Wunschliste plus die neuen larp-Sachen, ohne nachzufragen; ein Shader-Neubau
+ist erlaubt, das Spiel danach gleich starten.
+
+**larp main `76b227c38`** (41 Commits nach `018661f50`, Merge `2ef6ae13c`). Konflikte:
+- `queue.rs`: unsere `VecDeque` und die wiederverwendete Warteschlangenliste behalten, die PIX-
+  Operationen von #1675 dazu (`drain_held_with(all, queues, on_pix)`, `push_back`).
+- `shadow.rs`: #1717 (eigene Kopien bis 1 MiB in geteilten Heaps, `ownedslab`) hinter unserer
+  Pool-Weiche; Treffer im Slab zählen als Pool-Treffer.
+- `rt.rs`: unser sortierter Cursor (`next_table`, gleiche Idee wie #2167) bleibt.
+- `pipeline/make.rs`: unser Title-Job-Code, larps Kommentare zum Quad-Prewarm.
+- `dsp`: larps neue Faltung (#1824, reelle FFT, `dsp/convolution.rs`, `dsp/fft.rs`) mit unserem
+  Hall-Schalter `LARP_DSP_REVERB` und dem Überspringen stiller Blöcke (jetzt in
+  `ConvolutionState::process`, Test `silence_skip_matches_the_always_convolve_path_through_the_tail`).
+- `dstorage.rs`: unser sperrfreies Einreihen bleibt; #2231 (nicht gelaufene Mip-Lesungen landen
+  als fehlgeschlagen) eingebaut: `Room::Closed(Command)`, `drop_unrun` bei geschlossener Queue in
+  `try_enqueue`/`wait_for_room`, `Lanes::closed` sammelt die Ziele, `close_lane` meldet sie ohne
+  Sperre.
+- `playstation.rs`, Steuerungs-Doku: larps. Testmodule beider Seiten behalten.
+- `larp-shader`: `ir/tests.rs` (unser) in `sources()` aufgenommen (larps neuer Test
+  `sources_holds_every_source_but_the_data_entries_once`). Cache-Schlüssel neu durch #2233.
+
+**PRs** (je ein Merge-Commit): #2266, #2267, #2214, #2337, #2338, #2402, #2258, #2284 sauber;
+#2416 (unser Teil hatte `list7` und `SentOnce` schon; `keep_two` übernommen, doppelte
+Submit-Schleife entfernt), #2263, #2269, #2165, #2252 (generisch über `Picks<T>`, neue Felder in
+unserem `Default`; alle `by_watch`-Änderungen laufen über `take`/`put`, die den Index pflegen),
+#2172 (Maus-Bilder in den Tastenhinweisen). Nachgezogen: `VIEWS.read()` (#2267 traf unseren
+Deskriptor-Code), Testaufrufe mit `Seat::None` (#2258).
+Nicht genommen: #2458 (XMA auf zwei Arbeiter: unser Dekoder ist anders gebaut, Pro-Audio-Klasse,
+höchste Priorität gegen das Knistern; Umbau zu riskant), #2253 (Submit-Reihenfolge kollidiert mit
+unserer), #2456 (Heap-Scatter per Compute-Shader ohne Schalter: Bildrisiko).
+
+**Steuerung** (`mouse.rs`, `controls-vorlage.ini`):
+- `both_sticks_drag = Q, E`: alle Tasten gehalten, dann ziehen beide Sticks mit der Maus
+  (Kurzschließen), und Q/E lösen solange nichts anderes aus (`pair_held`, `masked_keys`).
+- `wheel_panel = E`: bei offenem Waffenrad (`mousehook::refresh_radial_wheel_cache`) drückt E RB
+  (nächster Reiter, wie larps Classic mit Mouse3 + Tab) statt Y.
+- `view = M` (Karte; larps Doku: View ist die Karte, V war bei uns fälschlich „Kamera“).
+- `left_stick_drag = MOUSE4`, `right_stick_drag = MOUSE5`.
+- Aufheben der Waffe: nicht geklärt, welcher Knopf; mit den Tastenhinweisen zeigt das Spiel jetzt
+  die Taste selbst.
+
+**Schärfe**: `cardmem::default_drop_for` gibt eine Stufe nur noch bis 6 GB ab (vorher 8 GB). Mit
+dem automatischen Budget (ein Drittel der Karte, 2406 MB) war das Budget ständig voll, die Karte
+hatte 1,4 GB frei, und die Stufe weniger traf nur Nahes. `options.ini`: `stream_budget = 3072`.
+
+**Symbole**: `LARP_PROMPTS=keys`, `LARP_PROMPT_MOUSE_ICONS=1` in `launch.ps1`. Neu
+`crates/larp-game/src/prompts/svg.rs`: die Mausbilder aus `bin\symbole\*.svg` (Pfad-`d`, M/L/H/V/C/S/
+Q/T/A/Z, Gerade-Ungerade-Regel), sonst die gezeichneten von #2172. VI-Ms Satz und
+`make-symbole.py` in `tools/moritz/vim-paket/symbole`.
 
 ## VI-M 10.1 (2026-12-07)
 

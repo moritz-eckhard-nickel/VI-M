@@ -16,7 +16,7 @@ param(
     [string]$To = 'E:\gta6\VI-M-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
     [string]$DataFrom = '',
-    [string]$Label = 'VI-M 10.1',
+    [string]$Label = 'VI-M 11',
     [string]$Exe = '',
     [switch]$NoCacheCopy
 )
@@ -50,6 +50,10 @@ Get-ChildItem -LiteralPath (Join-Path $From 'bin') -Filter '*.dll' | Copy-Item -
 
 # The launcher and its texts, from the repository.
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'launch.ps1') -Destination $bin -Force
+# VI-M 11: the mouse pictures of the button prompts, as SVG.
+$symbole = Join-Path $bin 'symbole'
+New-Item -ItemType Directory -Force $symbole | Out-Null
+Copy-Item -Path (Join-Path $PSScriptRoot 'symbole\*.svg'), (Join-Path $PSScriptRoot 'symbole\make-symbole.py') -Destination $symbole -Force
 foreach ($f in 'series-s.cmd', 'series-x.cmd', 'spielordner.cmd', 'README-VI-M.txt') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) -Destination $To -Force
 }
