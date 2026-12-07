@@ -17155,6 +17155,7 @@ mod target_views_and_card_before_tests {
         assert!(shadow_sets_disjoint(&large_dirty, &[(100, 200), (300, 400)]));
         assert!(!shadow_sets_disjoint(&large_dirty, &[(100, 200), (17, 400)]));
     }
+}
 
 /// Whether `(vendor_id, device_id, description)` identifies a Turing or Ampere NVIDIA GPU
 /// lacking Ada/Blackwell FP8 Tensor Cores.

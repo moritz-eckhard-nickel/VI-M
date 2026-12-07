@@ -1,4 +1,4 @@
-VI-M 11.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 12 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,18 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 12 (7.12. nachmittags): mehr CPU frei, DLSS billiger, Wasser-Fixes.
+  - ERSTER START: Shader werden neu gebaut (Wasser-Korrekturen im Uebersetzer), zuletzt ~15 Min.
+    Spiel offen lassen.
+  - DLSS: auf der RTX 2080 jetzt Preset E statt M (larp #2546). Deutlich weniger Rechenzeit auf
+    der Karte, Bild etwas weicher. Zurueck zu M: in launch.ps1 LARP_DLSS_PRESET = 'M' setzen.
+  - F10 > Leistung > "Weltdichte & Draw-Calls": Menschendichte, Verkehrsdichte, Sichtweiten-
+    Skala, live (larp #2563). Weniger = weniger CPU-Arbeit.
+  - Weniger CPU: mimalloc-Speicherverteiler (larp #2100), #2469, #2478, #2479, #2505.
+  - Gebaute Shader bleiben bei F10-Neustart erhalten (#2514); Mip-Grenze greift immer (#2544).
+  - Bunte Bloecke am Wasserrand: larp #1418 (neu), #2410/#2404, #637.
+  - Alter Stand: bin\larp.exe.vim11-1.
 
 VI-M 11.1 (7.12. nachmittags): Leertaste in den Hinweisen als Zeichen (Linie runter, rueber,
   hoch) statt "Space" (bin\symbole\space.svg). Alter Stand: bin\larp.exe.vim11.

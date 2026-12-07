@@ -35,6 +35,7 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-10.1` | VI-M 10.1: `controls.ini` nach GTA V PC, Esc gibt die Maus frei; kein Neubau |
 | `vim-11` | VI-M 11: larp main `76b227c38`, 12 CPU-/Eingabe-PRs, volle Texturstufe, Stick-Ziehen mit Q+E, SVG-Maussymbole; Shader-Vorrat neu |
 | `vim-11.1` | VI-M 11 + Leertaste als gezeichnetes Zeichen (`mouse::SPACE`, `symbole/space.svg`); PR-Sichtung `PR-SICHTUNG-2026-12-07-abend.md` |
+| `vim-12` | larp main `54c5a3de1` (mimalloc #2100; #2007 ausgelassen: kollidiert mit unseren Pipeline-Arbeitern) + #2546 (DLSS Preset E auf Turing), #2563 (Dichte-Regler), #2469, #2478, #2479, #2505, #2514, #2544; Wasser #1418, #2410, #637 (nur Übersetzer-Teil, seine GPU-Dateien wären ein Rückschritt). Shader-Neubau |
 
 ## VI-M 11 (2026-12-07 abends)
 
