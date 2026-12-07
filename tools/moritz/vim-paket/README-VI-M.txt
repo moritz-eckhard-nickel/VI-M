@@ -14,6 +14,11 @@ VI-M 12.2 (7.12. spaet): Knack-Hinweis und 720p hochgerechnet.
     (upscaler = dlss, upscaler_mode = quality). Etwa +25 % fps gegenueber 1080 nativ.
     Alte Einstellungen: data\7952987A\settings.ini.vor-720-dlss.
   - Alter Stand: bin\larp.exe.vim12-1.
+  - Nachtrag: intern 1472x832 (upscaler_mode = ultra quality), sieht besser aus als 720p und
+    kostet kaum mehr. Frame-Generation 2x per FSR: DLSS-Frame-Generation gibt es erst ab
+    RTX 40, die RTX 2080 kann sie nicht (deshalb war im Spiel nichts zu sehen). FSR 2x kostet
+    etwas Verzoegerung bei der Kamera; fuehlt sie sich zu schwammig an: F1 > Frame-Generation aus.
+    Alte Einstellungen: data\7952987A\settings.ini.vor-fg-2x.
 
 VI-M 12.1 (7.12. abends): Auto knacken und Bild.
   - Auto knacken: auf dem Fahrersitz Q und E zusammen halten. Dann druecken beide Sticks nach
