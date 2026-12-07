@@ -94,6 +94,16 @@
 //! submitted. A chunk mapped again holds anything: every taker writes its bytes before anything
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
+//!
+//! **`LARP_RT=off`** ([`off`], read once; `hardware`, the default, is the above; F1's RAYS
+//! row, ported from Darner's larp-gpu/src/host/menu.rs RT item): every ray the title traces
+//! misses, and no structure is built. [`Ready`] is made as above (the empty top level, and a
+//! pool of 1 MiB that nothing fills), the prebuild is still the host's (sizes only: a query,
+//! no work on the card), so the title's sizes, memory and calls are what they are with ray
+//! tracing on; its build, rehydrate and copy calls record nothing, so no structure is ever
+//! mapped and every structure view and heap slot is bound our empty top level ([`structure`],
+//! [`show`]), never a title address. A build's compacted-size asks are answered [`OFF_SIZE`]
+//! ([`answer_off`]), not left to whatever bytes the title's slot holds.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,10 +119,68 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// Parse an opt-in boolean environment variable (`1`, `on`, `true`, `yes` enable;
+/// unset or any other value stays off).
+fn rt_env_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on top-level
+/// acceleration structures (`LARP_RT_FAST_BUILD_TLAS`, opt-in default OFF):
+/// applied in [`header`] so `prebuild` and `build` agree on TLAS and scratch sizes.
+#[inline]
+fn fast_build_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_TLAS").ok().as_deref());
+        if on {
+            tracing::info!("opt-in PREFER_FAST_BUILD enabled for top-level RT structures (LARP_RT_FAST_BUILD_TLAS)");
+        }
+        on
+    })
+}
+
+/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on dynamic/refittable
+/// bottom-level acceleration structures (`ALLOW_UPDATE` or `PERFORM_UPDATE`,
+/// `LARP_RT_FAST_BUILD_DYNAMIC_BLAS`, opt-in default OFF): applied in [`header`] so
+/// `prebuild`, initial `build`, and `PERFORM_UPDATE` always agree on BLAS and scratch
+/// sizes, leaving static world BLASes on `PREFER_FAST_TRACE`.
+#[inline]
+fn fast_build_dynamic_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_DYNAMIC_BLAS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "opt-in PREFER_FAST_BUILD enabled for dynamic bottom-level RT structures (LARP_RT_FAST_BUILD_DYNAMIC_BLAS)"
+            );
+        }
+        on
+    })
+}
+
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+
+#[inline]
+fn effective_flags(top: bool, raw_flags: u32, fast_tlas: bool, fast_dynamic_blas: bool) -> u32 {
+    let flags = raw_flags & 0x3F;
+    let force_fast = (top && fast_tlas)
+        || (!top && fast_dynamic_blas && flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0);
+    if force_fast { (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD } else { flags }
+}
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    if off() {
+        return 1 << 20;
+    }
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -194,6 +262,106 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// `LARP_RT=off` (read once, at the first ask): every ray misses, nothing is built (the
+/// module's docs). `hardware`, unset or empty: host ray tracing as the card allows; anything
+/// else is said once and taken as `hardware`.
+pub(crate) fn off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let v = std::env::var("LARP_RT").unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "off" => {
+                tracing::info!(
+                    "host ray tracing: off (LARP_RT=off): no structure is built, every ray the title traces misses"
+                );
+                true
+            }
+            "" | "hardware" => false,
+            other => {
+                tracing::warn!(value = other, "host ray tracing: LARP_RT is off or hardware; taken as hardware");
+                false
+            }
+        }
+    })
+}
+
+/// The compacted size the title is told for each structure it asks one of while [`off`]:
+/// D3D12's alignment of a structure, so the range the title allocates for the compacted
+/// copy (which records nothing) is the smallest it hands out, never 0 or stale bytes.
+const OFF_SIZE: u64 = 256;
+
+/// While [`off`]: the title's calls that recorded nothing (builds, rehydrates, copies), the
+/// compacted-size asks answered [`OFF_SIZE`] at the build and at the copy of a slot
+/// ([`size_copied`]), and, beside them, the structure work this layer recorded on the card
+/// after the empty top level (builds, copies): the last two stay 0 while off. Said by
+/// [`off_said`].
+static OFF_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const OFF_BUILDS: usize = 0;
+const OFF_REHYDRATES: usize = 1;
+const OFF_COPIES: usize = 2;
+const OFF_ANSWERED: usize = 3;
+const OFF_SIZE_COPIED: usize = 4;
+const HOST_BUILDS: usize = 5;
+const HOST_COPIES: usize = 6;
+
+/// Counts one of [`OFF_COUNTS`] and, while [`off`], says them all when the count reaches a
+/// power of two (1, 2, 4, ...): a run's log shows what off did without a report of its own.
+fn off_said(which: usize) {
+    let n = OFF_COUNTS[which].fetch_add(1, Ordering::Relaxed) + 1;
+    if off() && n.is_power_of_two() {
+        let get = |i: usize| OFF_COUNTS[i].load(Ordering::Relaxed);
+        tracing::info!(
+            title_builds_skipped = get(OFF_BUILDS),
+            title_rehydrates_skipped = get(OFF_REHYDRATES),
+            title_copies_skipped = get(OFF_COPIES),
+            sizes_answered_at_build = get(OFF_ANSWERED),
+            sizes_answered_at_copy = get(OFF_SIZE_COPIED),
+            host_builds_recorded = get(HOST_BUILDS),
+            host_copies_recorded = get(HOST_COPIES),
+            "host ray tracing off: what the title asked and what reached the card"
+        );
+    }
+}
+
+/// The post-build slots of the title's staging buffer answered [`OFF_SIZE`] while [`off`]: the
+/// title's copy of one into its readback buffer is answered the same ([`size_copied`]).
+static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// While [`off`], the title's build call on `list` with `count` descriptions at `descs`:
+/// nothing is recorded, and each compacted-size ask ([`post_asks`]) of memory the card owns is
+/// answered [`OFF_SIZE`] after the list has run, as [`give_sizes`] answers it. One elsewhere
+/// is counted and not answered, as there.
+fn answer_off(list: usize, count: u32, descs: *const u8) {
+    let asks: Vec<u64> = (0..u64::from(count.min(4096)))
+        .map(|i| descs as u64 + i * 80)
+        .filter(|&d| read::<u64>(d).is_some_and(|a| a != 0))
+        .flat_map(post_asks)
+        .collect();
+    if asks.is_empty() {
+        return;
+    }
+    let done = crate::list::with_recording(list as crate::object::This, |l, _| {
+        for &dest in &asks {
+            if crate::pieces::holds(dest, 8) {
+                crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
+                continue;
+            }
+            if !crate::regions::owned(dest as usize, 8) {
+                C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            crate::bufobj::destination(dest as usize, 8);
+            l.defer_write(dest as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
+            OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest);
+            C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+            off_said(OFF_ANSWERED);
+        }
+    });
+    if done.is_none() {
+        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -241,12 +409,27 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    if off() {
+        tracing::info!("host ray tracing: off, only the empty top level is bound");
+    } else {
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    }
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = match counts_heap_for(true) {
+        CountsHeap::CpuShared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            (counts, data as usize)
+        }
+        CountsHeap::DeviceLocal => unreachable!(),
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = match counts_heap_for(false) {
+        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
+        CountsHeap::CpuShared => unreachable!(),
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -260,7 +443,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -310,6 +493,29 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+/// Heap selection for `Ready::counts` (`u252`).
+///
+/// Only `diagnostics` builds read `counts_data` on the CPU (every 5 s). Non-diagnostics
+/// builds bind `counts` exclusively as a GPU root UAV, so allocating it in device-local
+/// `DEFAULT` VRAM avoids PCIe L0 atomic serialization when full-screen RT replacement
+/// shaders (6 V-buffer passes) and `INSTANCES` execute `InterlockedAdd` on `u252`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
+    if diagnostics {
+        CountsHeap::CpuShared
+    } else {
+        CountsHeap::DeviceLocal
+    }
+}
 
 // ---- the pool ----
 
@@ -915,6 +1121,12 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
+    if OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
+        l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
+        C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+        off_said(OFF_SIZE_COPIED);
+        return true;
+    }
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
     };
@@ -1086,6 +1298,15 @@ struct LiveGpu {
 
 /// Carves a disjoint slice from the active [`LiveSlab`] (allocating a new slab only when the
 /// current one is full) and populates it with `table` and `offsets`.
+///
+/// Memory lifetime bound: `upload_live_tables` only runs in [`live`] when a top-level build
+/// observes a newer [`BOTTOMS`] generation (not on every individual BLAS insertion). Even with
+/// 2,000 live bottom levels (~40 KiB per snapshot), a single 2 MiB slab holds ~51 rebuilds
+/// (~15+ frames at 1–3 TLAS rebuilds/frame). Recorded command lists hold the underlying
+/// `ID3D12Resource` via `l.keep(res)`, and once the cursor and last [`Live`] referencing a slab
+/// drop, `LiveSlab::drop` calls `host::retire` so the resource is released as soon as running
+/// submissions finish — keeping resident slab memory bounded to the active slab plus any slab
+/// retired by in-flight frames (typically <= 2 slabs / 4 MiB).
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
     let existing = {
@@ -2205,6 +2426,11 @@ struct Job {
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
+    if off() {
+        off_said(OFF_BUILDS);
+        answer_off(list, count, descs);
+        return;
+    }
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
@@ -2322,6 +2548,10 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
+    if off() {
+        off_said(OFF_REHYDRATES);
+        return;
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -2358,6 +2588,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
+    if off() {
+        off_said(OFF_COPIES);
+        return;
+    }
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
@@ -2451,6 +2685,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
+        off_said(HOST_COPIES);
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
@@ -2689,7 +2924,13 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    Ok(Header {
+        top,
+        flags: effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
+        count,
+        descs,
+    })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -3099,22 +3340,99 @@ fn needs_pool_barrier(emitted: &mut bool, seen_arrays: &mut Vec<u64>, array_at: 
     }
 }
 
-/// Whether all destination addresses in `dests` are pairwise distinct.
-fn all_distinct_u64(dests: &[u64]) -> bool {
-    if dests.len() <= 1 {
+/// Whether all keys extracted from `items` are pairwise distinct without
+/// allocating for batches of up to 32 elements.
+fn all_distinct_by<T>(items: &[T], key: impl Fn(&T) -> u64) -> bool {
+    if items.len() <= 1 {
         return true;
     }
-    if dests.len() <= 32 {
-        for i in 1..dests.len() {
-            if dests[..i].contains(&dests[i]) {
+    if items.len() <= 32 {
+        for i in 1..items.len() {
+            let k = key(&items[i]);
+            if items[..i].iter().any(|prev| key(prev) == k) {
                 return false;
             }
         }
         true
     } else {
-        let mut seen = std::collections::HashSet::with_capacity(dests.len());
-        dests.iter().all(|&d| seen.insert(d))
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
+        items.iter().all(|item| seen.insert(key(item)))
     }
+}
+
+/// Snapshot of an existing `MAP` entry cloned under `map_read()` so placement
+/// (`Lease::take`) runs strictly outside `MAP`.
+type MappedSnap = (bool, bool, u64, ID3D12Resource, u64, Option<Arc<Lease>>);
+
+/// Per-job preparation outcome shared by the single-job and batched-`MAP`
+/// paths in [`record_jobs`] so the two paths cannot diverge.
+enum JobPrep {
+    Drop,
+    Ready {
+        flags: u32,
+        placed: Option<(ID3D12Resource, u64, Option<Arc<Lease>>)>,
+    },
+}
+
+/// Single-vector slot reused in place across the read-prep (`Mapped`) and
+/// placement (`Prepped`) phases of [`record_jobs`]'s batched-`MAP` path.
+enum BatchSlot {
+    Mapped(Option<MappedSnap>),
+    Prepped(JobPrep),
+}
+
+/// Whether `job` must be dropped early (missing top-level instance array or
+/// host instance table) before consulting `MAP` or placing a destination.
+#[inline]
+fn drops_early(job: &Job, has_instances: bool) -> bool {
+    job.top && job.count > 0 && (job.array.is_none() || !has_instances)
+}
+
+/// Resolves effective build flags, returning `(flags, downgraded)` when an
+/// `ALLOW_UPDATE`/`PERFORM_UPDATE` (`0x20`) request has no matching updatable
+/// mapped structure and must fall back to a full build.
+#[inline]
+fn resolve_job_flags(job_top: bool, flags: u32, mapped_top_updatable: Option<(bool, bool)>) -> (u32, bool) {
+    if flags & 0x20 != 0 && !mapped_top_updatable.is_some_and(|(top, updatable)| top == job_top && updatable) {
+        (flags & !0x20, true)
+    } else {
+        (flags, false)
+    }
+}
+
+/// Resolves early-drop refusals, update-flag downgrade, and destination
+/// placement (`block`, in-place `Lease`, or fresh `Lease::take`) for one job.
+/// Shared by both the single-job and batched-`MAP` paths; caller MUST NOT hold
+/// `MAP`.
+fn prep_job(job: &Job, has_instances: bool, mapped: Option<MappedSnap>) -> JobPrep {
+    if drops_early(job, has_instances) {
+        if job.array.is_some() {
+            Refusal::NoCopy.count();
+        }
+        return JobPrep::Drop;
+    }
+    let (flags, downgraded) = resolve_job_flags(job.top, job.flags, mapped.as_ref().map(|s| (s.0, s.1)));
+    if downgraded {
+        C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+    }
+    // (buffer, address, the structure's range of a slab) it is built into. One the
+    // title allocated: at its destination, in its block ([`placed`]), the console's
+    // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
+    // structure, [`Lease`]): into the mapped one's range where that is one and large
+    // enough (the console's rehydrate is in place too, at the same address), else into
+    // a new range, and the mapped one's goes back when the new one replaces it.
+    let placed = match &job.block {
+        Some(block) => Some((block.clone(), job.dest, None)),
+        None => match mapped.filter(|s| s.0 == job.top && s.2 >= job.info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+            Some(s) => {
+                C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                Some((s.3, s.4, s.5))
+            }
+            None => Lease::take(job.info.ResultDataMaxSizeInBytes)
+                .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
+        },
+    };
+    JobPrep::Ready { flags, placed }
 }
 
 /// O(1) cursor lookup for strictly ascending keys in `tables`.
@@ -3315,100 +3633,55 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     {
-        // When all jobs in a batch target distinct destinations (the common case for multi-BLAS
-        // streaming and TLAS batches), acquire `MAP` once for read prep and once for all writes
-        // (keeping `Lease::take` strictly outside `MAP` per lock order).
-        let dests: Vec<u64> = jobs.iter().map(|j| j.dest).collect();
-        let batch_map = jobs.len() > 1 && all_distinct_u64(&dests);
-        type MappedSnap = (bool, bool, u64, ID3D12Resource, u64, Option<Arc<Lease>>);
-        let mut batch_placed: Vec<Option<(ID3D12Resource, u64, Option<Arc<Lease>>)>> = Vec::new();
-        let mut batch_flags: Vec<u32> = Vec::new();
-        let mut batch_drop: Vec<bool> = Vec::new();
+        // When all jobs in a multi-job batch target distinct destinations (the common case for
+        // multi-BLAS streaming and TLAS batches), acquire `MAP` once for read prep and once for
+        // all writes (keeping `Lease::take` strictly outside `MAP` per lock order). All batch
+        // prep state lives in a single `Vec<BatchSlot>` reused in place across phases, with zero
+        // extra allocations on the single-job path.
+        let batch_map = jobs.len() > 1 && all_distinct_by(&jobs, |j| j.dest);
+        let mut batch_slots: Vec<BatchSlot> = Vec::new();
         if batch_map {
             let need_read = jobs.iter().any(|j| j.block.is_none() || j.flags & 0x20 != 0);
-            let mapped_all: Vec<Option<MappedSnap>> = if need_read {
+            batch_slots.reserve_exact(jobs.len());
+            if need_read {
                 let m = map_read();
-                jobs.iter()
-                    .map(|job| {
-                        if job.block.is_some() && job.flags & 0x20 == 0 {
-                            return None;
-                        }
+                for job in &jobs {
+                    let mapped = if job.block.is_some() && job.flags & 0x20 == 0 {
+                        None
+                    } else {
                         m.as_ref()
                             .and_then(|m| m.get(&job.dest))
                             .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()))
-                    })
-                    .collect()
+                    };
+                    batch_slots.push(BatchSlot::Mapped(mapped));
+                }
             } else {
-                vec![None; jobs.len()]
-            };
-            batch_placed.reserve(jobs.len());
-            batch_flags.reserve(jobs.len());
-            batch_drop.reserve(jobs.len());
+                batch_slots.resize_with(jobs.len(), || BatchSlot::Mapped(None));
+            }
             let mut tc = 0usize;
-            for ((k, job), mapped) in jobs.iter().enumerate().zip(mapped_all) {
+            for ((k, job), slot) in jobs.iter().enumerate().zip(&mut batch_slots) {
                 let instances = next_table(&tables, &mut tc, k);
-                if job.top && job.count > 0 && job.array.is_none() {
-                    batch_placed.push(None);
-                    batch_flags.push(job.flags);
-                    batch_drop.push(true);
-                    continue;
-                }
-                if job.top && job.count > 0 && instances.is_none() {
-                    Refusal::NoCopy.count();
-                    batch_placed.push(None);
-                    batch_flags.push(job.flags);
-                    batch_drop.push(true);
-                    continue;
-                }
-                let mut flags = job.flags;
-                let update = flags & 0x20 != 0;
-                if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
-                    C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                    flags &= !0x20;
-                }
-                let placed = match &job.block {
-                    Some(block) => Some((block.clone(), job.dest, None)),
-                    None => match mapped.filter(|s| s.0 == job.top && s.2 >= job.info.ResultDataMaxSizeInBytes && s.5.is_some()) {
-                        Some(s) => {
-                            C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
-                            Some((s.3, s.4, s.5))
-                        }
-                        None => Lease::take(job.info.ResultDataMaxSizeInBytes)
-                            .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
-                    },
+                let mapped = match std::mem::replace(slot, BatchSlot::Prepped(JobPrep::Drop)) {
+                    BatchSlot::Mapped(m) => m,
+                    BatchSlot::Prepped(_) => None,
                 };
-                batch_placed.push(placed);
-                batch_flags.push(flags);
-                batch_drop.push(false);
+                *slot = BatchSlot::Prepped(prep_job(job, instances.is_some(), mapped));
             }
         }
+        let mut batch_iter = batch_slots.into_iter();
         let mut batch_guard = batch_map.then(map);
         let mut table_cursor = 0usize;
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = next_table(&tables, &mut table_cursor, k);
-            let (flags, placed) = if batch_map {
-                if batch_drop[k] {
-                    if let Some(m) = batch_guard.as_mut().and_then(|g| g.as_mut()) {
-                        gone(m, job.dest);
-                    }
-                    continue;
+            let prep = if batch_map {
+                match batch_iter.next() {
+                    Some(BatchSlot::Prepped(p)) => p,
+                    _ => JobPrep::Drop,
                 }
-                (batch_flags[k], batch_placed[k].take())
             } else {
-                if job.top && job.count > 0 && job.array.is_none() {
-                    // No room for its instance array (counted).
-                    map().as_mut().and_then(|m| gone(m, job.dest));
-                    continue;
-                }
-                if job.top && job.count > 0 && instances.is_none() {
-                    Refusal::NoCopy.count();
-                    map().as_mut().and_then(|m| gone(m, job.dest));
-                    continue;
-                }
-                // The structure mapped there now (its level, whether it takes updates, its size,
-                // buffer and address, its range of a slab): skip `map_read()` when neither an
-                // update check nor a slab lookup needs it.
-                let mapped = if job.block.is_some() && job.flags & 0x20 == 0 {
+                // Skip `map_read()` when the job will drop early or when neither an update check
+                // nor a slab lookup needs it.
+                let mapped = if drops_early(job, instances.is_some()) || (job.block.is_some() && job.flags & 0x20 == 0) {
                     None
                 } else {
                     map_read()
@@ -3416,30 +3689,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         .and_then(|m| m.get(&job.dest))
                         .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()))
                 };
-                let mut flags = job.flags;
-                let update = flags & 0x20 != 0;
-                if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
-                    C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                    flags &= !0x20;
-                }
-                // (buffer, address, the structure's range of a slab) it is built into. One the
-                // title allocated: at its destination, in its block ([`placed`]), the console's
-                // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
-                // structure, [`Lease`]): into the mapped one's range where that is one and large
-                // enough (the console's rehydrate is in place too, at the same address), else into
-                // a new range, and the mapped one's goes back when the new one replaces it.
-                let placed = match &job.block {
-                    Some(block) => Some((block.clone(), job.dest, None)),
-                    None => match mapped.filter(|s| s.0 == job.top && s.2 >= job.info.ResultDataMaxSizeInBytes && s.5.is_some()) {
-                        Some(s) => {
-                            C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
-                            Some((s.3, s.4, s.5))
+                prep_job(job, instances.is_some(), mapped)
+            };
+            let (flags, placed) = match prep {
+                JobPrep::Drop => {
+                    match batch_guard.as_mut() {
+                        Some(g) => {
+                            if let Some(m) = g.as_mut() {
+                                gone(m, job.dest);
+                            }
                         }
-                        None => Lease::take(job.info.ResultDataMaxSizeInBytes)
-                            .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
-                    },
-                };
-                (flags, placed)
+                        None => {
+                            map().as_mut().and_then(|m| gone(m, job.dest));
+                        }
+                    }
+                    continue;
+                }
+                JobPrep::Ready { flags, placed } => (flags, placed),
             };
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
@@ -3679,6 +3945,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            off_said(HOST_BUILDS);
         }
         // Single post-build barrier: flush acceleration-structure UAV writes and (when present)
         // transition the compacted-size post-build buffer to COPY_SOURCE in the same call.
@@ -5338,7 +5605,9 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::{all_distinct_u64, live_parts, live_table_layout, needs_pool_barrier, next_table};
+    use super::{
+        all_distinct_by, live_parts, live_table_layout, needs_pool_barrier, next_table, resolve_job_flags,
+    };
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
@@ -5492,16 +5761,16 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn all_distinct_u64_covers_small_and_large_batches() {
-        assert!(all_distinct_u64(&[]));
-        assert!(all_distinct_u64(&[42]));
-        assert!(all_distinct_u64(&[1, 2, 3, 4]));
-        assert!(!all_distinct_u64(&[1, 2, 3, 2]));
+    fn all_distinct_by_covers_small_and_large_batches() {
+        assert!(all_distinct_by(&[] as &[u64], |&d| d));
+        assert!(all_distinct_by(&[42u64], |&d| d));
+        assert!(all_distinct_by(&[1u64, 2, 3, 4], |&d| d));
+        assert!(!all_distinct_by(&[1u64, 2, 3, 2], |&d| d));
         let big_unique: Vec<u64> = (0..64).collect();
-        assert!(all_distinct_u64(&big_unique));
+        assert!(all_distinct_by(&big_unique, |&d| d));
         let mut big_dup = big_unique;
         big_dup[63] = 7;
-        assert!(!all_distinct_u64(&big_dup));
+        assert!(!all_distinct_by(&big_dup, |&d| d));
     }
 
     #[test]
@@ -5512,5 +5781,83 @@ mod live_parts_tests {
             let expected = tables.iter().find(|t| t.0 == k).map(|t| &t.1);
             assert_eq!(next_table(&tables, &mut cursor, k), expected);
         }
+    }
+
+    #[test]
+    fn resolve_job_flags_downgrades_only_incompatible_updates() {
+        // Non-update build flags are never downgraded regardless of mapped state.
+        assert_eq!(resolve_job_flags(false, 0x04, None), (0x04, false));
+        assert_eq!(resolve_job_flags(true, 0x04, Some((false, false))), (0x04, false));
+        // Update flag (0x20) preserved only when mapped level matches and is updatable.
+        assert_eq!(resolve_job_flags(false, 0x25, Some((false, true))), (0x25, false));
+        assert_eq!(resolve_job_flags(true, 0x25, Some((true, true))), (0x25, false));
+        // Missing, wrong-level, or non-updatable mapped entry strips 0x20 and flags downgrade.
+        assert_eq!(resolve_job_flags(false, 0x25, None), (0x05, true));
+        assert_eq!(resolve_job_flags(false, 0x25, Some((true, true))), (0x05, true));
+        assert_eq!(resolve_job_flags(false, 0x25, Some((false, false))), (0x05, true));
+    }
+
+    #[test]
+    fn effective_flags_overrides_tlas_and_dynamic_blas_only_when_enabled() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
+            effective_flags, rt_env_opt_in,
+        };
+
+        assert!(rt_env_opt_in(Some("1")));
+        assert!(rt_env_opt_in(Some(" on ")));
+        assert!(rt_env_opt_in(Some("TRUE")));
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!rt_env_opt_in(off), "{off:?}");
+        }
+
+        let dynamic_raw = ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
+        let static_raw = ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
+
+        // Disabled: only masks to 0x3F.
+        assert_eq!(effective_flags(true, dynamic_raw, false, false), dynamic_raw & 0x3F);
+        assert_eq!(effective_flags(false, dynamic_raw, false, false), dynamic_raw & 0x3F);
+
+        // TLAS enabled: clears PREFER_FAST_TRACE and sets PREFER_FAST_BUILD on TLAS only.
+        assert_eq!(
+            effective_flags(true, dynamic_raw, true, false),
+            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_flags(false, dynamic_raw, true, false), dynamic_raw & 0x3F);
+
+        // Dynamic BLAS enabled: ALLOW_UPDATE and PERFORM_UPDATE BLASes force PREFER_FAST_BUILD;
+        // static BLASes stay on PREFER_FAST_TRACE.
+        assert_eq!(
+            effective_flags(false, dynamic_raw, false, true),
+            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        let update_raw = PERFORM_UPDATE | PREFER_FAST_TRACE;
+        assert_eq!(
+            effective_flags(false, update_raw, false, true),
+            (update_raw & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_flags(false, static_raw, false, true), static_raw & 0x3F);
+    }
+
+    #[test]
+    fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
+        use super::{
+            COUNT_DWORDS, COUNTS_BYTES, COUNTS_DWORDS, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT,
+            counts_heap_for,
+        };
+
+        assert_eq!(counts_heap_for(false), CountsHeap::DeviceLocal);
+        assert_eq!(counts_heap_for(true), CountsHeap::CpuShared);
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::DeviceLocal);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::CpuShared);
+
+        // Buffer must cover both translated-site + instance-miss counters and the 16 replacement
+        // position counters starting at byte 34000 (RT_COUNTS_AT).
+        assert_eq!(COUNTS_BYTES, u64::from(COUNTS_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
+        assert_eq!(POSITION_COUNTS_AT * 4, 34000);
     }
 }
