@@ -68,7 +68,7 @@ const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// tells a `clwb` (it reads no further than the page).
 const CALLER_READS: u64 = 15;
 /// The emulated count from which every power of two is reported.
-const REPORT_FROM: u64 = 1 << 16;
+const REPORT_FROM: u64 = 1 << 10;
 
 /// The arithmetic flags in RFLAGS.
 const CF: u32 = 1 << 0;
@@ -547,6 +547,9 @@ thread_local! {
 /// Exceptions handled (diagnostics).
 #[cfg(windows)]
 static EMULATED: AtomicU64 = AtomicU64::new(0);
+/// Emulated count per kind, by the bit index of [`Op::kind`].
+#[cfg(windows)]
+static BY_KIND: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
@@ -628,16 +631,19 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         return 0;
     }
     let (name, bit) = op.kind();
+    BY_KIND[bit.trailing_zeros() as usize].fetch_add(1, Relaxed);
     if LOGGED.load(Relaxed) & bit == 0 && LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
-        tracing::debug!(
+        tracing::info!(
             at = format_args!("{rip:#x}"),
             "console instruction: emulating {name}"
         );
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
-        tracing::debug!(
+        let by_kind: [u64; 10] = std::array::from_fn(|i| BY_KIND[i].load(Relaxed));
+        tracing::info!(
             emulated = count,
+            by_kind = ?by_kind,
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
