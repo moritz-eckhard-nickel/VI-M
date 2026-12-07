@@ -16,7 +16,7 @@ param(
     [string]$To = 'E:\gta6\VI-M-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
     [string]$DataFrom = '',
-    [string]$Label = 'VI-M 9',
+    [string]$Label = 'VI-M 10',
     [string]$Exe = '',
     [switch]$NoCacheCopy
 )
@@ -56,7 +56,8 @@ foreach ($f in 'series-s.cmd', 'series-x.cmd', 'spielordner.cmd', 'README-VI-M.t
 # Kept when already there: the player's own.
 # The larp package's game folder is only the folder the first start's window opens at
 # (game-dir-vorschlag.txt): the first start asks where the game is and writes game-dir.txt itself.
-foreach ($pair in @(@((Join-Path $PSScriptRoot 'options.ini'), 'options.ini'), @((Join-Path $From 'game-dir.txt'), 'game-dir-vorschlag.txt'),
+foreach ($pair in @(@((Join-Path $PSScriptRoot 'options.ini'), 'options.ini'), @((Join-Path $PSScriptRoot 'controls-vorlage.ini'), 'controls.ini'),
+        @((Join-Path $From 'game-dir.txt'), 'game-dir-vorschlag.txt'),
         @((Join-Path $From 'controls.example.ini'), 'controls.example.ini'))) {
     $dst = Join-Path $To $pair[1]
     if (-not (Test-Path $dst) -and (Test-Path $pair[0])) { Copy-Item -LiteralPath $pair[0] -Destination $dst }

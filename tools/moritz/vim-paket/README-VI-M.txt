@@ -1,4 +1,4 @@
-VI-M 9 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 10 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,19 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 10 (7.12.): larp v1.2.3 und bessere Maus-und-Tastatur-Steuerung.
+  - ERSTER START: Die Shader werden am Menue neu gebaut, rund 50 Minuten (wie bei VI-M 8).
+    Spiel dabei offen lassen; Schliessen behaelt, was fertig ist.
+  - Steuerung: controls.ini in diesem Ordner. Im Auto jetzt W Gas, S Bremse/Rueckwaerts,
+    A/D lenken, Leertaste Handbremse, G Hupe, H Licht, Q Radio. Die Kamera im Auto bleibt
+    kurz, wo du sie hindrehst. Zu Fuss alles wie bisher, dazu G = langsam gehen und linke
+    Maus = Schlag ohne Waffe. Im Flugzeug W/S/A/D/Q/E. Aendern: F10 > Steuerung oder die
+    Datei mit dem Editor. F5 = im Notfall die Belegung zu Fuss erzwingen.
+  - Haengende Maustasten und ein aus dem Fenster rutschender Mauszeiger werden repariert.
+  - larp v1.2.3: rund 100 Aenderungen (weniger Arbeit pro Bild, Fehlerbehebungen).
+Wenn VI-M 10 Aerger macht: bin\larp.exe.vim9 ist VI-M 9 (dann wird der Shader-Vorrat aber
+wieder umgebaut). VI-M 4 Stable liegt unveraendert in E:\gta6\VI-M-4-Stable.
 
 VI-M 9 (Nachtarbeit 7.12.): weniger CPU-Last, Shader unveraendert, KEIN Neubau am Menue.
   - Der NVIDIA-Treiber uebersetzt im Spiel Shader im Hintergrund nach und frass damit

@@ -2759,16 +2759,6 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_on_unless_zero() {
-        assert!(parse_keep_world_load(None));
-        assert!(parse_keep_world_load(Some("1")));
-        assert!(parse_keep_world_load(Some("")));
-        assert!(parse_keep_world_load(Some("junk")));
-        assert!(!parse_keep_world_load(Some("0")));
-        assert!(!parse_keep_world_load(Some(" 0 ")));
-    }
-
-    #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
@@ -3111,32 +3101,6 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
-    }
-}
-
-#[cfg(test)]
-mod leave_out_tests {
-    use super::parse_leave_out;
-
-    #[test]
-    fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
-        let (hashes, invalid) = parse_leave_out(Some(
-            " 0xC10E7D95D8266D2A, 0X43FC2AF1F70920F1, c10e7d95d8266d2a, ",
-        ));
-        assert_eq!(hashes, [
-            "c10e7d95d8266d2a",
-            "43fc2af1f70920f1",
-        ]);
-        assert!(invalid.is_empty());
-    }
-
-    #[test]
-    fn reports_non_hash_tokens_and_ignores_empty_entries() {
-        let (hashes, invalid) = parse_leave_out(Some(" , all,not-a-hash,0x,1234, "));
-        assert!(hashes.is_empty());
-        assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
-        assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
-        assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
     }
 }
 

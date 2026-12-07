@@ -31,6 +31,41 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-7` | VI-M 7: larp main `c8cbcec70`, 10 weitere PRs; Shader unverändert, kein Neubau |
 | `vim-8` | VI-M 8: VI-M 7 plus #1691 (neun Rechen-Shader genau für 32er-Wellen); Shader-Vorrat neu |
 | `vim-9` | VI-M 9: weniger CPU-Last (Treiber-Hintergrund-Threads auf einen Kern, Fat-LTO-Bau); Shader unverändert |
+| `vim-10` | VI-M 10: larp main `018661f50` (v1.2.3), Maus-und-Tastatur-PRs, eigene `controls.ini`; Shader-Vorrat neu |
+
+## VI-M 10 (2026-12-07)
+
+VI-M 9 plus larp main `018661f50` (v1.2.3, 117 Commits seit `c8cbcec70`) und sechs Eingabe-PRs.
+Zweig `vim-10`, danach in `main`. **Der Shader-Übersetzer hat sich geändert** (larp #1769, #1679):
+der erste Start baut den Vorrat am Menü neu (wie bei VI-M 6 und 8, etwa 50 Minuten).
+
+Konflikte (rund 150 Stellen in 35 Dateien), Regel „larps Lösung gewinnt, außer unsere ist wirklich besser“:
+- larps Endfassung statt unserer früheren Fassung desselben PRs: #1537 (`bufobj.rs`), #1477
+  (`indirect.rs`, unser Viertel-Teilen der Dispatches wieder drauf), #1566 (`finals.rs`, ersetzt
+  #1025), #1585 (`xma.rs`), #1602 (`heapfeed.rs`, ersetzt das ältere #936; #1256 wieder drauf),
+  #1526 (`regions.rs`, ersetzt #868 und die O(1)-Teile dort; die Klemm-Korrekturen wieder drauf),
+  #1629 (`waits.rs`, Spin-Park und Pro-Audio-Takt wieder drauf), #967 (`LARP_KEEP_WORLD_LOAD` ist bei
+  larp jetzt opt-in; `launch.ps1` setzt `1`, wie VI-M es bisher hatte).
+- Unsere behalten: Tonpfad (`apu.rs`, `audio.rs`, `dsp.rs`: Pro-Audio-Klasse, Knister-Fix, Stille
+  überspringen; larps #1585-Teile dort nicht), `fread` und BCPack-Umbau, DirectStorage-Worker (larps
+  #1549 nicht), das neuere #1122 (automatisches Streaming-Budget nach physischem Kartenspeicher), die
+  Shader-Tabellen von VI-M 8 (#432 und #1691-Commit), die Bitset-Slotringe in `descriptor/host.rs`
+  mit larps #1735-Korrektur hineingebaut, F1 neben F10 beim Loslassen der Maus (#1315), der Takt
+  der Treiber-Hintergrund-Threads.
+- Beide: `xmem.rs` (#727 geclusterte Seiten und #1491 Zählung; unser Typ heißt `PhysReservation`),
+  `memory.rs`, `cardzones.rs`, `pipeline/make.rs` (unsere Warte-Statistik und larps `BLOCKED_US`).
+
+Eingabe-PRs (je ein Merge-Commit): #1889 (Maustasten, deren Loslassen das Fenster nie bekam, werden
+losgelassen), #1890 (Mauszeiger-Klemme zurück, wenn Windows sie fallen lässt), #1891 (opt-in
+`smooth_movement`), #1954 (Leertaste springt auf Booten auch mit Tastatur-Fahren), #2151, #2152
+(weniger Arbeit beim Abfragen von Tastatur und PlayStation-Pad). Nicht genommen: #2090 (unsere Suche
+findet `data\7952987A\controls.ini` schon), #1721 (opt-in Blickmodell), #1871 (FOV, groß).
+
+**Maus und Tastatur:** neu `tools/moritz/vim-paket/controls-vorlage.ini`, `paket.ps1` legt sie als
+`controls.ini` in den Spielordner, wenn dort keine liegt. Inhalt: `keyboard_driving = 1` (am Steuer
+W/S Gas/Bremse statt X/Z, Leertaste Handbremse), `vehicle_auto_center = auto`, Hupe G, Licht H, Radio
+Q, langsam gehen G, linke Maus schlägt ohne Waffe, Flugtasten wie im Classic-Profil. Zu Fuß bleibt
+larps Standardbelegung. Grund: Moritz, „im auto mit x vorwärts ist echt kacke“.
 
 ## VI-M 9 (2026-12-07, Nachtarbeit)
 

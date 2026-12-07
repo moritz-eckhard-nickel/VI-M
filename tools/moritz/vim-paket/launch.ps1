@@ -145,6 +145,14 @@ $env:LARP_SCRATCH_ON_CARD = '0'
 # Turns the driver's background recompiles off entirely; works only with Windows' developer mode on:
 # $env:LARP_D3D12_BACKGROUND = 'off'
 #
+# --- VI-M 10 --------------------------------------------------------------------------------------
+# larp v1.2.3 made keeping the pipelines of the world's load opt-in; VI-M keeps them, as before
+# ('0' = as larp has it).
+$env:LARP_KEEP_WORLD_LOAD = '1'
+# Mouse and keyboard: controls.ini in this folder (W/S gas and brake at the wheel, see README).
+# On foot the movement keys eased like a thumbstick (for minigames with both sticks; feels softer):
+# $env:LARP_SMOOTH_MOVEMENT = '1'
+#
 # --- to try, one at a time (remove the # in front) -------------------------------------------------
 # Draws are left out from the first second of play on, not only after 90 s:
 # $env:LARP_PIPELINE_DROP_AFTER_S = '0'
