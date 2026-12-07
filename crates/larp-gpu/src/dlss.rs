@@ -348,7 +348,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset defaulted on pre-Ada NVIDIA GPUs.
+const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2 preset defaulted on Ada+ NVIDIA GPUs.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -890,20 +892,22 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+const fn default_preset(pre_ada_nvidia: bool) -> u32 {
+    if pre_ada_nvidia { PRESET_E } else { PRESET_M }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else E on Turing/Ampere and M on Ada+.
+fn resolve_preset(value: Option<&str>, pre_ada_nvidia: bool) -> u32 {
+    let fallback = default_preset(pre_ada_nvidia);
+    let Some(v) = value.map(str::trim) else {
+        return fallback;
+    };
+    match v.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+            _ => fallback,
+        },
     }
 }
 
@@ -1014,7 +1018,10 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let pre_ada_nvidia = host.is_pre_ada_nvidia();
+    let env_preset = std::env::var("LARP_DLSS_PRESET").ok();
+    let preset = resolve_preset(env_preset.as_deref(), pre_ada_nvidia);
+    let auto_pre_ada = env_preset.is_none() && pre_ada_nvidia;
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1028,9 +1035,10 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}{}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if auto_pre_ada { " (default for pre-Ada NVIDIA)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1847,7 +1855,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, sanitize_jitter, sanitize_scalars};
+    use super::{History, PRESET_E, PRESET_M, parse_negate_jitter, resolve_preset, sanitize_jitter, sanitize_scalars};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1904,6 +1912,18 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn resolve_preset_defaults_pre_ada_nvidia_to_e_and_honors_explicit_overrides() {
+        assert_eq!(resolve_preset(None, true), PRESET_E);
+        assert_eq!(resolve_preset(None, false), PRESET_M);
+        assert_eq!(resolve_preset(Some("invalid"), true), PRESET_E);
+        assert_eq!(resolve_preset(Some("invalid"), false), PRESET_M);
+        assert_eq!(resolve_preset(Some("M"), true), PRESET_M);
+        assert_eq!(resolve_preset(Some(" e "), false), PRESET_E);
+        assert_eq!(resolve_preset(Some("K"), true), 11);
+        assert_eq!(resolve_preset(Some("13"), true), 13);
     }
 
     #[test]
