@@ -1,4 +1,4 @@
-VI-M 13 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 13.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,12 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 13.1 (8.12. nachts): Ton.
+  - Der Hall (Faltung) wird nicht mehr im Ton-Thread des Spiels gerechnet, sondern in eigenen
+    Threads (larp #2791, nur dieser Teil). Gegen Knistern in Schiessereien. Hall ganz aus:
+    LARP_DSP_REVERB=0 in launch.ps1.
+  - Alter Stand: bin\larp.exe.vim13.
 
 VI-M 13 (7./8.12. nachts): neuer larp-Stand und ausgewaehlte PRs.
   - ERSTER START: Shader werden neu gebaut (zuletzt ~15 Min). Spiel offen lassen.
