@@ -12677,7 +12677,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -12687,24 +12686,22 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open `ID3D12GraphicsCommandList7` (inherits List2); the
+        // buffer is the list's own and in the common state at the start of
+        // every recording.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -12891,17 +12888,13 @@ impl HostList {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
-        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
-    }
-
-    /// Keeps two objects alive until the list is reset under a single lock.
-    pub(crate) fn keep_pair(&self, a: &impl Interface, b: &impl Interface) {
+    /// Keeps two COM objects alive under a single `deferred` lock acquisition
+    /// (used for `p.pso` + `p.root` on every pipeline state change). Returns
+    /// `true` iff `a` was newly added to this recording's held set.
+    pub(crate) fn keep_two(&self, a: &impl Interface, b: &impl Interface) -> bool {
         let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(a.as_raw() as usize)
-            && let Ok(obj) = a.cast::<windows::core::IUnknown>()
-        {
+        let first_a = deferred.kept_ids.insert(a.as_raw() as usize);
+        if first_a && let Ok(obj) = a.cast::<windows::core::IUnknown>() {
             deferred.kept.push(obj);
         }
         if deferred.kept_ids.insert(b.as_raw() as usize)
@@ -12909,6 +12902,12 @@ impl HostList {
         {
             deferred.kept.push(obj);
         }
+        first_a
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the

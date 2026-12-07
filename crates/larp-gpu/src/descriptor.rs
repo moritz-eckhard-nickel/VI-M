@@ -1488,7 +1488,7 @@ pub(crate) fn sweep_stale_kept() -> usize {
             LAST_ENDED.store(ended, Ordering::Relaxed);
 
             let generations: Vec<u32> = {
-                let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
                 views.list.iter().map(|(_, g)| *g).collect()
             };
             // Take the list-order stamp *after* snapshotting generations so any
