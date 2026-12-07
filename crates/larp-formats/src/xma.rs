@@ -1683,35 +1683,47 @@ fn push_pcm_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
     }
 }
 
+/// Converts 8 `f32` PCM samples to `i32` in `[-32768, 32767]` matching scalar
+/// [`to_i16`] bit-for-bit, including ties-away-from-zero rounding, `±Inf`
+/// saturation, and `NaN -> 0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pcm_to_i32_avx2(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _CMP_ORD_Q, _mm256_add_ps, _mm256_and_ps, _mm256_cmp_ps, _mm256_cvttps_epi32,
+        _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps, _mm256_set1_ps,
+    };
+    let scale = _mm256_set1_ps(32768.0);
+    let lo_bound = _mm256_set1_ps(-32768.0);
+    let hi_bound = _mm256_set1_ps(32767.0);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    // Largest f32 strictly below 0.5: `trunc(c + copysign(0x3effffff, c))` matches
+    // `f32::round` (ties away from zero) for every finite `c` in `[-32768.0, 32767.0]`.
+    let half_down = _mm256_set1_ps(f32::from_bits(0x3eff_ffff));
+    let scaled = _mm256_mul_ps(v, scale);
+    let clamped = _mm256_max_ps(_mm256_min_ps(scaled, hi_bound), lo_bound);
+    let rounded = _mm256_add_ps(clamped, _mm256_or_ps(_mm256_and_ps(clamped, sign_mask), half_down));
+    let non_nan = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
+    _mm256_cvttps_epi32(_mm256_and_ps(rounded, non_nan))
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn push_pcm_mono_avx2(src: &[f32], out: &mut Vec<i16>) {
     use std::arch::x86_64::{
-        __m256i, _mm256_cvtps_epi32, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps,
-        _mm256_packs_epi32, _mm256_permute4x64_epi64, _mm256_set1_ps, _mm256_storeu_si256,
+        __m256i, _mm256_loadu_ps, _mm256_packs_epi32, _mm256_permute4x64_epi64,
+        _mm256_storeu_si256,
     };
     let len = src.len();
-    out.reserve(len);
     let base = out.len();
     let mut i = 0usize;
     while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` and `out` has capacity for `base + len` `i16` elements.
+        // SAFETY: `i + 16 <= len` and caller reserved `base + len` `i16` elements in `out`.
         unsafe {
-            let scale = _mm256_set1_ps(32768.0);
-            let lo_bound = _mm256_set1_ps(-32768.0);
-            let hi_bound = _mm256_set1_ps(32767.0);
-            let a = _mm256_max_ps(
-                _mm256_min_ps(_mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i)), scale), hi_bound),
-                lo_bound,
-            );
-            let b = _mm256_max_ps(
-                _mm256_min_ps(
-                    _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 8)), scale),
-                    hi_bound,
-                ),
-                lo_bound,
-            );
-            let packed = _mm256_packs_epi32(_mm256_cvtps_epi32(a), _mm256_cvtps_epi32(b));
+            let a = pcm_to_i32_avx2(_mm256_loadu_ps(src.as_ptr().add(i)));
+            let b = pcm_to_i32_avx2(_mm256_loadu_ps(src.as_ptr().add(i + 8)));
+            let packed = _mm256_packs_epi32(a, b);
             let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
             _mm256_storeu_si256(out.as_mut_ptr().add(base + i).cast::<__m256i>(), ordered);
         }
@@ -1728,28 +1740,17 @@ unsafe fn push_pcm_mono_avx2(src: &[f32], out: &mut Vec<i16>) {
 #[target_feature(enable = "avx2")]
 unsafe fn push_pcm_stereo_avx2(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
     use std::arch::x86_64::{
-        __m256i, _mm256_cvtps_epi32, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps,
-        _mm256_packs_epi32, _mm256_set1_ps, _mm256_storeu_si256, _mm256_unpackhi_epi32,
+        __m256i, _mm256_loadu_ps, _mm256_packs_epi32, _mm256_storeu_si256, _mm256_unpackhi_epi32,
         _mm256_unpacklo_epi32,
     };
     let len = left.len().min(right.len());
-    out.reserve(len * 2);
     let base = out.len();
     let mut i = 0usize;
     while i + 8 <= len {
-        // SAFETY: `i + 8 <= len` and `out` has capacity for `base + len * 2` `i16` elements.
+        // SAFETY: `i + 8 <= len` and caller reserved `base + len * 2` `i16` elements in `out`.
         unsafe {
-            let scale = _mm256_set1_ps(32768.0);
-            let lo_bound = _mm256_set1_ps(-32768.0);
-            let hi_bound = _mm256_set1_ps(32767.0);
-            let lv = _mm256_cvtps_epi32(_mm256_max_ps(
-                _mm256_min_ps(_mm256_mul_ps(_mm256_loadu_ps(left.as_ptr().add(i)), scale), hi_bound),
-                lo_bound,
-            ));
-            let rv = _mm256_cvtps_epi32(_mm256_max_ps(
-                _mm256_min_ps(_mm256_mul_ps(_mm256_loadu_ps(right.as_ptr().add(i)), scale), hi_bound),
-                lo_bound,
-            ));
+            let lv = pcm_to_i32_avx2(_mm256_loadu_ps(left.as_ptr().add(i)));
+            let rv = pcm_to_i32_avx2(_mm256_loadu_ps(right.as_ptr().add(i)));
             let lo = _mm256_unpacklo_epi32(lv, rv);
             let hi = _mm256_unpackhi_epi32(lv, rv);
             let packed = _mm256_packs_epi32(lo, hi);
@@ -2821,20 +2822,26 @@ mod tests {
                 let mut right: Vec<f32> = (0..n).map(|_| next_f32()).collect();
                 left[0] = -2.0;
                 left[1] = 2.0;
+                left[2] = f32::NAN;
+                left[3] = f32::INFINITY;
+                left[4] = f32::NEG_INFINITY;
+                left[5] = 0.5 / 32768.0;
+                left[6] = -0.5 / 32768.0;
+                left[7] = 1.5 / 32768.0;
                 right[0] = -1.0;
                 right[1] = 1.0;
+                right[2] = f32::NAN;
+                right[3] = -1.5 / 32768.0;
 
                 let mut mono_s = vec![42i16];
                 let mut mono_v = vec![42i16];
                 for &s in &left {
                     mono_s.push(to_i16(s));
                 }
-                // SAFETY: runtime AVX2 feature check succeeded above.
+                mono_v.reserve(left.len());
+                // SAFETY: runtime AVX2 feature check succeeded above and capacity is reserved.
                 unsafe { push_pcm_mono_avx2(&left, &mut mono_v) };
-                assert_eq!(mono_s.len(), mono_v.len());
-                for i in 0..mono_s.len() {
-                    assert!(mono_s[i].abs_diff(mono_v[i]) <= 1, "mono n={n} i={i}: {} vs {}", mono_s[i], mono_v[i]);
-                }
+                assert_eq!(mono_s, mono_v, "mono exact mismatch n={n}");
 
                 let mut stereo_s = vec![-7i16];
                 let mut stereo_v = vec![-7i16];
@@ -2842,12 +2849,10 @@ mod tests {
                     stereo_s.push(to_i16(l));
                     stereo_s.push(to_i16(r));
                 }
-                // SAFETY: runtime AVX2 feature check succeeded above.
+                stereo_v.reserve(left.len() * 2);
+                // SAFETY: runtime AVX2 feature check succeeded above and capacity is reserved.
                 unsafe { push_pcm_stereo_avx2(&left, &right, &mut stereo_v) };
-                assert_eq!(stereo_s.len(), stereo_v.len());
-                for i in 0..stereo_s.len() {
-                    assert!(stereo_s[i].abs_diff(stereo_v[i]) <= 1, "stereo n={n} i={i}: {} vs {}", stereo_s[i], stereo_v[i]);
-                }
+                assert_eq!(stereo_s, stereo_v, "stereo exact mismatch n={n}");
             }
         }
     }
