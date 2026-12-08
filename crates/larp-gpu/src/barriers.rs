@@ -2095,7 +2095,6 @@ mod host_enhanced_barrier_tests {
     fn sync_none_is_kept_only_with_no_access() {
         let cases = [
             (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
-            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
             (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
             (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
         ];
@@ -2105,6 +2104,12 @@ mod host_enhanced_barrier_tests {
             assert_eq!(sync, SYNC_ALL);
         }
 
+        // VI-M (eccf22e03): a depth texture's unordered access with sync NONE
+        // is no access at all (the barrier Close() refused), not widened.
+        assert_eq!(
+            side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_NONE, true),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
         assert_eq!(
             side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
             (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
