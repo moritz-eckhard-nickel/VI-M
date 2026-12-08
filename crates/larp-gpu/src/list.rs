@@ -3832,6 +3832,7 @@ mod queue_tests {
         // Nothing left to let go, also when the list is freed.
         drop(kept);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[cfg(test)]

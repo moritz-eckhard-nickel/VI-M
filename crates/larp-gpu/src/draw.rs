@@ -8615,6 +8615,7 @@ mod watch_bucket_tests {
         picks.slots_meeting(&changes, &mut got);
         assert_eq!(got.len(), 64);
         assert_eq!(picks.seen_watches.capacity(), cap_after_first);
+    }
 }
 
 #[cfg(test)]
