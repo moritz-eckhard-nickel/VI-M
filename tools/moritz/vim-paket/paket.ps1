@@ -79,14 +79,17 @@ foreach ($dir in 'data', 'cache') {
     Copy-Item -LiteralPath $src -Destination $dst -Recurse
 }
 
-# A data folder without settings of its own gets VI-M's (motion blur and frame generation off,
-# 1664x936 with the upscaler at performance, Reflex boost): a folder that has some keeps them.
+# A data folder without settings of its own gets VI-M's: Moritz's own settings of 2026-12-08
+# (RTX 3060 12 GB, DLSS balanced, frame generation 2x, cap 30 in options.ini, GI medium, people
+# and hair high, no stretching). A folder that has some keeps them.
 $titleData = Join-Path $To 'data\7952987A'
-$settings = Join-Path $titleData 'settings.ini'
-if (-not (Test-Path $settings)) {
-    New-Item -ItemType Directory -Force $titleData | Out-Null
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'settings-vorlage.ini') -Destination $settings
-    Write-Host "settings: VI-M's template written to $settings"
+New-Item -ItemType Directory -Force $titleData | Out-Null
+foreach ($pair in @(@('settings-vorlage.ini', 'settings.ini'), @('menu_style-vorlage.ini', 'menu_style.ini'))) {
+    $dst = Join-Path $titleData $pair[1]
+    if (-not (Test-Path $dst)) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $pair[0]) -Destination $dst
+        Write-Host "settings: VI-M's template written to $dst"
+    }
 }
 
 $head = (& git -C $repo rev-parse --short HEAD).Trim()
