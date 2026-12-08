@@ -40,6 +40,7 @@ PCIe x16. Je Lauf ~5 min, Bilder alle 5 s. Zahlen aus den Frame-Zeilen ab 20 s n
 | `LARP_SCRATCH_ON_CARD=1` | +5 gegen CARD_TIMES-Basis | schlechter, VI-M-7-Entscheidung bleibt |
 | `card_budget` 4096 aus `menu_style.ini` weg | +3 gegen CARD_TIMES-Basis | auch ohne Grenze 0 Host-Kopien auf der Karte |
 | Befehls-Queue ohne Heap-Box je Befehl (Zweig `vim-14-ops`, Bau `ops1`) | -1,7 / -1,2 | gegen VI-M 14 im Wechsel -0,1 / -1,6; CPU je Bild gleich (61-63 Kern-ms je 1000 Draws): kein Gewinn |
+| `LARP_HOST_FLOAT=1` (native Float-Befehle auf NVIDIA, neuer Shader-Cache) | -0,3 / -2,5 | gegen VI-M 14 im Wechsel -3,1 / -0,3: kein Gewinn, bleibt aus |
 
 AMD-Befehle: das Umschreiben beim Laden macht sie schon nativ
 (`zero_loops=10 insertq=17 monitorx=2 mwaitx=2 clwb=6`); zur Laufzeit fing nur noch eine einzige
