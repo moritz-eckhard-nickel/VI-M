@@ -288,17 +288,24 @@ pub(crate) fn start() {
             let mut said = 0;
             let mut made = crate::pipeline::made_counts();
             let mut hitch: Option<Hitch> = None;
+            // VI-M: every thread's processor time as it stood when the
+            // frame began (`crate::hitchcpu`).
+            let mut cpu = (hitch_after_ms() != 0 && crate::hitchcpu::on()).then(crate::hitchcpu::Reader::new);
+            let mut began = cpu.as_mut().map(|r| r.mark());
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
+                    let mark = cpu.as_mut().map(|r| r.mark());
                     if let Some(h) = hitch.take() {
-                        h.say(frame, since.elapsed().as_millis() as u64, made);
+                        let used = began.as_ref().zip(mark.as_ref()).map(|(b, a)| crate::hitchcpu::between(b, a, name_of));
+                        h.say(frame, since.elapsed().as_millis() as u64, made, used);
                     }
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     made = crate::pipeline::made_counts();
+                    began = mark;
                     continue;
                 }
                 let after = hitch_after_ms();
@@ -386,8 +393,9 @@ impl Hitch {
     }
 
     /// The line of frame `frame`, which took `ms`; `before`: the pipelines
-    /// made ([`crate::pipeline::made_counts`]) when it began.
-    fn say(&self, frame: u64, ms: u64, before: [u64; 3]) {
+    /// made ([`crate::pipeline::made_counts`]) when it began; `used`: whose
+    /// processor time it went to ([`crate::hitchcpu::between`]).
+    fn say(&self, frame: u64, ms: u64, before: [u64; 3], used: Option<String>) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let said = SAID.fetch_add(1, Relaxed);
         if said >= HITCHES_SAID {
@@ -416,6 +424,9 @@ impl Hitch {
             self.waits_text(),
             all.saturating_sub(loaded),
         );
+        if let Some(used) = used {
+            tracing::info!("hitch: frame {frame}: {used}");
+        }
     }
 }
 
