@@ -1,4 +1,4 @@
-VI-M 13.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 14 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,20 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 14 (8.12. nachts): mehr fps ohne Frame-Generation.
+  - Die Befehlslisten des Spiels werden auf 4 eigenen Threads uebersetzt, waehrend das Spiel
+    weiterzeichnet (larp #2766, bei larp nur zum Ausprobieren). Gemessen ohne Frame-Generation in
+    der offenen Welt: etwa 4 ms pro Bild weniger, ca. 21,5 -> 23,5 fps. Ausschalten in launch.ps1:
+    die Zeile LARP_DEFER_RECORD mit # davor.
+  - Neu zum Ausprobieren: LARP_RT=off (Raytracing aus, larp #676). Bei dir kein Gewinn gemessen.
+  - Raytracing intern etwas sparsamer (larp #1444, #2335).
+  - Gemessen und NICHT drin (kein Gewinn): 7 Shader-PRs (#2691, #1967, #2805, #2692, #1968,
+    #1965, #2088), Wave32-Barrieren (#772), Mesh-Faltung, Async Compute, Karten-Budget aus,
+    Grafik alles auf niedrig, sehr kleine Renderaufloesung. Die Bildzeit haengt an festen
+    Kosten von ~34 ms plus ~2 ms je 1000 Draws.
+  - Kein Shader-Neubau noetig.
+  - Alter Stand: bin\larp.exe.vim13-1.
 
 VI-M 13.1 (8.12. nachts): Ton.
   - Der Hall (Faltung) wird nicht mehr im Ton-Thread des Spiels gerechnet, sondern in eigenen

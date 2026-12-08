@@ -166,6 +166,16 @@ if (-not $env:LARP_WINDOW_NAME -and (Test-Path -LiteralPath $buildTxt)) {
     $first = (Get-Content -LiteralPath $buildTxt -TotalCount 1) -replace ' \(.*$', ''
     if ($first) { $env:LARP_WINDOW_NAME = $first.Trim() }
 }
+#
+# --- VI-M 14 --------------------------------------------------------------------------------------
+# The title's command lists are translated on workers of their own while the title records on (larp
+# PR #2766, opt-in there). Measured 2026-12-08 on his PC without frame generation: about 4 ms a frame
+# less (21.5 -> 23.5 fps in the open world). '0' = as larp has it (translated on the title's thread).
+$env:LARP_DEFER_RECORD = 'worker'
+$env:LARP_DEFER_WORKERS = '4'
+# Ray tracing off (larp PR #676): rays miss, no ray-traced shadows or bounce light. Measured: no gain
+# on his card, so it stays on. To try:
+# $env:LARP_RT = 'off'
 # Textures: full detail on an 8 GB card (VI-M 1 to 10: a level down, which blurred what is near),
 # and the stream budget in options.ini (3072). A level down again: F1 menu > texture detail.
 #

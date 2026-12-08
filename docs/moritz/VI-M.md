@@ -40,6 +40,7 @@ kopiert. Der alte Stand liegt unverändert im Zweig `victory-r29` und in `E:\gta
 | `vim-12.2` | Knack-Hinweis: die Symbole „linker Stick rechts“ (15) und „rechter Stick links“ (23) zeigen die `both_sticks_drag`-Tasten Q und E statt D und Maus (`prompts::hotwire_labels`, `mouse::hotwire_keys`; das Symbol-Movie wird einmal gemalt, also überall, wo diese Einzelrichtungen stehen); Spielordner 1280x720 intern, DLSS Qualität auf 1920x1080 |
 | `vim-13` | larp main `2502e452a` (#484 opt-in, #1448/#1557 final, #1230 opt-in, #1825, #2761 …; ohne #2007 und #2772) + #2766 (opt-in `LARP_DEFER_RECORD`), #2776, #2694, #2264, #2818, #2640, #2689, #2029, #1423, #2577, #2811, #1962, #2712, #2784 (nur Leeren beim Frame-Reset), FSR-FG-Auto-/Rand-Fix (#2306/#2307). Shader-Neubau. Sichtung: `PR-SICHTUNG-2026-12-07-nacht.md` |
 | `vim-13.1` | larp #2791 nur `dsp.rs`: Faltungs-Hall auf Arbeiter-Threads statt im Mischer-Thread (Opus-Teil weggelassen: wir dekodieren mit libopus); `LARP_DSP_REVERB=0` bleibt |
+| `vim-14` | `LARP_DEFER_RECORD=worker` (4 Arbeiter) im Starter an: ~4 ms/Bild weniger ohne FG; larp #1444, #2335, #676 (`LARP_RT=off` opt-in), #2814 (opt-in); Fallen-Zähler je Befehlsart (`console_insn.rs`). Gemessen ohne Gewinn, nicht drin: Zweige `vim-14-shader` (#2691, #1967, #2805, #2692, #1968, #1965, #2088) und `vim-14-w32` (#772). Nacht-Messungen: `MESSUNG-2026-12-08-nacht.md` |
 
 ## VI-M 11 (2026-12-07 abends)
 

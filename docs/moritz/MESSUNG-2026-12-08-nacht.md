@@ -1,0 +1,51 @@
+# Messungen der Nacht 2026-12-07/08: 30 fps ohne Frame-Generation?
+
+Auftrag (Moritz): über Nacht an der CPU-Übersetzung arbeiten, AMD→Intel nativ statt teuer
+nachgeahmt, PRs prüfen und einbauen, testen; Ziel 30 fps stabil ohne Frame-Generation.
+
+Messweg: das alte Autotest-Skript (Szenario offene Welt am Steg, Skript-Pad), Frame-Generation per
+`LARP_FRAME_GENERATION=off`, 1920x1080 mit DLSS Qualität (720p intern), i5-10400F, RTX 2080 Super,
+PCIe x16. Je Lauf ~5 min, Bilder alle 5 s. Zahlen aus den Frame-Zeilen ab 20 s nach Spielbeginn.
+
+## Das Wichtigste
+
+- Die Draw-Zahl schwankt bei gleicher Route stark (5.700 bis 9.400). Über ~270 Frame-Zeilen
+  passt: **Bildzeit ≈ 34 ms + 2 ms je 1000 Draws**. Vergleiche daher mit dem Rest gegen diese
+  Gerade („Rest“), nicht mit den rohen fps.
+- Selbst ohne Draws blieben ~34 ms: 30 fps (33 ms) ist mit Schaltern nicht zu erreichen. Im Club
+  (wenig Draws) sind 30 fps möglich, draußen nicht.
+- Karte: `LARP_CARD_TIMES` zeigt ~51 ms Arbeit je Bild auf der Grafik-Queue, verteilt über ~1.500
+  Shader-Arten, die Compute-Queue leer. nvidia-smi: voller Takt (1965 MHz), SM 75-99 %, nur
+  ~130-150 W, Speicher 7-9 %, PCIe-Empfang 2-8 GB/s. Larps eigene Arbeit darin ~5 ms.
+- CPU: ~8,2 von 12 logischen Kernen belegt, Spiel-Hauptthread ~0,6 Kern.
+
+## Ergebnisse (Rest in ms je Bild; kleiner ist besser)
+
+| Lauf | Rest | Bemerkung |
+|---|---|---|
+| Basis (13.1 / rt1), 7 Läufe | -1,6 bis +1,2 | |
+| `LARP_DEFER_RECORD=worker`, 4 Arbeiter | **-2,6 / -3,2** | ~4 ms Gewinn, Bilder sauber → VI-M 14 |
+| dito, 6 Arbeiter | -1,6 / -1,8 | |
+| dito, 2 Arbeiter | +3,4 / +0,9 | |
+| DLSS 1/3 Auflösung (640x352) | -0,6 | Pixel sind nicht die Grenze |
+| Grafik alles niedrig | -1,0 | |
+| `LARP_RT=off` (#676) | -1,6 | im Rauschen |
+| Shader-PRs `sh1` (#2691, #1967, #2805, #2692, #1968, #1965, #2088) | +4,2 / +0,6 | kein Gewinn |
+| `LARP_CARD_TIMES=1` (Messung selbst) | ~+8 | die folgenden Läufe sind damit gemessen |
+| `async_compute_enabled=on` | ~0 gegen CARD_TIMES-Basis | Titel nutzt die Compute-Queue nicht |
+| #772 `LARP_W32_BARRIER_OPT=1` + `LARP_MESH_LS32=auto` | +0,6 / +2,7 gegen CARD_TIMES-Basis | kein Gewinn |
+| `LARP_SCRATCH_ON_CARD=1` | +5 gegen CARD_TIMES-Basis | schlechter, VI-M-7-Entscheidung bleibt |
+| `card_budget` 4096 aus `menu_style.ini` weg | +3 gegen CARD_TIMES-Basis | auch ohne Grenze 0 Host-Kopien auf der Karte |
+
+AMD-Befehle: das Umschreiben beim Laden macht sie schon nativ
+(`zero_loops=10 insertq=17 monitorx=2 mwaitx=2 clwb=6`); zur Laufzeit fing nur noch eine einzige
+`clwb`-Stelle. Da ist nichts mehr zu holen (Zähler je Art jetzt im Log, `console_insn.rs`).
+
+## Offene Spuren
+
+- Die Karte liest 2-8 GB/s über PCIe. Woher genau, ist offen: Host-Kopien auf der Karte gibt es
+  nicht (0), auch ohne Karten-Budget. Ein Lauf mit `larp_gpu::shadow=debug` und den Gründen von
+  `card_for` (RAM-Untergrenze `host_ram_ok`, `may_place`) wäre der nächste Schritt.
+- `menu_style.ini` im Spielordner hat `card_budget = 4096` (F1-Menü, seit 7.12. 21:39). Gemessen
+  ohne Gewinn beim Entfernen; bleibt, wie er es gesetzt hat.
+- Zweige `vim-14-shader` und `vim-14-w32` bleiben lokal liegen (nicht in main).
