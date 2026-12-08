@@ -167,12 +167,13 @@ if (-not $env:LARP_WINDOW_NAME -and (Test-Path -LiteralPath $buildTxt)) {
     if ($first) { $env:LARP_WINDOW_NAME = $first.Trim() }
 }
 #
-# --- VI-M 14 --------------------------------------------------------------------------------------
-# The title's command lists are translated on workers of their own while the title records on (larp
-# PR #2766, opt-in there). Measured 2026-12-08 on his PC without frame generation: about 4 ms a frame
-# less (21.5 -> 23.5 fps in the open world). '0' = as larp has it (translated on the title's thread).
-$env:LARP_DEFER_RECORD = 'worker'
-$env:LARP_DEFER_WORKERS = '4'
+# --- VI-M 16 --------------------------------------------------------------------------------------
+# The title's command lists are translated on its own thread again, as larp has it. VI-M 14 had them
+# on 4 workers (LARP_DEFER_RECORD=worker, larp PR #2766): half a fps more on average, but frames
+# came unevenly (one 15 ms, the next 80 ms). Measured 2026-12-09 in the open world: the slowest 1 %
+# of frames 85 ms with workers, 60 ms without (1%-lows about 12 -> 16.6 fps). Workers again:
+# $env:LARP_DEFER_RECORD = 'worker'; $env:LARP_DEFER_WORKERS = '4'
+$env:LARP_DEFER_RECORD = '0'
 # Ray tracing off (larp PR #676): rays miss, no ray-traced shadows or bounce light. Measured: no gain
 # on his card, so it stays on. To try:
 # $env:LARP_RT = 'off'
