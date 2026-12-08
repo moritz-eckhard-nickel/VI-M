@@ -39,6 +39,7 @@ PCIe x16. Je Lauf ~5 min, Bilder alle 5 s. Zahlen aus den Frame-Zeilen ab 20 s n
 | #772 `LARP_W32_BARRIER_OPT=1` + `LARP_MESH_LS32=auto` | +0,6 / +2,7 gegen CARD_TIMES-Basis | kein Gewinn |
 | `LARP_SCRATCH_ON_CARD=1` | +5 gegen CARD_TIMES-Basis | schlechter, VI-M-7-Entscheidung bleibt |
 | `card_budget` 4096 aus `menu_style.ini` weg | +3 gegen CARD_TIMES-Basis | auch ohne Grenze 0 Host-Kopien auf der Karte |
+| Befehls-Queue ohne Heap-Box je Befehl (Zweig `vim-14-ops`, Bau `ops1`) | -1,7 / -1,2 | gegen VI-M 14 im Wechsel -0,1 / -1,6; CPU je Bild gleich (61-63 Kern-ms je 1000 Draws): kein Gewinn |
 
 AMD-Befehle: das Umschreiben beim Laden macht sie schon nativ
 (`zero_loops=10 insertq=17 monitorx=2 mwaitx=2 clwb=6`); zur Laufzeit fing nur noch eine einzige
@@ -57,3 +58,19 @@ AMD-Befehle: das Umschreiben beim Laden macht sie schon nativ
 - Zweig `vim-14-cpu` (#2891, #2606, #2839; #2734 ist schon als `cache_topology` drin) bleibt liegen.
 - Außerhalb von larp, seine Entscheidung: RAM läuft mit 2133 MHz (XMP im BIOS gäbe der vollen CPU
   mehr Luft); Windows-Entwicklermodus für `LARP_D3D12_BACKGROUND=off`.
+
+## Nachtrag 06:15: wo die Karte ihre Zeit lässt
+
+- Profil VI-M 14 (Sampler, PDB): ~22 % der larp-CPU im Allokator (mimalloc), dazu `stage_lists`,
+  `Queue::push`, `descriptor::stage::quick`. Die Queue ohne Box je Befehl (`vim-14-ops`) nimmt den
+  Allokator-Anteil der Queue weg, ändert aber weder fps noch CPU je Bild: die Kerne bleiben voll.
+- Debug-Lauf `n14-mem-a` (Speicherzeilen): **keine** Titel-Kopien im PC-Speicher (0 kleine, 0
+  Fenster); die Titelpuffer liegen schon auf der Karte („Titel-Kopien 619 MB“ auf der Karte). Die
+  Kopier-Queue schickt je Bild ~53 MB (Grafik-Heap 30 MB in ~8.500 Kopien, Pufferobjekte 17 MB).
+  Der PCIe-Verkehr ist also nicht der Engpass.
+- RTX 2080 SUPER hat kein Resizable BAR (BAR1 256 MiB): GPU-Upload-Heaps gibt es nicht.
+- `LARP_CARD_TIMES`: 55-62 ms Grafik-Queue je Bild in ~1.500 Shader-Arten; die teuerste Art hat
+  2,6 ms. Kein einzelner Ausreißer: die Zeit ist breit über die übersetzten Shader verteilt.
+- Fazit: Karte (~96 % belegt) und CPU (~11,5 von 12 Kernen) sind beide bei ~46 ms je Bild. 30 fps
+  ohne Frame Generation braucht beide um ~30 % schneller; das geht nicht mit einem Schalter, nur
+  mit besserem Shader-Code des Übersetzers im Ganzen.
