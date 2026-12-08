@@ -29,6 +29,7 @@ PCIe x16. Je Lauf ~5 min, Bilder alle 5 s. Zahlen aus den Frame-Zeilen ab 20 s n
 | dito, 2 Arbeiter | +3,4 / +0,9 | |
 | CPU-PRs #2891, #2606, #2839 (Zweig `vim-14-cpu`), mit Arbeitern | -2,1 / -3,5 | gegen VI-M 14 im Wechsel -3,9 / -3,0: kein Gewinn |
 | `LARP_SCRATCH_ON_CARD=1` mit Arbeitern | -2,4 / -1,9 | gegen VI-M 14 im Wechsel -0,9 / -4,9 (dazu -2,9): kein Gewinn, bleibt aus |
+| `LARP_DSTORAGE_WORKERS=auto` (3 statt 12) mit Arbeitern | -2,1 / -6,8 | gegen VI-M 14 im Wechsel -4,7 / -5,1: Rauschen, bleibt aus |
 | DLSS 1/3 Auflösung (640x352) | -0,6 | Pixel sind nicht die Grenze |
 | Grafik alles niedrig | -1,0 | |
 | `LARP_RT=off` (#676) | -1,6 | im Rauschen |
