@@ -1,4 +1,4 @@
-VI-M 14 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 15 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,20 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 15 (8.12. nachmittags): auf dem neuen larp-Stand.
+  - larp main von heute frueh (191 Aenderungen) eingebaut, unsere Sachen bleiben drin.
+    Von larp neu dabei u. a.: Scheinwerfer im Auto liegen auf X (vorher B, falsch),
+    mehrere Tasten je Laufrichtung in controls.ini, sauberere Fence-Verwaltung,
+    Italienisch als Sprache.
+  - Unser NVIDIA-Fix fuer die Nutzerdaten der Shader (#2811) bleibt an: larp hatte die
+    NVIDIA-Erkennung mit seinem Rueckbau von LARP_HOST_FLOAT mit entfernt.
+  - LARP_HOST_FLOAT gibt es nicht mehr (larp hat es zurueckgenommen; bei uns brachte es nichts).
+  - fps wie VI-M 14 (gemessen ohne Frame-Generation: 22,7 / 20,8 / 19,5, im Rauschen).
+  - Gemessen und NICHT drin: 5 Shader-Uebersetzer-PRs (#3459, #3482, #3625, #3458, #3510):
+    kein fps-Gewinn und schwarze Flecken auf Kleidung und Haut. Liegen im Zweig vim-15-shader.
+  - Kein Shader-Neubau noetig (der Pipeline-Cache wird nur einmal neu geladen, ein paar Minuten).
+  - Alter Stand: bin\larp.exe.vim14.
 
 VI-M 14 (8.12. nachts): mehr fps ohne Frame-Generation.
   - Die Befehlslisten des Spiels werden auf 4 eigenen Threads uebersetzt, waehrend das Spiel

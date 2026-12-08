@@ -75,3 +75,23 @@ AMD-Befehle: das Umschreiben beim Laden macht sie schon nativ
 - Fazit: Karte (~96 % belegt) und CPU (~11,5 von 12 Kernen) sind beide bei ~46 ms je Bild. 30 fps
   ohne Frame Generation braucht beide um ~30 % schneller; das geht nicht mit einem Schalter, nur
   mit besserem Shader-Code des Übersetzers im Ganzen.
+
+## Nachtrag 8.12. Nachmittag: Shader-Übersetzer-PRs und larp-Update (VI-M 15)
+
+Gleicher Messweg, je Lauf ~5 min, Rest gegen die Gerade 34,2 ms + 1,96 ms je 1000 Draws.
+VI-M 14 lag über die Nacht im Mittel bei etwa -2,8 (Streuung -0,1 bis -5,1).
+
+| Lauf | fps | ms | Draws | Rest |
+|---|---|---|---|---|
+| 15a (VI-M 14 + #3459, #3482, #3625, #3458, #3510) | 21,1 / 20,7 / 21,5 | 47,7 / 47,5 / 45,3 | 6.836 / 7.340 / 7.006 | +0,1 / -1,1 / -2,6 |
+| VI-M 15 (larp main 06c7b8573 + VI-M) | 22,7 / 20,8 / 19,5 | 42,3 / 51,3 / 53,3 | 6.386 / 8.211 / 9.165 | -4,4 / +1,0 / +1,1 |
+
+- 15a: kein Gewinn und **schwarze Flecken auf Hemd und Armen** (Bild auf dem Steg, VI-M 14 an
+  derselben Stelle sauber). Die fünf PRs bleiben im Zweig `vim-15-shader`; #3510 war von Hand auf
+  unser InstSet-Value-Numbering portiert. Verdacht für die Flecken: #3510 (`arcp`/`fmad`-Formen
+  bei Kehrwert und Multiply-Add), nicht einzeln geprüft (jeder Versuch braucht einen Shader-Neubau).
+- #3656 (natives FP16 auf SM 6.2) liegt ungemessen im Zweig `vim-15-up-f16`.
+- VI-M 15: fps wie VI-M 14 im Rauschen, Bilder sauber. Shader nur „Lade Pipeline-Cache“, kein
+  Neubau.
+- Beim larp-Update fiel auf: larps Rückbau von `LARP_HOST_FLOAT` (#3153) nahm auch
+  `set_host_nvidia` mit, an dem unser #2811 (USER_ZERO) hängt. Wieder eingesetzt.
