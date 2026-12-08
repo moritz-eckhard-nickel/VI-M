@@ -9,15 +9,17 @@
 //! where `frame_us` becomes 1 ms and its limiter waits at most 1 ms — while
 //! `uncap` in our clock is a zero interval, every frame wait ending at once.
 //!
-//! The same value decides which display modes `larp_gpu::dxgi` reports and
-//! the interval `larp_gpu::frame` ticks at, so the title is never told 60 Hz
-//! while our clock runs at 1 ms. Unset, a malformed value, or a value outside
-//! 0..=1000 changes nothing: the title's own setting and interval, as before.
+//! The same value decides which display modes `larp_gpu::dxgi` reports and,
+//! for a rate above 60 or no cap, the interval `larp_gpu::frame` ticks at.
+//! A rate of 1..=60 is one the title asks for itself: it sets the title's
+//! field and nothing else, and the clock keeps the title's interval, so a
+//! value written before this variable existed means what it did. Unset, a
+//! malformed value, or a value outside 0..=1000 changes nothing: the title's
+//! own setting and interval, as before.
 //!
 //! Why not pass a huge number instead of 0? The title's own arithmetic treats
 //! 0 and 1000 and up alike (1000 frames a second), but only 0 is unambiguously
-//! "no limit" in its settings UI; 0 is what the loader's note calls the
-//! title's own "no limit" (`darner_loader::frame_rate` in the Blackwall work).
+//! "no limit" in its settings UI.
 
 use std::time::Duration;
 

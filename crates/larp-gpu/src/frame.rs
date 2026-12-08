@@ -10,10 +10,12 @@
 //! the clock to presentation if a title paces by them.
 //!
 //! `LARP_FRAME_RATE` (`larp_core::pacing`, the one parser the settings and
-//! the display modes read too) puts our interval in place of the title's:
-//! `0`/`uncap`/`unlimited` is a zero interval, so every wait ends at once and
-//! the run is limited by the frame's work, not by a 60 Hz tick; a number is
-//! that rate. Unset, the title's own interval paces as before.
+//! the display modes read too) puts our interval in place of the title's,
+//! but only above the title's own range: `0`/`uncap`/`unlimited` is a zero
+//! interval, so every wait ends at once and the run is limited by the
+//! frame's work, not by a 60 Hz tick, and a rate above 60 is that rate.
+//! A rate of 1..=60 and an unset variable leave the title's own interval in
+//! place, exactly as before.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -50,21 +52,36 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 /// setting and the display modes use, so all three take the same number.
 fn asked() -> Option<Duration> {
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| {
-        let rate = larp_core::pacing::asked_rate()?;
-        let interval = rate.interval();
-        tracing::info!(
-            ?interval,
-            asked = ?rate,
-            "frame interval of ours in place of the title's (LARP_FRAME_RATE)"
-        );
-        Some(interval)
-    })
+    *ASKED.get_or_init(|| larp_core::pacing::asked_rate().and_then(interval_of))
+}
+
+/// The interval our clock ticks at for a rate, or `None` when the title's
+/// own interval keeps pacing: a rate the title itself can ask for (1..=60)
+/// changes nothing, and only "no cap" and rates above 60 skip it.
+fn interval_of(rate: larp_core::pacing::Rate) -> Option<Duration> {
+    use larp_core::pacing::Rate;
+    let interval = match rate {
+        Rate::Uncut => rate.interval(),
+        Rate::Fps(fps) if fps > 60 => rate.interval(),
+        Rate::Fps(_) => {
+            tracing::info!(
+                asked = ?rate,
+                "LARP_FRAME_RATE is a rate the title asks for itself: the title's frame interval stays"
+            );
+            return None;
+        }
+    };
+    tracing::info!(
+        ?interval,
+        asked = ?rate,
+        "frame interval of ours in place of the title's (LARP_FRAME_RATE)"
+    );
+    Some(interval)
 }
 
 /// The interval a `SetFrameIntervalX` takes: the one asked for through
-/// `LARP_FRAME_RATE` when it is set, else the title's (`length` 0 is its
-/// 60 Hz default).
+/// `LARP_FRAME_RATE` when it is above 60 or has no cap, else the title's
+/// (`length` 0 is its 60 Hz default).
 fn interval_for(length: u32, asked: Option<Duration>) -> Duration {
     asked.unwrap_or(match length {
         0 => SIXTIETH,
@@ -126,26 +143,18 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
-/// The next tick after now and after the last one a wait for `kind` ended
-/// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
-    let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: asked().unwrap_or(SIXTIETH),
-        first: 0,
-    });
+/// The next tick after `last` a wait for its kind ended on, and how long
+/// until it: an event happens once per tick, so a wait woken a little early
+/// must not let the next one end on the same tick.
+fn next_tick_in(c: &Clock, last: u64) -> (u64, Duration, Duration) {
     if c.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
-        let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO, Duration::ZERO);
+        return (last + 1, Duration::ZERO, Duration::ZERO);
     }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let tick = (c.first + (elapsed / interval_ns + 1) as u64).max(last + 1);
     let at = u128::from(tick - c.first) * interval_ns;
     (
         tick,
@@ -153,6 +162,19 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         interval,
     )
 }
+
+/// The next tick after now and after the last one a wait for `kind` ended
+/// on, and how long until it.
+fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+    let mut clock = clock();
+    let c = clock.get_or_insert_with(|| Clock {
+        start: Instant::now(),
+        interval: asked().unwrap_or(SIXTIETH),
+        first: 0,
+    });
+    next_tick_in(c, last(kind).load(Ordering::Relaxed))
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -255,28 +277,77 @@ mod tests {
         assert_eq!(interval_for(16_667, None), Duration::from_micros(16_667));
         // A rate: ours in place of the title's, whatever it asked for.
         assert_eq!(
-            interval_for(0, Some(Rate::Fps(60).interval())),
-            Duration::from_nanos(16_666_666)
+            interval_for(0, interval_of(Rate::Fps(60))),
+            SIXTIETH,
+            "60 is the title's own rate: its interval stays"
         );
         assert_eq!(
-            interval_for(33_333, Some(Rate::Fps(120).interval())),
+            interval_for(0, interval_of(Rate::Fps(120))),
+            Duration::from_nanos(8_333_333)
+        );
+        assert_eq!(
+            interval_for(33_333, interval_of(Rate::Fps(120))),
             Duration::from_nanos(8_333_333)
         );
         // No cap: no wait, even when the title asks for 33,333 us.
-        assert_eq!(interval_for(0, Some(Rate::Uncut.interval())), Duration::ZERO);
-        assert_eq!(interval_for(33_333, Some(Rate::Uncut.interval())), Duration::ZERO);
+        assert_eq!(interval_for(0, interval_of(Rate::Uncut)), Duration::ZERO);
+        assert_eq!(
+            interval_for(33_333, interval_of(Rate::Uncut)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_rate_the_title_asks_for_itself_keeps_the_title_interval() {
+        // 30 and 40 are the title's own caps: larp's clock follows the
+        // interval the title asks for, as on `main`, so a setting made
+        // before LARP_FRAME_RATE keeps its meaning.
+        for fps in [1, 30, 40, 60] {
+            assert_eq!(interval_of(Rate::Fps(fps)), None, "{fps} was overridden");
+        }
+        // 30 keeps whatever interval the title asks for, in its own units.
+        assert_eq!(
+            interval_for(0, interval_of(Rate::Fps(30))),
+            SIXTIETH,
+            "0 means the title's 60 Hz default"
+        );
+        assert_eq!(
+            interval_for(33_333, interval_of(Rate::Fps(30))),
+            Duration::from_micros(33_333)
+        );
+        // 61 and up, and no cap, are ours.
+        assert_eq!(
+            interval_of(Rate::Fps(61)),
+            Some(Duration::from_nanos(16_393_442))
+        );
+        assert_eq!(
+            interval_of(Rate::Fps(240)),
+            Some(Duration::from_nanos(4_166_666))
+        );
+        assert_eq!(interval_of(Rate::Uncut), Some(Duration::ZERO));
     }
 
     #[test]
     fn a_zero_interval_never_waits() {
-        *clock() = Some(Clock {
+        // A clock of the test's own: the slowest thing this test could do
+        // is fail, and it never writes the process-wide clock().
+        let zero = Clock {
             start: Instant::now(),
             interval: Duration::ZERO,
             first: 0,
-        });
-        let (tick, wait, _) = next_tick(0);
+        };
+        let (tick, wait, interval) = next_tick_in(&zero, 7);
         assert_eq!(wait, Duration::ZERO, "a zero interval slept");
-        assert!(tick >= 1);
-        *clock() = None;
+        assert_eq!(interval, Duration::ZERO);
+        assert_eq!(tick, 8, "a zero-interval tick follows the last one");
+        // The same clock with an interval does wait, and says for how long.
+        let timed = Clock {
+            start: Instant::now(),
+            interval: Duration::from_nanos(8_333_333),
+            first: 0,
+        };
+        let (_, wait, interval) = next_tick_in(&timed, 0);
+        assert!(wait <= Duration::from_nanos(8_333_333));
+        assert_eq!(interval, Duration::from_nanos(8_333_333));
     }
 }

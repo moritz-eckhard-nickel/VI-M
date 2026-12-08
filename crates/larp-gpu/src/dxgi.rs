@@ -225,13 +225,15 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The host's active display refresh in Hz (60 if it cannot be read).
+/// The primary display's active refresh in Hz (60 if it cannot be read).
 ///
-/// `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)` reports the mode of the
-/// primary display, which is the one the title's window is made on (240 on
-/// a 240 Hz monitor). The console's mode list is built from it rather than the
-/// fixed 60 the first port reported, so the title's own arithmetic is not
-/// told that only 60 Hz exists.
+/// `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)` with a null device name
+/// reports the primary display's current mode (240 on a 240 Hz primary
+/// monitor). It is one display, not necessarily the monitor the title's
+/// window ends up on: following that would need the window's handle here.
+/// The console's mode list is built from it rather than the fixed 60 the
+/// first port reported, so the title's own arithmetic is not told that only
+/// 60 Hz exists.
 fn host_refresh() -> u32 {
     static HZ: OnceLock<u32> = OnceLock::new();
     *HZ.get_or_init(|| {
@@ -242,14 +244,18 @@ fn host_refresh() -> u32 {
         // SAFETY: a live `DEVMODEW` of the size `dmSize` names.
         let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
         let hz = mode.dmDisplayFrequency;
-        if ok.as_bool() && (60..=1000).contains(&hz) { hz } else { 60 }
+        if ok.as_bool() && (60..=1000).contains(&hz) {
+            hz
+        } else {
+            60
+        }
     })
 }
 
 /// The console's mode list. The native size at 60 Hz is always first (the
 /// title may take the first mode, as before); a rate above 60 or no cap adds
 /// 120 Hz — the highest refresh the title's own interval arithmetic knows
-/// (60, or 120 when the list has one) — and the host display's own refresh
+/// (60, or 120 when the list has one) — and the primary display's own refresh
 /// when that is higher, so the title is never told 60 while our clock runs at
 /// 1 ms. Our clock skips the title's interval either way (`frame`).
 fn display_modes(
@@ -298,8 +304,16 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
-    let (width, height) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
-    let modes = display_modes(width, height, larp_core::pacing::asked_rate(), host_refresh());
+    let (width, height) = larp_core::NATIVE_OUTPUT
+        .get()
+        .copied()
+        .unwrap_or((3840, 2160));
+    let modes = display_modes(
+        width,
+        height,
+        larp_core::pacing::asked_rate(),
+        host_refresh(),
+    );
     if out.is_null() {
         *count = modes.len() as u32;
         return S_OK;
@@ -337,7 +351,10 @@ mod tests {
     #[test]
     fn high_refresh_modes_only_when_a_rate_above_60_is_asked_for() {
         // Unset or 60: exactly the one mode the first port reported.
-        assert_eq!(refresh_rates(&display_modes(3840, 2160, None, 240)), vec![60]);
+        assert_eq!(
+            refresh_rates(&display_modes(3840, 2160, None, 240)),
+            vec![60]
+        );
         assert_eq!(
             refresh_rates(&display_modes(3840, 2160, Some(Rate::Fps(60)), 240)),
             vec![60]
