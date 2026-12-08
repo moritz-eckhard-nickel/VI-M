@@ -27,6 +27,7 @@ PCIe x16. Je Lauf ~5 min, Bilder alle 5 s. Zahlen aus den Frame-Zeilen ab 20 s n
 | `LARP_DEFER_RECORD=worker`, 4 Arbeiter | **-2,6 / -3,2** | ~4 ms Gewinn, Bilder sauber → VI-M 14 |
 | dito, 6 Arbeiter | -1,6 / -1,8 | |
 | dito, 2 Arbeiter | +3,4 / +0,9 | |
+| CPU-PRs #2891, #2606, #2839 (Zweig `vim-14-cpu`), mit Arbeitern | -2,1 / -3,5 | gegen VI-M 14 im Wechsel -3,9 / -3,0: kein Gewinn |
 | DLSS 1/3 Auflösung (640x352) | -0,6 | Pixel sind nicht die Grenze |
 | Grafik alles niedrig | -1,0 | |
 | `LARP_RT=off` (#676) | -1,6 | im Rauschen |
@@ -49,3 +50,6 @@ AMD-Befehle: das Umschreiben beim Laden macht sie schon nativ
 - `menu_style.ini` im Spielordner hat `card_budget = 4096` (F1-Menü, seit 7.12. 21:39). Gemessen
   ohne Gewinn beim Entfernen; bleibt, wie er es gesetzt hat.
 - Zweige `vim-14-shader` und `vim-14-w32` bleiben lokal liegen (nicht in main).
+- Zweig `vim-14-cpu` (#2891, #2606, #2839; #2734 ist schon als `cache_topology` drin) bleibt liegen.
+- Außerhalb von larp, seine Entscheidung: RAM läuft mit 2133 MHz (XMP im BIOS gäbe der vollen CPU
+  mehr Luft); Windows-Entwicklermodus für `LARP_D3D12_BACKGROUND=off`.
