@@ -851,8 +851,12 @@ enum MaskData {
     /// Pixel and vertex programs: ballots over the host's wave, whatever its
     /// size. Only uses that mean the same on any wave are allowed: counts,
     /// the first lane, the count below a lane, equality (the HLSL wave
-    /// operations the console compiler expands). Lane numbers stay host
-    /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
+    /// operations the console compiler expands). Lanes taken out of a mask
+    /// are host lanes (`s_ff1`, then `v_readlane` at a computed lane). The
+    /// lane's own number (`v_mbcnt` of all lanes) stays in the console's wave:
+    /// a wave32 program counts 0 to 31, and the host may run it in waves of 64
+    /// (RADV does with pixel programs, and neither a pixel nor a vertex
+    /// program can declare its wave size), which are then two of its waves.
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -2282,11 +2286,6 @@ pub fn set_host_nvidia(on: bool) {
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
-    TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
@@ -5102,10 +5101,6 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
-        if host_float_bits() & 1 != 0 {
-            return r;
-        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5272,24 +5267,6 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
-        if host_float_bits() & 4 != 0 {
-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
-            let ordered = match k {
-                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
-                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
-                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
-                _ => None,
-            };
-            if let Some((v, k1, k2, x, y)) = ordered
-                && !x.is_nan()
-                && !y.is_nan()
-            {
-                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
-                let raised = self.binary(35, v, lo);
-                return self.binary(36, raised, hi);
-            }
-        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5373,24 +5350,6 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
-        // check only the non-constant factor when one factor is a finite non-zero constant;
-        // for two dynamic operands fall through to the 2-compare baseline instead of emitting
-        // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
-        if host_float_bits() & 2 != 0 {
-            let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
-            let asked = if nonzero_normal(a) {
-                Some(b)
-            } else if nonzero_normal(b) {
-                Some(a)
-            } else {
-                None
-            };
-            if let Some(asked) = asked {
-                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
-            }
-        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -12411,13 +12370,17 @@ impl<'a> Lower<'a> {
                 }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -12432,7 +12395,22 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 {
+                    // The lane's own number in a wave32 program is 0 to 31, and a
+                    // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
+                    // 31 of the second. Left as the host's lane, the count below
+                    // stopped at 32 in the whole upper half of a host wave. A pixel
+                    // program dithers with the number (the glass program
+                    // `b37565055f2f7d3b` adds a frame counter to it at 0x574c and
+                    // takes the sum's low three bits as the corner of the light
+                    // grid's cell it reads): on RADV, whose pixel waves are 64
+                    // lanes, the upper half of each wave, 4 rows of every 8, read
+                    // one corner in every pixel, another each frame, and windows
+                    // showed bands that flickered. Nothing changes in a host wave
+                    // of 32.
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -15824,6 +15802,97 @@ mod int_image_load_tests {
 
     fn dxil_names(dxil: &[u8]) -> Vec<String> {
         dxil_scan(dxil).0
+    }
+
+    /// The `and` instructions of the emitted function.
+    fn dxil_ands(dxil: &[u8]) -> usize {
+        // FUNCTION_BLOCK INST_BINOP: [lhs, rhs, opcode(, flags)], opcode 10 = and
+        dxil_scan(dxil).1.iter().filter(|(code, ops)| *code == 2 && ops.get(2) == Some(&10)).count()
+    }
+
+    /// A pixel program that writes its lane's own number to its target, as a
+    /// console wave of 32 or of 64 lanes: the count of all lanes below this one
+    /// in the wave's low half (`lo`), in its high half (`hi`), or in both, which
+    /// is how the number of a lane of a 64-lane wave is taken.
+    fn emit_lane_number_ps(wave64: bool, lo: bool, hi: bool) -> Vec<u8> {
+        // (v_mbcnt_lo_u32_b32 v4, -1, 0;) (v_mbcnt_hi_u32_b32 v4, -1, 0 or v4;)
+        // v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
+        let mut words = Vec::new();
+        if lo {
+            words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128));
+        }
+        if hi {
+            words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
+        }
+        words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn wave32_pixel_lane_number_stays_in_the_console_wave() {
+        // A pixel program cannot declare its wave size, and the host may run a
+        // wave32 one in waves of 64 lanes (RADV does). Its lane's own number,
+        // `v_mbcnt_lo_u32_b32 vN, -1, x`, is 0 to 31 on the console, so the host
+        // lane is masked to the console's wave: one `and` more than the same
+        // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
+        // all get 32, and glass that dithers by lane number shows bands.
+        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
+        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
+        // It takes the same lane, so in a wave32 program it is masked too (one
+        // `and` more): no lane of the console's wave is past 31, and it adds
+        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
+        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
+        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // The pair, low half then high half added to it, is how a 64-lane wave's
+        // lane number is taken. Both instructions use the one masked lane: one
+        // `and` more for the two of them.
+        let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
+        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     #[test]

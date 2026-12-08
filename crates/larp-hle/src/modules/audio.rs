@@ -1291,10 +1291,11 @@ pub(crate) fn sound_thread_seen() {
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0.
+/// rather keeps the decoder out of the way of everything sets 0. If the
+/// thread does not start, the log says so and there is nothing to wake.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
+    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+    let decoder = DECODER
         .get_or_init(|| {
             let asked = std::env::var("LARP_XMA_PRIORITY")
                 .ok()
@@ -1303,7 +1304,7 @@ fn wake_decoder() {
             // Not asked for: Windows' class for sound threads (`sound_threads`).
             let classed = asked.is_none() && sound_threads();
             tracing::info!(priority, classed, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-            std::thread::Builder::new()
+            decoder_thread(std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(move || {
                     // Fading voices decode to denormal floats otherwise.
@@ -1332,10 +1333,27 @@ fn wake_decoder() {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                }))
+        });
+    // A decoder that did not start was said once (`decoder_thread`).
+    if let Some(thread) = decoder {
+        thread.unpark();
+    }
+}
+
+/// The decoder thread `spawned`, if it started. One that did not start is
+/// logged, and nothing takes its place: it used to be the calling thread,
+/// which never decodes, so every XMA voice stayed silent without a word.
+fn decoder_thread<T>(
+    spawned: std::io::Result<std::thread::JoinHandle<T>>,
+) -> Option<std::thread::Thread> {
+    match spawned {
+        Ok(handle) => Some(handle.thread().clone()),
+        Err(error) => {
+            tracing::error!(%error, "XMA decoder thread did not start: XMA voices stay silent");
+            None
+        }
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
