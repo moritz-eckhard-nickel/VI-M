@@ -364,6 +364,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
+    cached_pipeline: Option<(usize, &'static crate::pipeline::host::HostPipeline)>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -2691,6 +2692,7 @@ impl State {
         let State {
             hud_radar_group,
             pipeline,
+            cached_pipeline,
             heaps,
             graphics,
             compute,
@@ -2753,6 +2755,7 @@ impl State {
         }
         *hud_radar_group = 0;
         *pipeline = 0;
+        *cached_pipeline = None;
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -2875,6 +2878,7 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        self.cached_pipeline = None;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -2941,8 +2945,15 @@ impl State {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+        let p = match self.cached_pipeline {
+            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
+            _ => {
+                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                    return false;
+                };
+                self.cached_pipeline = Some((self.pipeline, made));
+                made
+            }
         };
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
@@ -3495,8 +3506,15 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+        let p = match self.cached_pipeline {
+            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
+            _ => {
+                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                    return false;
+                };
+                self.cached_pipeline = Some((self.pipeline, made));
+                made
+            }
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
@@ -4568,8 +4586,14 @@ impl State {
     /// may store.
     #[cfg(feature = "diagnostics")]
     fn view_keys(&self, compute: bool, keys: &mut Vec<ViewKey>) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+        let p = match self.cached_pipeline {
+            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
+            _ => {
+                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                    return false;
+                };
+                made
+            }
         };
         let roots = self.roots_ref(compute);
         let mut stores = false;
@@ -7080,8 +7104,14 @@ impl State {
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+        let p = match self.cached_pipeline {
+            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
+            _ => {
+                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                    return false;
+                };
+                made
+            }
         };
         let rects = u64::from(count / 3);
         for slot in 0..32 {
