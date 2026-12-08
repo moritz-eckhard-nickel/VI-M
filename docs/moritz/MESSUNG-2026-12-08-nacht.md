@@ -57,8 +57,8 @@ AMD-Befehle: das Umschreiben beim Laden macht sie schon nativ
   ohne Gewinn beim Entfernen; bleibt, wie er es gesetzt hat.
 - Zweige `vim-14-shader` und `vim-14-w32` bleiben lokal liegen (nicht in main).
 - Zweig `vim-14-cpu` (#2891, #2606, #2839; #2734 ist schon als `cache_topology` drin) bleibt liegen.
-- Außerhalb von larp, seine Entscheidung: RAM läuft mit 2133 MHz (XMP im BIOS gäbe der vollen CPU
-  mehr Luft); Windows-Entwicklermodus für `LARP_D3D12_BACKGROUND=off`.
+- Außerhalb von larp, seine Entscheidung: RAM läuft mit 2667 MT/s (am 8.12. nachgeprüft, mehr geht mit den
+  gemischten Riegeln nicht); Windows-Entwicklermodus für `LARP_D3D12_BACKGROUND=off`.
 
 ## Nachtrag 06:15: wo die Karte ihre Zeit lässt
 
