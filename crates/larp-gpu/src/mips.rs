@@ -2133,7 +2133,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // send's failure, and the refusals below.
     let detile_possible = hosted.is_some() && !bytes.is_empty();
     let cap = staged_cap();
-    let staged = detile_possible.then(|| STAGED.fetch_add(bytes.len(), Relaxed)).unwrap_or(0);
+    let staged = if detile_possible { STAGED.fetch_add(bytes.len(), Relaxed) } else { 0 };
     let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
     if detile_possible && !defer {
         STAGED.fetch_sub(bytes.len(), Relaxed);
@@ -3240,7 +3240,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             }
         }
     };
-    let Some(got) = got else { return None };
+    let got = got?;
     let (hosted, plan) = match got {
         Got::Image(image) => return Some(image),
         Got::Card(hosted, plan) => (hosted, plan),

@@ -1,4 +1,4 @@
-VI-M 15 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 16 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,21 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 16 (9.12. frueh): gleichmaessigere Bilder.
+  - Die Befehlslisten des Spiels werden wieder auf seinem eigenen Thread uebersetzt
+    (LARP_DEFER_RECORD=0 in launch.ps1). Mit den 4 Workern aus VI-M 14 sprang die Bildzeit von
+    Bild zu Bild (mal 15 ms, mal 80 ms). Gemessen: das langsamste 1 % der Bilder 84 -> 60 ms
+    (1%-Lows etwa 12 -> 16,5 fps), im Durchschnitt etwa 0,5 fps weniger. Zurueck: in launch.ps1
+    die Zeile mit LARP_DEFER_RECORD = 'worker' wieder einschalten.
+  - Neu moeglich: options.ini frame_rate = 20 (auch 15, 25). Dann kommt jedes Bild nach 50 ms,
+    sehr gleichmaessig; Einbrueche bleiben bei etwa 60 ms. Steht bei dir weiter auf 30.
+  - larp main von gestern Abend (Archive ca. 4x schneller gelesen u. a.) und 17 CPU-PRs, gegen
+    Haenger beim Fahren (Texturen neben dem Spiel-Thread entpackt) und weniger Arbeit je Draw.
+  - Haenger-Zeilen im Log sagen jetzt, welche Threads waehrend eines langen Bildes rechneten.
+  - Die Shader sind neu, aber schon gebaut (die Testlaeufe der Nacht nutzten deinen Cache).
+  - Sicherung: VI-M 15 komplett in E:\gta6\VI-M-Stable-spiel (mit Cache und Spielstaenden),
+    hier liegt die alte Exe als bin\larp.exe.vim15.
 
 VI-M 15 (8.12. nachmittags): auf dem neuen larp-Stand.
   - larp main von heute frueh (191 Aenderungen) eingebaut, unsere Sachen bleiben drin.
