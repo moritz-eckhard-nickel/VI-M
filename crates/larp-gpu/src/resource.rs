@@ -2207,7 +2207,8 @@ impl HostTexture {
         self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    // (Only the batch benchmark of #4241 uses it, and only without diagnostics.)
+    #[cfg(all(test, not(feature = "diagnostics")))]
     pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
         HostTexture::new(texture, 0)
     }

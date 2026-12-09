@@ -1,4 +1,4 @@
-VI-M 16 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 17 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,15 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 17 (9.12. vormittags): weniger Arbeit pro Draw.
+  - 13 neue larp-PRs der Nacht: Tabellen und Textur-Uebergaenge pro Befehlsliste billiger,
+    Pipeline-Worker bauen denselben neuen Shader nicht mehr doppelt (beim Fahren in neue Gegenden),
+    Texturen im Hintergrund auf 2 Threads entpackt.
+  - Gemessen: langsamstes 1 % der Bilder etwa 1,8 ms kuerzer, Durchschnitt etwa 0,6 ms. Bilder gleich.
+  - Shader sind schon gebaut. Alte Exe: bin\larp.exe.vim16, Start mit VI-M-16-starten.cmd.
+  - Tipp: Process Lasso bremst das Spiel, wenn das Fenster nicht vorne ist. In Process Lasso
+    rechts auf larp.exe -> ProBalance -> Ausschliessen.
 
 VI-M 16 (9.12. frueh): gleichmaessigere Bilder.
   - Die Befehlslisten des Spiels werden wieder auf seinem eigenen Thread uebersetzt
