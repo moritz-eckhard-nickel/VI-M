@@ -9,7 +9,7 @@ Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Dat
 
 VI-M 18 (9.12. abends): Kopien gehen frueher zur Karte.
   - Hochzuladende Daten gehen zur Karte, sobald ein halbes Megabyte wartet, nicht erst mit dem
-    naechsten Bild (aus larp PR #4495). Gemessen: etwa 1,5 fps mehr als VI-M 17, das langsamste
+    naechsten Bild (aus larp PR #4495). Gemessen (5 Paare): etwa 0,5 fps mehr als VI-M 17, das langsamste
     1 % gleich oder etwas besser. Aus: in launch.ps1 die Zeile mit LARP_EARLY_COPIES.
   - Strg+F5 erzwingt den Zu-Fuss-Modus (vorher F5 allein; das ist die Trainer-Taste und schaltete
     ihn mit, dann fuhr das Auto mit den Maustasten).

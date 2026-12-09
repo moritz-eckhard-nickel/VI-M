@@ -187,7 +187,7 @@ $env:LARP_DEFER_RECORD = '0'
 # (one line every 30 s, frames of 55 ms or more): $env:LARP_SLOW_FRAMES = '55'
 # --- VI-M 18 --------------------------------------------------------------------------------------
 # Copies go to the copy queue as soon as half a megabyte waits, not only with the next submission
-# (larp PR #4495), so the card waits less for them. Measured 2026-12-09, 2 runs each: about 1.5 fps
+# (larp PR #4495), so the card waits less for them. Measured 2026-12-09, 5 pairs: about 0.5 fps
 # more than VI-M 17, the slowest 1 % the same or a little better. Off: $env:LARP_EARLY_COPIES = '0'
 # The force-on-foot mode is Ctrl+F5 now: a plain F5 is the Kerosene trainer's menu key.
 # Ray tracing off (larp PR #676): rays miss, no ray-traced shadows or bounce light. Measured: no gain
