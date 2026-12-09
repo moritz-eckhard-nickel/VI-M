@@ -529,6 +529,8 @@ mod trim_tests {
     /// without a D3D12 device.
     #[test]
     fn uploaded_copies_are_card_heap_pieces_up_to_the_largest() {
+        use super::{Kind, MOST, STEP, buffer};
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice,
