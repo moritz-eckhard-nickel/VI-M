@@ -3617,19 +3617,7 @@ pub(crate) fn serves(resource: crate::object::This) -> bool {
 mod scratch_cache_tests {
     use super::*;
 
-    #[test]
-    fn read_scratch_shrinks_only_above_cap() {
-        let mut small = Vec::with_capacity(64 * 1024);
-        small.resize(64 * 1024, 0);
-        shrink_read_scratch(&mut small);
-        assert_eq!(small.len(), 64 * 1024);
-
-        let mut big = Vec::with_capacity(MAX_RETAINED_READ + 4096);
-        big.resize(MAX_RETAINED_READ + 1, 0);
-        shrink_read_scratch(&mut big);
-        assert!(big.is_empty());
-        assert!(big.capacity() <= MAX_RETAINED_READ);
-    }
+    // (VI-M's read_scratch_shrinks_only_above_cap: larp #4258 shrinks the thread's scratch when idle, tested there.)
 
     #[test]
     fn objects_video_sets_are_capped_and_pruned_on_range_release() {
