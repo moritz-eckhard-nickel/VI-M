@@ -9142,6 +9142,7 @@ mod tests {
             base_warm_dt.as_secs_f64() * 1e9 / warm_calls,
             slab_warm_dt.as_secs_f64() * 1e6 / WARM_ROUNDS as f64,
             slab_warm_dt.as_secs_f64() * 1e9 / warm_calls,
+        );
     }
 
     #[test]
@@ -9238,6 +9239,7 @@ mod tests {
             base_dt.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
             opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
             opt_dt.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
+        );
     }
 
     #[test]
