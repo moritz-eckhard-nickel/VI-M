@@ -132,6 +132,7 @@ mod titleviews;
 pub mod planes;
 mod stall;
 mod hitchcpu;
+mod slowframes;
 mod bgtame;
 pub mod streamed;
 pub mod tablefill;

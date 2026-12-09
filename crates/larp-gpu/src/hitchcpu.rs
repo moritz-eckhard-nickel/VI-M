@@ -116,6 +116,26 @@ impl Reader {
         }
     }
 
+    /// Every thread's cycles now (`QueryThreadCycleTime`: exact, where
+    /// the processor times of [`Reader::mark`] move in clock ticks of
+    /// 15.6 ms), for [`crate::slowframes`].
+    pub(crate) fn cycles(&mut self) -> HashMap<u32, u64> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+        }
+        self.relist();
+        let mut out = HashMap::with_capacity(self.handles.len());
+        for (&id, &h) in &self.handles {
+            let mut c = 0u64;
+            // SAFETY: a handle held open by this reader, a plain out value.
+            if unsafe { QueryThreadCycleTime(h, &mut c) } != 0 {
+                out.insert(id, c);
+            }
+        }
+        out
+    }
+
     /// Every thread's processor time now.
     pub(crate) fn mark(&mut self) -> Mark {
         use windows_sys::Win32::System::Threading::{GetSystemTimes, GetThreadTimes};
@@ -191,7 +211,7 @@ pub(crate) fn between(before: &Mark, after: &Mark, name: impl Fn(u32) -> String)
 
 /// 0: ours (`larp…`), 1: the driver's or the system's, 2: another name
 /// (the title's), 3: none.
-fn group(name: &str) -> usize {
+pub(crate) fn group(name: &str) -> usize {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("larp") || lower.starts_with("tokio") || lower.starts_with("mimalloc") {
         0
