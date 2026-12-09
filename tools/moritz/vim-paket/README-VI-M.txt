@@ -1,4 +1,4 @@
-VI-M 19 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 20 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 20 (10.12. nachts): zwei weitere larp-PRs.
+  - #4910: beim Zielen (Streaming-Schub) behaelt das Aenderungsprotokoll der Deskriptoren alle
+    Aenderungen; vorher sah der Durchgang dann jeden der ~90.000 Slots an (etwa 0,1 s).
+  - #4914: der Zwischenspeicher der Befehlslisten waechst in einer Zwischenstufe (1 MiB).
+  - VI-M-20exp1-starten.cmd: dasselbe mit 6 Threads fuer die Befehlslisten (wie VI-M 19exp1).
+  - Nicht gemessen; Moritz testet von Hand. Zurueck: VI-M-19-starten.cmd, VI-M-18-starten.cmd.
 
 VI-M 19 (9.12. nachts): zwei neue larp-PRs.
   - #5104: fertige Befehlslisten werden auf einem Hilfsthread (larp-reaper) zurueckgesetzt, nicht
