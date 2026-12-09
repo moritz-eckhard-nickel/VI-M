@@ -174,7 +174,8 @@ if (-not $env:LARP_WINDOW_NAME -and (Test-Path -LiteralPath $buildTxt)) {
 # came unevenly (one 15 ms, the next 80 ms). Measured 2026-12-09 in the open world: the slowest 1 %
 # of frames 85 ms with workers, 60 ms without (1%-lows about 12 -> 16.6 fps). Workers again:
 # $env:LARP_DEFER_RECORD = 'worker'; $env:LARP_DEFER_WORKERS = '4'
-$env:LARP_DEFER_RECORD = '0'
+# A starter may set its own (VI-M 19exp1: 6 workers); otherwise none.
+if (-not $env:LARP_DEFER_RECORD) { $env:LARP_DEFER_RECORD = '0' }
 # --- VI-M 17.1 ------------------------------------------------------------------------------------
 # The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and
 # one core). Kept down, they likely hold driver locks while they wait for a core, and the title's
