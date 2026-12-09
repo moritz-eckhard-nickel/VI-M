@@ -507,6 +507,10 @@ pub(crate) struct State {
     /// `IASetIndexBuffer` calls when `input_vertex`/`input_index` invalidate
     /// (e.g. `stage::seq` or `frame` ticks) while the host GPU views did not change.
     host_input: HostInputViews,
+    /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
+    /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
+    /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
+    fed_held: (u64, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -660,9 +664,9 @@ impl Memo {
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
+    /// found and kept, borrowed without cloning the `Arc`.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find_ref(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -687,7 +691,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -722,7 +726,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return self.slots[i].as_ref().map(|(_, _, s)| s);
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -732,14 +736,19 @@ impl Memo {
             },
             1,
         );
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
-            }
-            self.slots[i] = Some((address, len, shadow.clone()));
+        let found = crate::shadow::find(address, len)?;
+        if self.slots[i].is_none() {
+            self.filled += 1;
         }
-        found
+        self.slots[i] = Some((address, len, found));
+        self.slots[i].as_ref().map(|(_, _, s)| s)
+    }
+
+    /// The copy `crate::shadow::find(address, len)` gives now: kept, or
+    /// found and kept.
+    #[track_caller]
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.find_ref(address, len, asker).cloned()
     }
 }
 
@@ -1524,6 +1533,41 @@ enum Constants {
     At(ID3D12Resource, u64),
 }
 
+/// Tracks `(list_id, copy_ptr)` so repeated fed-heap holds on the same list
+/// and copy collapse to a single `Shadow::refresh` call in release builds.
+#[cfg(any(test, not(feature = "diagnostics")))]
+#[inline]
+fn should_hold_fed(fed_held: &mut (u64, usize), list_id: u64, copy_ptr: usize) -> bool {
+    let key = (list_id, copy_ptr);
+    if *fed_held == key {
+        false
+    } else {
+        *fed_held = key;
+        true
+    }
+}
+
+fn hold_fed_once(
+    fed_held: &mut (u64, usize),
+    list: &HostList,
+    copy: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+    who: Who,
+) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let _ = fed_held;
+        copy.refresh(list, address, len, Ask::sized(who, len));
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        if should_hold_fed(fed_held, list.id(), std::sync::Arc::as_ptr(copy) as usize) {
+            copy.refresh(list, address, len, Ask::sized(who, len));
+        }
+    }
+}
+
 /// Where a table's constant view of `size` bytes at `address` reads its
 /// constants for a draw of `list`: in the heap view of `host`, the title's
 /// graphics heap fed in the card's memory; the copy on the card where
@@ -1535,6 +1579,7 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    fed_held: &mut (u64, usize),
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -1546,11 +1591,11 @@ fn table_constants(
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
     if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
         if let Some(units) = host.heap_view(address, size) {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+            hold_fed_once(fed_held, list, shadow, address, u64::from(size), Who::TableCbv);
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
@@ -1562,7 +1607,7 @@ fn table_constants(
         if shadow.room(address) >= u64::from(size).next_multiple_of(256)
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+            hold_fed_once(fed_held, list, shadow, address, u64::from(size), Who::TableCbv);
             return Some(Constants::At(shadow.buffer.clone(), offset));
         }
         #[cfg(feature = "diagnostics")]
@@ -1622,17 +1667,17 @@ fn table_constants(
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
     }
@@ -2221,7 +2266,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let shadow = memo.find(address, 1, Asker::RootCbv)?;
+    let shadow = memo.find_ref(address, 1, Asker::RootCbv)?;
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
@@ -2234,7 +2279,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
@@ -2255,7 +2300,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    bias_of: impl FnOnce(u64) -> Option<u32>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -2263,7 +2308,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| (s.offset(address) & 15) as u32)
+    bias_of(address).unwrap_or(0)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -2687,6 +2732,7 @@ impl State {
             input_index,
             input_copies,
             host_input,
+            fed_held,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2758,6 +2804,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         host_input.clear();
+        *fed_held = (0, 0);
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3342,7 +3389,11 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::descriptor::host::find_in_list(a, 1)
+                crate::descriptor::host::find_in_list(a, 1).map(|s| {
+                    // SAFETY: a live buffer.
+                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    ((s.gpu(a) - base) & 15) as u32
+                })
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -3776,7 +3827,11 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.find_ref(a, 1, Asker::ViewBias).map(|s| {
+                                // SAFETY: a live buffer.
+                                let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                                ((s.gpu(a) - base) & 15) as u32
+                            })
                         });
                         continue;
                     }
@@ -4068,13 +4123,15 @@ impl State {
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
+            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
-            (s.gpu(address), s.offset(address))
+            refresh_root_srv(list, s, address, size, s.left(address));
+            // SAFETY: a live buffer.
+            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            (s.gpu(address), s.gpu(address) - base)
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -5990,14 +6047,36 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let predecoded = title(k).and_then(|_| {
+                    let r = crate::descriptor::staged_record(handle(k))?;
+                    let d = crate::descriptor::stage::decode_carried(&r);
+                    Some((r, d))
+                });
+                let entry = match predecoded.as_ref().and_then(|(_, d)| match *d {
+                    crate::descriptor::stage::DecodedCarried::Bytes(at, len) => {
+                        let units = host.heap_view(at, len)?;
+                        let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+                        hold_fed_once(&mut self.fed_held, list, copy, at, u64::from(len), Who::TableSrv);
+                        Some(larp_shader::emit::BYTES_IN_HEAP | units)
+                    }
+                    _ => None,
+                }) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
-                    }
+                    None => self.list_entry(
+                        list,
+                        title(k),
+                        host,
+                        heap_key,
+                        staged_here,
+                        handle(k),
+                        predecoded.as_ref(),
+                        entry_kind(e),
+                        reads.has(k),
+                        kept,
+                    )?,
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
@@ -6043,7 +6122,7 @@ impl State {
                     own => Some((own, *word)),
                 };
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), None, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -6153,7 +6232,7 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, None, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6207,29 +6286,31 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
-        {
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+        if let Some(r) = crate::descriptor::staged_record(handle) {
+            let decoded = stage::decode_carried(&r);
+            if let Some(q) = stage::quick_decoded(&r, &decoded)
+                && q.index == word
+                && let Some(n) = stage::numbered(word)
             {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
-                count_view(Sight::Repeat);
-                return Some(lasts);
-            }
-            if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
-            {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
-                    Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
-                        Some(steady.lasts())
-                    }
-                    _ => None,
-                };
+                if self.seen.named.test(n)
+                    && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, &r, !q.texture);
+                    count_view(Sight::Repeat);
+                    return Some(lasts);
+                }
+                if let Some(taken) = stage::find_decoded(&r, &decoded, &self.live)
+                    && taken.index() == word
+                {
+                    return match readable(list, kind, taken.view(), Some(&taken)) {
+                        Some(steady) if self.seen.named.test(n) => {
+                            self.seen.made_ready(list, n, steady);
+                            Some(steady.lasts())
+                        }
+                        _ => None,
+                    };
+                }
             }
         }
         match crate::descriptor::view(handle) {
@@ -6340,6 +6421,7 @@ impl State {
         heap_key: usize,
         staged_here: bool,
         handle: u64,
+        predecoded: Option<&(crate::descriptor::Record, crate::descriptor::stage::DecodedCarried)>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -6371,12 +6453,22 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let owned_decoded;
+        let decoded_pair = match predecoded {
+            Some(pair) => Some(pair),
+            None => {
+                owned_decoded = crate::descriptor::staged_record(handle).map(|r| {
+                    let d = stage::decode_carried(&r);
+                    (r, d)
+                });
+                owned_decoded.as_ref()
+            }
+        };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
-            && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
+            && let Some((r, decoded)) = decoded_pair
+            && let Some(q) = stage::quick_decoded(r, decoded)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -6407,8 +6499,8 @@ impl State {
                 crate::nullviews::note(crate::nullviews::buffer_why(crate::nullviews::last()), 0, 0, _view);
             }
         };
-        let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+        let view = match decoded_pair {
+            Some((r, decoded)) if staged_here => match stage::take_decoded(r, decoded, &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -6474,7 +6566,7 @@ impl State {
             },
             _ => {
                 let view = crate::descriptor::view(handle);
-                if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
+                if decoded_pair.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
                 view
@@ -6503,7 +6595,8 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => {
+                match table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -6530,7 +6623,8 @@ impl State {
                     count(null_kind);
                     Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
-            },
+                }
+            }
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
@@ -7584,6 +7678,7 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
@@ -8487,6 +8582,36 @@ mod tests {
                 assert!(scratch.capacity() >= dwords);
             }
         }
+    }
+
+    #[test]
+    fn fed_held_deduplicates_same_list_and_shadow_and_reholds_on_change() {
+        let mut state = State::default();
+        let (list_a, list_b) = (42, 43);
+        let (shadow_a, shadow_b) = (0x1000, 0x2000);
+
+        // Same list + same shadow holds once, then deduplicates.
+        assert!(should_hold_fed(&mut state.fed_held, list_a, shadow_a));
+        assert!(!should_hold_fed(&mut state.fed_held, list_a, shadow_a));
+
+        // Different list with the same shadow must hold again.
+        assert!(should_hold_fed(&mut state.fed_held, list_b, shadow_a));
+        assert!(!should_hold_fed(&mut state.fed_held, list_b, shadow_a));
+
+        // Same list with a different shadow must hold again.
+        assert!(should_hold_fed(&mut state.fed_held, list_b, shadow_b));
+        assert!(!should_hold_fed(&mut state.fed_held, list_b, shadow_b));
+
+        // Clearing state resets `fed_held` so the prior pair holds again.
+        state.clear();
+        assert_eq!(state.fed_held, (0, 0));
+        assert!(should_hold_fed(&mut state.fed_held, list_b, shadow_b));
+
+        let roots = [Root::View(0x2008, 64)];
+        let blocks = [UploadBlock { start: 0x2000, len: 256, copy: None }];
+        assert_eq!(view_bias(&roots, &blocks, 0, |_| Some(0)), 8);
+        assert_eq!(view_bias(&roots, &[], 0, |a| Some((a & 15) as u32)), 8);
+        assert_eq!(view_bias(&roots, &[], 1, |_| Some(12)), 0);
     }
 }
 
