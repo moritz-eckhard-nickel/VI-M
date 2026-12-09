@@ -10,20 +10,22 @@
 //!
 //! Cost: the watching thread reads each thread's times once a tick (every
 //! 100 ms), one system call a thread through handles kept open, and lists
-//! the process's threads anew once a second. `LARP_HITCH_CPU=0` turns it
-//! off.
+//! the process's threads anew once a second. That cost showed in the
+//! slowest frames (VI-M 17.1, 2026-12-09: the slowest 1 % about 3 ms
+//! longer with it, draw-corrected over 6 runs), so it is off unless
+//! `LARP_HITCH_CPU=1`.
 
 use std::collections::HashMap;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 
-/// Whether the reading is on (`LARP_HITCH_CPU`, on unless `0`).
+/// Whether the reading is on (`LARP_HITCH_CPU`, off unless `1`).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| switch_on(std::env::var("LARP_HITCH_CPU").ok().as_deref()))
 }
 
 fn switch_on(raw: Option<&str>) -> bool {
-    !matches!(raw.map(str::trim), Some("0") | Some("off"))
+    matches!(raw.map(str::trim), Some("1") | Some("on"))
 }
 
 /// The threads said in a line at most.
@@ -207,11 +209,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_on_unless_zero() {
-        assert!(switch_on(None));
+    fn the_switch_is_off_unless_one() {
+        assert!(!switch_on(None));
         assert!(switch_on(Some("1")));
         assert!(!switch_on(Some(" 0")));
         assert!(!switch_on(Some("off")));
+        assert!(switch_on(Some("on")));
     }
 
     #[test]
