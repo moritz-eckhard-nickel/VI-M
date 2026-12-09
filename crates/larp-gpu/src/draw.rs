@@ -8450,6 +8450,10 @@ mod tests {
 
     #[test]
     fn with_host_signature_returns_none_without_host_device() {
+        // VI-M: on a PC with a card the signature is made; this holds where there is none.
+        if crate::host::host().is_some() {
+            return;
+        }
         assert!(!has_host_signature(0, 16));
         assert!(with_host_signature(0, 16, |_| ()).is_none());
     }
