@@ -1,4 +1,4 @@
-VI-M 17.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 18 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,7 +7,16 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
-VI-M 17.1 (9.12. nachmittags): weniger Ausreisser.
+VI-M 18 (9.12. abends): Kopien gehen frueher zur Karte.
+  - Hochzuladende Daten gehen zur Karte, sobald ein halbes Megabyte wartet, nicht erst mit dem
+    naechsten Bild (aus larp PR #4495). Gemessen: etwa 1,5 fps mehr als VI-M 17, das langsamste
+    1 % gleich oder etwas besser. Aus: in launch.ps1 die Zeile mit LARP_EARLY_COPIES.
+  - Strg+F5 erzwingt den Zu-Fuss-Modus (vorher F5 allein; das ist die Trainer-Taste und schaltete
+    ihn mit, dann fuhr das Auto mit den Maustasten).
+  - NVIDIAs Hintergrund-Compiler wird wieder gebremst wie in VI-M 17 (17.1 war beim Fahren schlechter).
+  - Zurueck: VI-M-17-starten.cmd.
+
+VI-M 17.1 (9.12. nachmittags, zurueckgezogen: beim Fahren 13-15 fps): weniger Ausreisser.
   - Das langsamste 1 % der Bilder etwa 5-6 ms kuerzer als in VI-M 17 (gemessen, 3 Laeufe je Seite),
     der Durchschnitt gleich.
   - Der Haenger-Messer aus VI-M 15.1 ist aus (er kostete selbst etwa 3 ms in den langsamsten Bildern).

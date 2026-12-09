@@ -179,11 +179,17 @@ $env:LARP_DEFER_RECORD = '0'
 # The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and
 # one core). Kept down, they likely hold driver locks while they wait for a core, and the title's
 # frame waits behind them. Measured 2026-12-09, 3 pairs, draw-corrected: the slowest 1 % of frames
-# 1.3 ms shorter free, the median the same. Kept down again: put a # in front of the next line.
-$env:LARP_D3D_BG = 'free'
+# 1.3 ms shorter free, the median the same, standing at the house. But driving through the city he
+# got 13-15 fps with it (18.5 the evening before at the same draws): taken back the same day. Free:
+# $env:LARP_D3D_BG = 'free'
 # The hitch meter's processor reading (VI-M 15.1) is off: it cost the slowest 1 % about 3 ms.
 # For a hunt after hitches: $env:LARP_HITCH_CPU = '1'. What the slow frames had more of, per thread
 # (one line every 30 s, frames of 55 ms or more): $env:LARP_SLOW_FRAMES = '55'
+# --- VI-M 18 --------------------------------------------------------------------------------------
+# Copies go to the copy queue as soon as half a megabyte waits, not only with the next submission
+# (larp PR #4495), so the card waits less for them. Measured 2026-12-09, 2 runs each: about 1.5 fps
+# more than VI-M 17, the slowest 1 % the same or a little better. Off: $env:LARP_EARLY_COPIES = '0'
+# The force-on-foot mode is Ctrl+F5 now: a plain F5 is the Kerosene trainer's menu key.
 # Ray tracing off (larp PR #676): rays miss, no ray-traced shadows or bounce light. Measured: no gain
 # on his card, so it stays on. To try:
 # $env:LARP_RT = 'off'

@@ -2320,8 +2320,8 @@ mod tests {
         assert!(!early_due(0));
         assert!(!early_due(EARLY_BYTES - 1));
         assert!(early_due(EARLY_BYTES));
-        assert!((64 << 10..=4 << 20).contains(&EARLY_BYTES));
-        assert!(20_000_000 / EARLY_BYTES >= 8);
+        const { assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20) };
+        const { assert!(20_000_000 / EARLY_BYTES >= 8) };
     }
 
     use super::*;
