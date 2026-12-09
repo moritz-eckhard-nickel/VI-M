@@ -13,8 +13,11 @@
 //! 30 s each get a line of their own with their heaviest threads.
 //!
 //! Cost (only when on): one system call per thread of the process at every
-//! present, on the presenting thread, and a list of the threads once a
-//! second (`crate::hitchcpu::Reader`).
+//! present and a list of the threads once a second
+//! (`crate::hitchcpu::Reader`), all on a thread of its own
+//! ("larp-slowframes"): the presenting thread only sends the frame's time
+//! and draws. (Read on the presenting thread, the list of the threads made
+//! a slow frame of its own every second.)
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -89,8 +92,30 @@ static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// The single slow frames said a summary at most.
 const SAID_MOST: u32 = 12;
 
-/// A frame was presented `interval_us` after the one before.
+/// A frame was presented `interval_us` after the one before: sent to the
+/// watching thread, started at the first.
 pub(crate) fn frame(interval_us: u32) {
+    if threshold_us().is_none() {
+        return;
+    }
+    static SEND: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<(u32, u64)>>>> = std::sync::OnceLock::new();
+    let send = SEND.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, u64)>();
+        let started = std::thread::Builder::new().name("larp-slowframes".into()).spawn(move || {
+            while let Ok((interval, draws)) = rx.recv() {
+                watch(interval, draws);
+            }
+        });
+        started.is_ok().then(|| Mutex::new(tx))
+    });
+    if let Some(tx) = send {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send((interval_us, crate::draw::drawn()));
+    }
+}
+
+/// [`frame`], on the watching thread: the frame's time and the draws
+/// counted when it was presented.
+fn watch(interval_us: u32, draws: u64) {
     let Some(threshold) = threshold_us() else {
         return;
     };
@@ -105,7 +130,6 @@ pub(crate) fn frame(interval_us: u32) {
         since: std::time::Instant::now(),
     });
     let now = w.reader.cycles();
-    let draws = crate::draw::drawn();
     if let Some(before) = w.last.take() {
         let slow = usize::from(interval_us < threshold);
         let frame_draws = draws.saturating_sub(w.last_draws);
