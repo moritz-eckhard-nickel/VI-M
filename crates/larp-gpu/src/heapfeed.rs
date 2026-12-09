@@ -296,6 +296,31 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes of the copies queued since they last went to the copy queue.
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Queued bytes from which an announcement sends them to the copy queue at
+/// once, ahead of the next submission (`crate::host::heap_early`; larp PR
+/// #4495). A frame announces some 20-25 MB; sent only with the next
+/// submission, a frame's last batch made the graphics queue wait for the
+/// copy queue (VI-M 17, 2026-12-09: 2.7-3 ms a frame). Sent as they come,
+/// the copy queue moves them while the title still records and the
+/// graphics queue still runs the frame before.
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+/// Whether the queued copies are [`EARLY_BYTES`] or more.
+pub(crate) fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
+/// Sends the queued copies early when enough wait ([`EARLY_BYTES`]); with
+/// no lock of the feed's held.
+fn early_if_due() {
+    if early_due(QUEUED_BYTES.load(Ordering::Relaxed)) {
+        crate::host::heap_early();
+    }
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -372,6 +397,7 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         let seq = next_seq();
         let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
             if prev.buffer == buffer
@@ -624,6 +650,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         // `merge_if_next`). A copy still in this queue was queued in this
                         // generation (a submission takes the queue and moves the generation with
                         // this lock held).
+                        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
                         let seq = next_seq();
                         let merged = merge_if_next(&mut s.queued, seq, |q| q.seq, |prev| {
                             if prev.buffer == buffer
@@ -676,6 +703,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
             }
         }
     }
+    early_if_due();
     true
 }
 
@@ -1107,7 +1135,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            early_if_due();
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -2208,6 +2239,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         // Before anything is taken: no heap, nothing was queued for one.
         let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
         QUEUED.store(false, Ordering::Release);
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         let mut queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         // The shards' queues too, the generation moved on with them all held
@@ -2240,6 +2272,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         let Some(heap) = &feed.heap else { return };
         let buffer = heap.shadow.buffer.clone();
         QUEUED.store(false, Ordering::Release);
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         let mut queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         // The shards' queues too, the generation moved on with them all held
@@ -2280,6 +2313,17 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
+        // Small batches wait for the next submission; a frame's 20-25 MB
+        // goes in many early sends.
+        assert!(!early_due(0));
+        assert!(!early_due(EARLY_BYTES - 1));
+        assert!(early_due(EARLY_BYTES));
+        assert!((64 << 10..=4 << 20).contains(&EARLY_BYTES));
+        assert!(20_000_000 / EARLY_BYTES >= 8);
+    }
+
     use super::*;
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {

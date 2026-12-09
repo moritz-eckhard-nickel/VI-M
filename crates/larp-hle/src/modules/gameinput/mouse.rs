@@ -2572,7 +2572,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
+            // F10 releases mouse capture cleanly (and re-captures on close); Ctrl+F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
@@ -2586,8 +2586,19 @@ pub fn handle_window_message(
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
                 if wparam == 0x74 /* VK_F5 */ {
+                    // VI-M: with Ctrl only. The Kerosene trainer opens its
+                    // menu with F5 under larp, and a plain F5 here switched
+                    // the on-foot mode on with it: in a car the mouse buttons
+                    // then drove, W and S did nothing (2026-12-09).
+                    // SAFETY: a plain query of the key's state.
+                    let ctrl = unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x11 /* VK_CONTROL */)
+                    } < 0;
+                    if !ctrl {
+                        return false;
+                    }
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                    tracing::info!(active = next, "mouse: force on-foot mode toggled (Ctrl+F5)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
