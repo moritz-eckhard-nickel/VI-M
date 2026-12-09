@@ -75,8 +75,9 @@ if (Test-Path $ini) {
         $opt[$k] = $v
     }
 }
-if ($opt['frame_rate'] -notin '30', '40', '60') {
-    throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
+# VI-M 16: 15, 20 and 25 as well (larp PR #3731): 20 holds frames evenly at 50 ms.
+if ($opt['frame_rate'] -notin '15', '20', '25', '30', '40', '60') {
+    throw "${ini}: frame_rate is 15, 20, 25, 30, 40 or 60, not $($opt['frame_rate'])"
 }
 if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
     throw "${ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
