@@ -516,6 +516,8 @@ pub(crate) struct State {
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
     fed_held: (u64, usize),
+    /// Cached `(list_id, HEAP_STRUCTURES_GEN)` for `rt::heap_structures_cached`.
+    rt_heap_ok: (u64, u64),
 }
 
 #[derive(Clone, Copy)]
@@ -2813,6 +2815,7 @@ impl State {
             input_copies,
             host_input,
             fed_held,
+            rt_heap_ok,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2887,6 +2890,7 @@ impl State {
         input_copies.reuse();
         host_input.clear();
         *fed_held = (0, 0);
+        *rt_heap_ok = (0, 0);
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3859,7 +3863,9 @@ impl State {
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            if stage.heap_structures
+                && !crate::rt::heap_structures_cached(list, &stage.shader.hash, &mut self.rt_heap_ok)
+            {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
