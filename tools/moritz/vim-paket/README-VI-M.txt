@@ -1,4 +1,4 @@
-VI-M 20 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 20exp1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,12 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 20exp1 (10.12. 0:40): 6 Threads fuer die Befehlslisten sind Standard.
+  - Moritz: spielt sich viel besser als ohne, auch wenn die langsamsten Bilder laenger sind.
+  - Gilt fuer jeden Start ueber launch.ps1 (auch die aelteren VI-M-Starter).
+  - Ohne Threads: VI-M-20-ohne-threads-starten.cmd.
+  - Starter koennen jede Einstellung als VIM_LARP_<NAME> mitgeben (launch.ps1 loescht LARP_ aus der Shell).
 
 VI-M 20 (10.12. nachts): zwei weitere larp-PRs.
   - #4910: beim Zielen (Streaming-Schub) behaelt das Aenderungsprotokoll der Deskriptoren alle

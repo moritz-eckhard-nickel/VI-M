@@ -176,10 +176,13 @@ if (-not $env:LARP_WINDOW_NAME -and (Test-Path -LiteralPath $buildTxt)) {
 # $env:LARP_DEFER_RECORD = 'worker'; $env:LARP_DEFER_WORKERS = '4'
 # A starter may ask for workers through VIM_DEFER_RECORD / VIM_DEFER_WORKERS (VI-M 19exp1, 20exp1:
 # worker, 6): LARP_ variables from the shell are cleared above. Otherwise none.
-if ($env:VIM_DEFER_RECORD) {
-    $env:LARP_DEFER_RECORD = $env:VIM_DEFER_RECORD
-    if ($env:VIM_DEFER_WORKERS) { $env:LARP_DEFER_WORKERS = $env:VIM_DEFER_WORKERS }
-} else { $env:LARP_DEFER_RECORD = '0' }
+# VI-M 20exp1 (2026-12-10): 6 workers are the default again. Moritz: 'spielt sich so viel besser'
+# than none, though the slowest frames are longer (VI-M 16 had taken them out for that). None again:
+# set VIM_DEFER_RECORD=0 in a starter, or put '0' here.
+$env:LARP_DEFER_RECORD = 'worker'; $env:LARP_DEFER_WORKERS = '6'
+if ($env:VIM_DEFER_RECORD) { $env:LARP_DEFER_RECORD = $env:VIM_DEFER_RECORD }
+if ($env:VIM_DEFER_WORKERS) { $env:LARP_DEFER_WORKERS = $env:VIM_DEFER_WORKERS }
+# Any other switch from a starter: VIM_LARP_<NAME> becomes LARP_<NAME> (set at the end, below).
 # --- VI-M 17.1 ------------------------------------------------------------------------------------
 # The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and
 # one core). Kept down, they likely hold driver locks while they wait for a core, and the title's
@@ -241,6 +244,7 @@ if (-not ((Test-Path (Join-Path $pipelines 'driver-cache.txt')) -or (Test-Path (
     Write-Host 'Das dauert (beim allerersten Mal bis zu einer halben Stunde). Im Menue stehen lassen, bis es weitergeht.'
     Write-Host ''
 }
+Get-ChildItem env:VIM_LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Set-Item -Path "env:$($_.Name.Substring(4))" -Value $_.Value }
 $p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle
