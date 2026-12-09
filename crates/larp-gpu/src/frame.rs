@@ -285,7 +285,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod rate_tests {
     use super::*;
     use larp_core::pacing::Rate;
 
