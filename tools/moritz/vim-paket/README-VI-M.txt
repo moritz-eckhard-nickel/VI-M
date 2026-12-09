@@ -1,4 +1,4 @@
-VI-M 18 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 19 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,12 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 19 (9.12. nachts): zwei neue larp-PRs.
+  - #5104: fertige Befehlslisten werden auf einem Hilfsthread (larp-reaper) zurueckgesetzt, nicht
+    mehr auf dem Thread, der die Bilder abschickt.
+  - #4774: kleine Lesekopien (bis 1 KiB) gehen ueber einen schnelleren Weg.
+  - Nicht gemessen; Moritz testet von Hand. Zurueck: VI-M-18-starten.cmd oder VI-M-17-starten.cmd.
 
 VI-M 18 (9.12. abends): Kopien gehen frueher zur Karte.
   - Hochzuladende Daten gehen zur Karte, sobald ein halbes Megabyte wartet, nicht erst mit dem
