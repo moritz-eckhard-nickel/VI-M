@@ -175,6 +175,15 @@ if (-not $env:LARP_WINDOW_NAME -and (Test-Path -LiteralPath $buildTxt)) {
 # of frames 85 ms with workers, 60 ms without (1%-lows about 12 -> 16.6 fps). Workers again:
 # $env:LARP_DEFER_RECORD = 'worker'; $env:LARP_DEFER_WORKERS = '4'
 $env:LARP_DEFER_RECORD = '0'
+# --- VI-M 17.1 ------------------------------------------------------------------------------------
+# The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and
+# one core). Kept down, they likely hold driver locks while they wait for a core, and the title's
+# frame waits behind them. Measured 2026-12-09, 3 pairs, draw-corrected: the slowest 1 % of frames
+# 1.3 ms shorter free, the median the same. Kept down again: put a # in front of the next line.
+$env:LARP_D3D_BG = 'free'
+# The hitch meter's processor reading (VI-M 15.1) is off: it cost the slowest 1 % about 3 ms.
+# For a hunt after hitches: $env:LARP_HITCH_CPU = '1'. What the slow frames had more of, per thread
+# (one line every 30 s, frames of 55 ms or more): $env:LARP_SLOW_FRAMES = '55'
 # Ray tracing off (larp PR #676): rays miss, no ray-traced shadows or bounce light. Measured: no gain
 # on his card, so it stays on. To try:
 # $env:LARP_RT = 'off'

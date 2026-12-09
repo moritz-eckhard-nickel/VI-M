@@ -51,3 +51,34 @@ v16-3 zaehlt nicht (Moritz hat kurz das Pad genommen).
 
 Werkzeug neu: `linesym.py` (Scratchpad) bildet Sampler-Adressen ueber die PDB-Zeilentabellen auf
 Quellzeilen ab.
+
+# VI-M 17.1 (9.12.2026 nachmittags): Ausreisser
+
+Ziel neu gefasst (Moritz): das langsamste 1 % soll so nah wie moeglich an den Median (47-50 ms).
+
+- Hitch-Messer (`hitchcpu`, VI-M 15.1) ist aus, nur noch mit `LARP_HITCH_CPU=1`. Er las jede Sekunde
+  die Thread-Liste des Systems (Toolhelp) und alle 100 ms alle Thread-Zeiten; kostete das
+  langsamste 1 % etwa 3 ms (hc0-1/2 gegen hc1-1/2, bal-a/b, draw-korrigiert).
+- `LARP_D3D_BG=free` in launch.ps1: die Hintergrund-Compiler-Threads des Treibers nicht mehr auf
+  niedrigste Prioritaet und einen Kern. Vermutlich halten sie gebremst Treiber-Sperren.
+- Neues Werkzeug `LARP_SLOW_FRAMES=<ms>` (`slowframes.rs`, aus ohne Variable): alle 30 s je Thread
+  die Prozessorzeit in langsamen gegen andere Bilder (exakt, QueryThreadCycleTime), auf eigenem
+  Thread. Erste Fassung las auf dem Present-Thread und machte selbst jede Sekunde ein langsames Bild.
+
+Messung, p99-Rest gegen die gemeinsame Gerade (fit.py, kleiner = besser), je 3 Laeufe:
+
+| | Mittel p99-Rest |
+|---|---|
+| VI-M 17 (Hitch-Messer an, Treiber-Threads gebremst) | +2,6 ms |
+| 17.1 nur Hitch-Messer aus | -2,0 ms |
+| 17.1 + `LARP_D3D_BG=free` | -3,3 ms |
+
+Weitere Befunde:
+- DLSS Ultra Performance statt Balanced: p99 54-56 statt 59-65 ms. Die Karte traegt zu den
+  Ausreissern bei; Moritz will Balanced behalten.
+- Kartenzeit (`LARP_CARD_TIMES=1`): Grafik-Queue 33,8 ms je Bild, davon 11,5 ms Luecken (7,4 ms
+  wartet die Karte auf unser Abschicken, 2,7 ms auf die Copy-Queue). Echte Kartenarbeit ~22 ms,
+  davon ~2,5 ms von VI-M (Uploads, Tiefen-Zwillinge, RT-Strukturen, Rueckkopien, DLSS, NIS).
+- In langsamen Bildern rechnen mehr: NVIDIAs D3D-Background-Threads (+5-15 ms), unser larp-stall
+  (+5-10 ms, bis 17.1 mit Hitch-Messer), dstorage (+1-3 ms).
+- Eintrags-Memo (`LARP_TABLE_MEMO`, Zweig vim18, nicht uebernommen): kein Gewinn.

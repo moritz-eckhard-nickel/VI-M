@@ -1,4 +1,4 @@
-VI-M 17 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 17.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,14 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 17.1 (9.12. nachmittags): weniger Ausreisser.
+  - Das langsamste 1 % der Bilder etwa 5-6 ms kuerzer als in VI-M 17 (gemessen, 3 Laeufe je Seite),
+    der Durchschnitt gleich.
+  - Der Haenger-Messer aus VI-M 15.1 ist aus (er kostete selbst etwa 3 ms in den langsamsten Bildern).
+    Wieder an fuer die Fehlersuche: in launch.ps1 die Zeile mit LARP_HITCH_CPU.
+  - NVIDIAs Hintergrund-Compiler wird nicht mehr ausgebremst (LARP_D3D_BG = 'free' in launch.ps1).
+  - Zurueck: VI-M-17-starten.cmd (alte Exe bin\larp.exe.vim17).
 
 VI-M 17 (9.12. vormittags): weniger Arbeit pro Draw.
   - 13 neue larp-PRs der Nacht: Tabellen und Textur-Uebergaenge pro Befehlsliste billiger,
