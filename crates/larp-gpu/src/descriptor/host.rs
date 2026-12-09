@@ -6104,11 +6104,12 @@ fn in_heap_pass() -> bool {
 /// Names title slot `index` for the next heap pass
 /// ([`HostHeap::buffer_changes`]), unless this thread is the heap pass
 /// itself looking at the slot ([`HostHeap::note_buffer`] says why).
-fn name_for_next_pass(changed: &Mutex<std::collections::HashSet<u32>>, index: u32) {
+fn name_for_next_pass(changed: &[std::sync::atomic::AtomicU64], index: u32) {
     if in_heap_pass() {
         return;
     }
-    changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+    // VI-M: `changed` is a bit for each slot here.
+    bit_on(changed, index);
 }
 
 /// Marks this thread as walking the heap pass's slots until dropped.
@@ -6130,7 +6131,7 @@ impl Drop for HeapPassWalk {
 #[cfg(test)]
 mod heap_pass_tests {
     use super::{HeapPassWalk, in_heap_pass, name_for_next_pass};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn the_heap_pass_walk_marks_its_own_thread_until_it_is_dropped() {
@@ -6148,7 +6149,7 @@ mod heap_pass_tests {
 
     #[test]
     fn a_title_write_during_the_heap_pass_is_still_named_for_the_next_one() {
-        let changed = Mutex::default();
+        let changed: Vec<AtomicU64> = (0..1).map(|_| AtomicU64::new(0)).collect();
         {
             let _walk = HeapPassWalk::enter();
             // The pass's own write of the slot it is looking at: not named.
@@ -6160,8 +6161,8 @@ mod heap_pass_tests {
         }
         // After the pass, this thread's writes are named again.
         name_for_next_pass(&changed, 11);
-        let mut named: Vec<u32> = changed.into_inner().unwrap().into_iter().collect();
-        named.sort_unstable();
+        let word = changed[0].load(Ordering::Relaxed);
+        let named: Vec<u32> = (0..64).filter(|i| word & 1 << i != 0).collect();
         assert_eq!(named, [9, 11]);
     }
 }
