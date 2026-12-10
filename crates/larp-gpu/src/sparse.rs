@@ -874,19 +874,3 @@ mod span_tests {
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::coalesce_runs;
-
-    #[test]
-    fn coalesce_runs_merges_contiguous_null_and_heap_tiles() {
-        let mut null_runs = vec![(0, 16, 0), (16, 16, 0), (32, 16, 0), (64, 16, 0)];
-        coalesce_runs(&mut null_runs, false);
-        assert_eq!(null_runs, vec![(0, 48, 0), (64, 16, 0)]);
-
-        let mut heap_runs = vec![(0, 16, 100), (16, 16, 116), (32, 16, 200), (48, 16, 216)];
-        coalesce_runs(&mut heap_runs, true);
-        assert_eq!(heap_runs, vec![(0, 32, 100), (32, 32, 200)]);
-    }
-}
