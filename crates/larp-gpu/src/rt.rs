@@ -174,6 +174,33 @@ fn effective_flags(top: bool, raw_flags: u32, fast_tlas: bool, fast_dynamic_blas
     if force_fast { (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD } else { flags }
 }
 
+/// larp #5498: static bottom-level structures (neither `ALLOW_UPDATE` nor
+/// `PERFORM_UPDATE`, rehydrated world geometry among them) are built with
+/// `PREFER_FAST_TRACE`, `PREFER_FAST_BUILD` cleared (D3D12 forbids both): built
+/// once, traced every frame. Top-level and updatable ones keep their flags
+/// ([`effective_flags`]). `LARP_RT_FAST_TRACE_STATIC=0` turns it off.
+#[inline]
+fn fast_trace_static() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_RT_FAST_TRACE_STATIC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on = !off, "rt: static bottom-level structures prefer fast trace (LARP_RT_FAST_TRACE_STATIC)");
+        !off
+    })
+}
+
+/// [`fast_trace_static`]'s rule on flags already masked to D3D12's (`& 0x3F`).
+#[inline]
+fn static_blas_flags(top: bool, flags: u32, on: bool) -> u32 {
+    if on && !top && flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+        (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+    } else {
+        flags
+    }
+}
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -2619,7 +2646,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            // Rehydrated: built whole, so static unless it allows updates (#5498);
+            // the sizes below follow these flags.
+            job.flags = static_blas_flags(job.top, job.flags & !PERFORM_UPDATE, fast_trace_static());
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2983,7 +3012,11 @@ fn header(at: u64) -> Result<Header, Refusal> {
     let top = kind == 0;
     Ok(Header {
         top,
-        flags: effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
+        flags: static_blas_flags(
+            top,
+            effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
+            fast_trace_static(),
+        ),
         count,
         descs,
     })
@@ -5884,6 +5917,29 @@ mod live_parts_tests {
         assert_eq!(resolve_job_flags(false, 0x25, None), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((true, true))), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((false, false))), (0x05, true));
+    }
+
+    #[test]
+    fn static_blases_prefer_fast_trace_and_never_combine_fast_build() {
+        use super::{ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE, static_blas_flags};
+        const ALLOW_COMPACTION: u32 = super::ALLOW_COMPACTION;
+        assert_eq!(static_blas_flags(false, 0, true), PREFER_FAST_TRACE);
+        assert_eq!(static_blas_flags(false, PREFER_FAST_BUILD, true), PREFER_FAST_TRACE);
+        assert_eq!(
+            static_blas_flags(false, ALLOW_COMPACTION | PREFER_FAST_BUILD, true),
+            ALLOW_COMPACTION | PREFER_FAST_TRACE
+        );
+        for raw in 0u32..=0x3F {
+            let out = static_blas_flags(false, raw, true);
+            if raw & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+                assert_eq!(out & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE, "raw={raw:#x}");
+            } else {
+                assert_eq!(out, raw);
+            }
+            // Off, and top level: untouched.
+            assert_eq!(static_blas_flags(false, raw, false), raw);
+            assert_eq!(static_blas_flags(true, raw, true), raw);
+        }
     }
 
     #[test]
