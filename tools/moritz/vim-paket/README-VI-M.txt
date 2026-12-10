@@ -1,4 +1,4 @@
-VI-M 29 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 30 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,18 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 30 (10.12. nachmittags): neun Stuecke aus larp, alles von VI-M 29 bleibt.
+  - #5524: im Waffenrad beim Fahren gehen linke und rechte Maustaste weiter.
+  - #5573: die Threads, die die Bilder aufnehmen, behalten ihren eigenen Vorrat an
+    Befehlsspeichern (weniger Warten untereinander).
+  - #5538, #5522, #5507, #5543, #5556, #5557, #5561: kleine Absturz- und Speicherfehler behoben.
+  - Kein grosser fps-Sprung erwartet. Zurueck: VI-M-29-starten.cmd, VI-M-28-starten.cmd.
+
+Experimente (10.12. nachmittags), zum Ausprobieren, alle auf VI-M 29:
+  - VI-M-29exp1-starten.cmd: grosse Texturstufen entkachelt die Grafikkarte statt der CPU (#5479).
+  - VI-M-29exp2-starten.cmd: Raytracing-Fehlerkorrektur (#5464) + Raytracing schneller (#5498).
+  - VI-M-29exp2.1-starten.cmd: nur Raytracing schneller (#5498).
 
 VI-M 29 (10.12. nachmittags): sieben Fehlerkorrekturen aus larp, alles von VI-M 28 bleibt.
   - #5470: Schatten-Kopien werden freigegeben, ohne dass andere Threads darauf warten muessen.
