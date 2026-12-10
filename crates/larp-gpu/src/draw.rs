@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -1849,12 +1849,43 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Draws and dispatches recorded on the host GPU, counted per recording
+/// thread in shards of their own cache line, so that the threads do not
+/// fight over one counter at every draw. The readers only take differences
+/// of the sums. Ported from skuza-oss/vodka 45c0aaf (skuza-oss): sharded
+/// draw counters.
+const COUNT_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct CountShard {
+    drawn: AtomicU64,
+    dispatched: AtomicU64,
+}
+
+static COUNTS: [CountShard; COUNT_SHARDS] =
+    [const { CountShard { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0) } }; COUNT_SHARDS];
+
+/// This thread's shard of [`COUNTS`].
+#[inline]
+fn count_shard() -> &'static CountShard {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let at = AT.with(|c| match c.get() {
+        usize::MAX => {
+            let v = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT_SHARDS;
+            c.set(v);
+            v
+        }
+        v => v,
+    });
+    &COUNTS[at]
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    COUNTS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2396,11 +2427,9 @@ fn dropped(pipeline: usize) {
     }
 }
 
-/// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-
+/// Dispatches run on the host so far ([`COUNTS`]).
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    COUNTS.iter().map(|s| s.dispatched.load(Ordering::Relaxed)).sum()
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -3219,25 +3248,44 @@ impl State {
         }
     }
 
+    /// The title's vertex buffers. Setting the ones already set keeps their
+    /// recording ([`InputKey`] still says when it must be made again).
+    /// Ported from skuza-oss/vodka 2d1dc51 (skuza-oss): VB/IB dedup.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = false;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                && *slot != *v
+            {
                 *slot = *v;
+                changed = true;
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let zero = VertexView::default();
+        let mut changed = false;
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != zero {
+                *slot = zero;
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -4859,7 +4907,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        count_shard().dispatched.fetch_add(1, Ordering::Relaxed);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5676,7 +5724,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_shard().drawn.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
         if !ran {
@@ -7205,7 +7253,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_shard().drawn.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
         if !ran {
@@ -7523,7 +7571,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_shard().drawn.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
         if !ran {
@@ -7755,9 +7803,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            count_shard().dispatched.fetch_add(1, Ordering::Relaxed);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_shard().drawn.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
