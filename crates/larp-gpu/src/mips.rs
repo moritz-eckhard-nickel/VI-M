@@ -1535,6 +1535,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     // Validate every inherited piece before queuing any of the copies.
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
+    #[cfg(feature = "diagnostics")]
     let mut copied_bytes = 0;
     let kept = c.new.1..layout.desc.mips;
     if !kept.is_empty() {
@@ -1552,7 +1553,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     return;
                 };
                 subresources.push((from, to));
-                copied_bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                #[cfg(feature = "diagnostics")]
+                {
+                    copied_bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                }
                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                     hashes.insert((level, slice), h);
                 }
@@ -1567,6 +1571,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     if let [Op::Copy { subresources, .. }] = ops.as_slice() {
         add(CARD_COPIES, subresources.len() as u64);
+        #[cfg(feature = "diagnostics")]
         add(CARD_BYTES, copied_bytes);
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
@@ -2682,12 +2687,9 @@ mod loaded_detile_tests {
             key: crate::resource::placed_desc_key(&desc),
             shown: None,
             shown_name: None,
-            shown_whole: false,
             shown_hashes: None,
-            target: 0,
             changes: std::collections::VecDeque::new(),
             next_change: 0,
-            cpu_slices: std::collections::BTreeMap::new(),
             cpu_image: None,
             loaded: Some(Box::new(super::Loading {
                 field: false,
