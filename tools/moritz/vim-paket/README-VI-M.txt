@@ -1,4 +1,4 @@
-VI-M 25 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 26 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,7 +7,12 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
-Experimente (10.12. vormittags), zum Ausprobieren, dein Standard bleibt VI-M 25:
+VI-M 26 (10.12.): ein Stueck aus larp (#5409), 6 Threads weiter Standard.
+  - Zwei Stellen im Grafikteil warten nicht mehr auf eine gemeinsame Sperre (Bildaufbau-Hilfe fuer
+    DLSS/FSR und das Fuellen von Puffern): etwas weniger Warten zwischen den Threads.
+  - Kein grosser fps-Sprung erwartet. Zurueck: VI-M-25-starten.cmd, VI-M-24-starten.cmd.
+
+Experimente (10.12. vormittags), zum Ausprobieren, beide bauen auf VI-M 25 auf:
   - VI-M-25exp1-starten.cmd: Q halten + Maus = linker Stick, E halten + Maus = rechter Stick
     (Kofferraum, Schloesser usw.), Q+E zusammen wie bisher (Kurzschliessen). Kurz tippen ohne Maus
     bleibt Deckung / Benutzen, im Auto bleiben Q und E Radio und Hupe. Die Symbole zeigen Q / E.
