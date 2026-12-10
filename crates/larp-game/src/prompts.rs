@@ -287,8 +287,15 @@ pub fn use_hotwire_keys(keys: [u8; 2]) -> bool {
     HOTWIRE_KEYS.set(keys).is_ok()
 }
 
+/// VI-M: whether `LARP_QE_STICKS` is on: then every icon of one stick that
+/// is not the whole stick shows the pair key of that stick ([`hotwire_labels`]).
+fn qe_sticks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_QE_STICKS"))
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    hotwire_labels(HOTWIRE_KEYS.get().copied(), controls, mouse_icons())
+    hotwire_labels_with(HOTWIRE_KEYS.get().copied(), controls, mouse_icons(), qe_sticks())
         .or_else(|| labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, mouse_icons()))
 }
 
@@ -298,11 +305,33 @@ fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
 /// key moving right (D) and the mouse. The icon movie is drawn once, so this
 /// holds wherever the title shows those two single directions. `None` for
 /// every other icon.
+#[cfg(test)]
 fn hotwire_labels(keys: Option<[u8; 2]>, controls: &[PadControl], mouse_icons: bool) -> Option<Vec<&'static str>> {
+    hotwire_labels_with(keys, controls, mouse_icons, false)
+}
+
+/// [`hotwire_labels`]; with `all_parts` (`LARP_QE_STICKS`) also every icon
+/// of one, two or three directions of one stick: Q for the left stick, E for
+/// the right (one key alone held with the mouse moving drags that stick,
+/// `gameinput::mouse`). The whole stick (four directions, walking and the
+/// camera) keeps its keys and the mouse.
+fn hotwire_labels_with(
+    keys: Option<[u8; 2]>,
+    controls: &[PadControl],
+    mouse_icons: bool,
+    all_parts: bool,
+) -> Option<Vec<&'static str>> {
+    use PadControl as C;
     let [left, right] = keys?;
+    let is_left = |c: &PadControl| matches!(c, C::LeftStickUp | C::LeftStickDown | C::LeftStickLeft | C::LeftStickRight);
+    let is_right =
+        |c: &PadControl| matches!(c, C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight);
+    let part = !controls.is_empty() && controls.len() < 4;
     let key = match controls {
-        [PadControl::LeftStickRight] => left,
-        [PadControl::RightStickLeft] => right,
+        [C::LeftStickRight] => left,
+        [C::RightStickLeft] => right,
+        _ if all_parts && part && controls.iter().all(is_left) => left,
+        _ if all_parts && part && controls.iter().all(is_right) => right,
         _ => return None,
     };
     Some(vec![key_label_with(key, mouse_icons)?])
@@ -1163,6 +1192,19 @@ mod tests {
         assert_eq!(controls(23), Some(&[PadControl::RightStickLeft][..]));
         // Every other icon, the whole sticks included, keeps its keys.
         assert_eq!(hotwire_labels(keys, &[PadControl::LeftStickLeft], true), None);
+        // LARP_QE_STICKS: every part of one stick shows its pair key; the whole stick does not.
+        use super::hotwire_labels_with;
+        assert_eq!(hotwire_labels_with(keys, &[PadControl::LeftStickLeft], true, true), Some(vec!["Q"]));
+        assert_eq!(
+            hotwire_labels_with(keys, &[PadControl::RightStickUp, PadControl::RightStickDown], true, true),
+            Some(vec!["E"])
+        );
+        let whole = [PadControl::LeftStickUp, PadControl::LeftStickLeft, PadControl::LeftStickDown, PadControl::LeftStickRight];
+        assert_eq!(hotwire_labels_with(keys, &whole, true, true), None);
+        assert_eq!(
+            hotwire_labels_with(keys, &[PadControl::LeftStickLeft, PadControl::RightStickLeft], true, true),
+            None
+        );
         assert_eq!(hotwire_labels(keys, &[PadControl::RightStickRight], true), None);
         assert_eq!(hotwire_labels(keys, controls(17).unwrap(), true), None);
         assert_eq!(hotwire_labels(keys, controls(26).unwrap(), true), None);

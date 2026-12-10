@@ -3042,6 +3042,46 @@ fn pair_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     !vks.is_empty() && vks.iter().all(|&vk| bound_vk_held(keys, mb, vk))
 }
 
+/// VI-M (`LARP_QE_STICKS=1`): one of the two `both_sticks_drag` keys (Q, E)
+/// held alone drags its own stick once the mouse moves while it is held: the
+/// first key the left stick, the second the right. A tap without the mouse
+/// moving keeps the key's own action (cover, use).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SingleDrag {
+    left: bool,
+    right: bool,
+}
+
+static SINGLE_DRAG: Mutex<SingleDrag> = Mutex::new(SingleDrag { left: false, right: false });
+
+/// Mouse counts in one poll that start a single-key drag (below: a tap's jitter).
+const SINGLE_DRAG_MOVE: u32 = 2;
+
+/// Whether `LARP_QE_STICKS` is on (read once).
+fn qe_sticks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_QE_STICKS");
+        if on {
+            tracing::info!("controls: Q or E held alone with the mouse moving drags the left or right stick (LARP_QE_STICKS)");
+        }
+        on
+    })
+}
+
+/// The single-key drag after this poll: `held` the pair's two keys, `moved`
+/// whether the mouse moved, `allowed` whether a single-key drag may run
+/// (on foot, captured, no map or wheel). Both keys held is the pair drag.
+fn advance_single_drag(was: SingleDrag, held: [bool; 2], moved: bool, allowed: bool) -> SingleDrag {
+    if !allowed || (held[0] && held[1]) {
+        return SingleDrag::default();
+    }
+    SingleDrag {
+        left: held[0] && (was.left || moved),
+        right: held[1] && (was.right || moved),
+    }
+}
+
 /// The keys whose own binding is off this poll: a held pair drag's, and
 /// while the weapon wheel is open the panel keys (they press RB).
 fn masked_keys(cfg: &Bindings, pair_drag_held: bool, wheel_open: bool) -> Vec<u8> {
@@ -3156,8 +3196,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let drag_ok = captured && !map_open;
     // VI-M: `both_sticks_drag` keys held all together drag both sticks.
     let pair_drag_held = drag_ok && pair_held(keys, mb, &cfg.pair_drag_vks);
-    let left_drag_held = drag_ok && (pair_drag_held || any_bound_vk_held(keys, mb, &cfg.left_drag_vks));
-    let right_drag_held = drag_ok && (pair_drag_held || any_bound_vk_held(keys, mb, &cfg.right_drag_vks));
+    // VI-M (`LARP_QE_STICKS`): one pair key alone, the mouse moving, drags its stick.
+    let single = match *cfg.pair_drag_vks.as_slice() {
+        [first, second] if qe_sticks() => {
+            let allowed = drag_ok && driving_seat == Seat::None && !flying && !wheel_open;
+            let held = [bound_vk_held(keys, mb, first), bound_vk_held(keys, mb, second)];
+            let moved = RAW_DX.load(Ordering::Relaxed).unsigned_abs()
+                + RAW_DY.load(Ordering::Relaxed).unsigned_abs()
+                >= SINGLE_DRAG_MOVE;
+            let mut slot = SINGLE_DRAG.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = advance_single_drag(*slot, held, moved, allowed);
+            *slot
+        }
+        _ => SingleDrag::default(),
+    };
+    let left_drag_held =
+        drag_ok && (pair_drag_held || single.left || any_bound_vk_held(keys, mb, &cfg.left_drag_vks));
+    let right_drag_held =
+        drag_ok && (pair_drag_held || single.right || any_bound_vk_held(keys, mb, &cfg.right_drag_vks));
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -3169,7 +3225,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // VI-M: keys whose own action is off this poll (a held pair drag; the
     // weapon wheel's panel keys while it is open, which press RB instead).
     let panel_held = wheel_open && any_bound_vk_held(keys, mb, &cfg.wheel_panel_vks);
-    let masked = masked_keys(&cfg, pair_drag_held, wheel_open);
+    let mut masked = masked_keys(&cfg, pair_drag_held, wheel_open);
+    // A single-key drag's key does not do its own action while it drags.
+    if let [first, second] = *cfg.pair_drag_vks.as_slice() {
+        if single.left {
+            masked.push(first);
+        }
+        if single.right {
+            masked.push(second);
+        }
+    }
     let kept_keys: Vec<KeyState>;
     let keys_now: &[KeyState] = if masked.is_empty() {
         keys
@@ -3853,6 +3918,17 @@ mod tests {
         assert!(!pair_held(&[ks(b'Q')], 0, &b.pair_drag_vks));
         // The hotwiring prompt shows Q (left stick) and E (right stick).
         assert_eq!(hotwire_keys_of(&b), Some(*b"QE"));
+
+        // VI-M (LARP_QE_STICKS): one key alone drags its stick once the mouse moves.
+        let none = SingleDrag::default();
+        assert_eq!(advance_single_drag(none, [true, false], false, true), none, "a tap keeps its own action");
+        let left = advance_single_drag(none, [true, false], true, true);
+        assert_eq!(left, SingleDrag { left: true, right: false });
+        assert_eq!(advance_single_drag(left, [true, false], false, true), left, "latched while held");
+        assert_eq!(advance_single_drag(left, [false, false], false, true), none);
+        assert_eq!(advance_single_drag(none, [false, true], true, true), SingleDrag { left: false, right: true });
+        assert_eq!(advance_single_drag(left, [true, true], true, true), none, "both held is the pair drag");
+        assert_eq!(advance_single_drag(left, [true, false], true, false), none, "not in a seat");
 
         // Hotwiring: both sticks inward, the mouse moves them up and down only.
         let (h, l, r) = hotwire_sticks(None, 0.0, 400.0, false);
