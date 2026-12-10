@@ -1,4 +1,4 @@
-VI-M 33 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 34 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,16 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 34 (10.12. nachts): ein kleiner Fix und ein neuer Schalter, alles von VI-M 33 bleibt.
+  - #5712: kleiner Fehler im Systemteil behoben.
+  - #5706 (neu, aus): die Befehlslisten koennen auf einem eigenen Thread an die
+    Grafikkarte gehen, damit der Spiel-Thread frueher weitermacht.
+  - Kein fps-Unterschied im Standard. Zurueck: VI-M-33-starten.cmd, VI-M-32-starten.cmd.
+
+Experiment (10.12. nachts), auf VI-M 34:
+  - VI-M-34exp1-starten.cmd: VI-M 34 mit dem eigenen Abgabe-Thread an
+    (LARP_SUBMIT_AHEAD=1). Gleiche exe, nur der Schalter. Bitte auf Ruckler achten.
 
 VI-M 33 (10.12. abends): weniger CPU-Arbeit je Bild, erstes Stueck aus vodka.
   - larp #5646: der Abgleich mit dem Spielspeicher macht weniger Sperren und

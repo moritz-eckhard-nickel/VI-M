@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 33** (tag `vim-33`).
+Current version: **VI-M 34** (tag `vim-34`).
 
 ---
 
@@ -36,6 +36,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-34` | larp #5712; #5706 opt-in submit-ahead worker (`LARP_SUBMIT_AHEAD=1`, used by the 34exp1 starter) |
 | `vim-33` | larp #5646 (lock-free card_dirty, zero-alloc write-watch scans), #5681, #5676; first pieces from vodka: VB/IB re-set dedup, per-thread draw counters, inline counter fast paths |
 | `vim-33exp1` | experiment: reuse a buffer view's slot within a list (from vodka) |
 | `vim-32` | larp #5635, #5648, #5663 (TLS part) |
