@@ -491,6 +491,12 @@ pub(crate) struct State {
     /// Per-list deduplication of `Constants::At` raw SRVs keyed by
     /// `(heap_key, buffer_raw, offset, aligned_size) -> slot`.
     const_at_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// Per-list reuse of the single slots [`State::view_entry`] made for
+    /// buffer views, keyed by `(heap_key, record, kind, stage::seq)`: the
+    /// same view bound again in the same list keeps its slot. Texture views
+    /// are made anew each time (their host copy may change within a list).
+    /// Ported from skuza-oss/vodka 2d1dc51 / 9ac7af7 (skuza-oss).
+    byte_views: crate::host::FastMap<(usize, u64, ResourceType, u64), u32>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1005,6 +1011,7 @@ impl State {
         self.table_slab.clear();
         self.list_views.clear();
         self.const_at_cache.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2427,6 +2434,17 @@ fn dropped(pipeline: usize) {
     }
 }
 
+/// Whether [`State::view_entry`] reuses a buffer view's slot within a
+/// list (VI-M 33exp1): on unless `LARP_BYTE_VIEWS_REUSE` is an off word.
+fn byte_views_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_BYTE_VIEWS_REUSE").is_none() || larp_core::switch::on("LARP_BYTE_VIEWS_REUSE");
+        tracing::info!("draw: buffer views reused within a list: {}", if on { "on" } else { "off" });
+        on
+    })
+}
+
 /// Dispatches run on the host so far ([`COUNTS`]).
 pub(crate) fn dispatched() -> u64 {
     COUNTS.iter().map(|s| s.dispatched.load(Ordering::Relaxed)).sum()
@@ -2905,6 +2923,7 @@ impl State {
             table_slab,
             list_views,
             const_at_cache,
+            byte_views,
             tables_gone,
             upload_blocks,
             part,
@@ -2982,6 +3001,7 @@ impl State {
         table_slab.clear();
         list_views.reuse();
         const_at_cache.reuse();
+        byte_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6976,13 +6996,25 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
+        let (record, view) = crate::descriptor::view_keyed(handle);
+        let Some(view) = view else {
             return Some(host.title_null());
         };
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
-        }
+        let cacheable = byte_views_reuse() && !crate::descriptor::host::is_texture_view(&view);
+        let key = (heap_key, record, kind, crate::descriptor::stage::seq());
+        let index = match cacheable.then(|| self.byte_views.get(&key).copied()).flatten() {
+            Some(index) => index,
+            None => {
+                let index = self.single(heap_key, host)?;
+                if let Some(resource) = host.make_held(index, &view) {
+                    self.held.push(HeldResource(resource));
+                }
+                if cacheable {
+                    self.byte_views.insert(key, index);
+                }
+                index
+            }
+        };
         readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)

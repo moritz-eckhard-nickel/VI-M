@@ -1774,6 +1774,20 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
+/// [`view`], with a key naming the record it was read from (its words `i`
+/// and `generation`; 0 where there is no view), read once with it.
+/// Ported from skuza-oss/vodka 2d1dc51 (skuza-oss): byte_views cache.
+pub(crate) fn view_keyed(handle: u64) -> (u64, Option<View>) {
+    if handle == 0 {
+        return (0, None);
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return (0, None);
+    }
+    (u64::from(generation) << 32 | u64::from(i), view_at(i, generation))
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
