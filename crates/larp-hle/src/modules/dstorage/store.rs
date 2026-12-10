@@ -493,7 +493,7 @@ fn write(store: &Store, mut files: Files) {
             }
         };
         let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
-        if !room.allows(files.data_end, len, || crate::modules::storage::disk_free(&dir)) {
+        if !room.allows(files.data_end, len, || Some(crate::modules::storage::disk_free(&dir)).filter(|&free| free != u64::MAX)) {
             if !FULL.swap(true, Relaxed) {
                 tracing::warn!(
                     dir = %dir.display(),
