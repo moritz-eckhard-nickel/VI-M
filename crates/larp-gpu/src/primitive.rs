@@ -163,7 +163,7 @@ fn f32_to_half(v: f32) -> u16 {
 }
 
 #[cfg(test)]
-mod tests {
+mod half_tests {
     use super::{f32_to_half, half_to_f32};
 
     #[test]
