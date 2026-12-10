@@ -267,6 +267,22 @@ thread_local! {
     };
 }
 
+/// VI-M: whether this thread's [`Home`] pool holds a reset allocator of `kind`
+/// (the one [`open`] on this thread takes next). Used by the host's small and
+/// copy lists to reset one finished allocator inline only when there is none
+/// to reuse (larp #5573 made the pool per thread; before, one shared `FREE`).
+pub(crate) fn has_free(kind: usize) -> bool {
+    TAKEN
+        .try_with(|taken| {
+            taken.try_borrow().is_ok_and(|t| {
+                t.home
+                    .as_ref()
+                    .is_some_and(|h| !h.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].is_empty())
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
 /// list onto it, or makes one on it): the lease it holds, and what `with`
 /// gave.
