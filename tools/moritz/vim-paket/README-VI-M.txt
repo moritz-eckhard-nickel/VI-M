@@ -1,4 +1,4 @@
-VI-M 28 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 29 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,12 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 29 (10.12. nachmittags): sieben Fehlerkorrekturen aus larp, alles von VI-M 28 bleibt.
+  - #5470: Schatten-Kopien werden freigegeben, ohne dass andere Threads darauf warten muessen.
+  - #5488, #5469, #5473, #5480, #5484, #5490: kleine Absturz- und Speicherfehler behoben
+    (Grafikspeicher, Raytracing-Reihenfolge, Hintergrund-Aufgaben).
+  - Kein grosser fps-Sprung erwartet. Zurueck: VI-M-28-starten.cmd, VI-M-27-starten.cmd.
 
 VI-M 28 (10.12. mittags): zwei Fehlerkorrekturen aus larp, alles von VI-M 27 bleibt.
   - #5461: beim schnellen Nachladen (DirectStorage) haelt jeder Lesevorgang seine Datei fest,
