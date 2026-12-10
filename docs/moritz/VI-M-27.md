@@ -13,3 +13,8 @@ Alle vier Commits ohne Konflikt auf VI-M 26 (die #5409-Dateien fillclose/hudless
 
 Tests: larp-gpu 636, larp-hle 354, larp-game 72 gruen. Clippy beide Wege: kein Fund auf neuen Zeilen
 (git blame).
+
+Testlaeufe (Strasse mit dichtem Gruen, exe A36DC31F..., LARP_QE_STICKS=1): 16,9 / 16,8 fps (Median
+59,1 / 59,5, p99 64,8 / 63,8), kein Absturz, keine Hitches; VI-M 26 16,4 / 16,5. Screenshots sauber.
+Echter Start aus VI-M-spiel: Titel "VI-M 27", Trainer geladen, Log zeigt LARP_QE_STICKS,
+LARP_FILLED_LEVELS on=true und 6 Worker.
