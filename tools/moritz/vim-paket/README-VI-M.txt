@@ -1,4 +1,4 @@
-VI-M 30 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 31 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 31 (10.12. abends): neun Stuecke aus larp, alles von VI-M 30 bleibt.
+  - #3345 + #5548: stuerzt das Spiel ab, steht mehr im Log, und der Absturz-Melder
+    stuerzt nicht mehr selbst ab.
+  - #5614: F10 zeigt, welche Startwerte gerade von aussen (Starter) gesetzt sind.
+  - #5567, #5576, #5584, #5591, #5594, #5632: kleine Absturz- und Speicherfehler behoben.
+  - Kein grosser fps-Sprung erwartet. Zurueck: VI-M-30-starten.cmd, VI-M-29-starten.cmd.
 
 VI-M 30 (10.12. nachmittags): neun Stuecke aus larp, alles von VI-M 29 bleibt.
   - #5524: im Waffenrad beim Fahren gehen linke und rechte Maustaste weiter.
