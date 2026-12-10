@@ -182,6 +182,9 @@ if (-not $env:LARP_WINDOW_NAME -and (Test-Path -LiteralPath $buildTxt)) {
 $env:LARP_DEFER_RECORD = 'worker'; $env:LARP_DEFER_WORKERS = '6'
 if ($env:VIM_DEFER_RECORD) { $env:LARP_DEFER_RECORD = $env:VIM_DEFER_RECORD }
 if ($env:VIM_DEFER_WORKERS) { $env:LARP_DEFER_WORKERS = $env:VIM_DEFER_WORKERS }
+# VI-M 27 (2026-12-10): Q / E held with the mouse moving drag the left / right stick (VI-M 25exp1,
+# Moritz: 'beide gut, einbauen'). Off again: set VIM_LARP_QE_STICKS=0 in a starter.
+$env:LARP_QE_STICKS = '1'
 # Any other switch from a starter: VIM_LARP_<NAME> becomes LARP_<NAME> (set at the end, below).
 # --- VI-M 17.1 ------------------------------------------------------------------------------------
 # The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and

@@ -1,4 +1,4 @@
-VI-M 26 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 27 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,18 +7,21 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
+VI-M 27 (10.12. mittags): deine zwei Experimente sind jetzt fest drin, 6 Threads weiter Standard.
+  - Aus Exp1: Q halten + Maus = linker Stick, E halten + Maus = rechter Stick (Kofferraum,
+    Schloesser usw.), Q+E zusammen wie bisher (Kurzschliessen). Kurz tippen ohne Maus bleibt
+    Deckung / Benutzen, im Auto bleiben Q und E Radio und Hupe. Die Symbole zeigen Q / E.
+    Dazu liest larp die Tastatur aus den Fensternachrichten (larp #5382).
+    Ausschalten: in einem Starter  set VIM_LARP_QE_STICKS=0
+  - Aus Exp2: eine Textur, der noch Stufen fehlen, wird nicht gezeigt; die alte, vollstaendige
+    bleibt stehen (larp #5405, gegen das schwarze Einblenden beim Drehen).
+    Ausschalten: in einem Starter  set VIM_LARP_FILLED_LEVELS=0
+  - Zurueck: VI-M-26-starten.cmd, VI-M-25-starten.cmd (die Exp-Starter gibt es weiter).
+
 VI-M 26 (10.12.): ein Stueck aus larp (#5409), 6 Threads weiter Standard.
   - Zwei Stellen im Grafikteil warten nicht mehr auf eine gemeinsame Sperre (Bildaufbau-Hilfe fuer
     DLSS/FSR und das Fuellen von Puffern): etwas weniger Warten zwischen den Threads.
   - Kein grosser fps-Sprung erwartet. Zurueck: VI-M-25-starten.cmd, VI-M-24-starten.cmd.
-
-Experimente (10.12. vormittags), zum Ausprobieren, beide bauen auf VI-M 25 auf:
-  - VI-M-25exp1-starten.cmd: Q halten + Maus = linker Stick, E halten + Maus = rechter Stick
-    (Kofferraum, Schloesser usw.), Q+E zusammen wie bisher (Kurzschliessen). Kurz tippen ohne Maus
-    bleibt Deckung / Benutzen, im Auto bleiben Q und E Radio und Hupe. Die Symbole zeigen Q / E.
-    Dazu liest larp die Tastatur aus den Fensternachrichten (larp #5382). Achte auf haengende Tasten.
-  - VI-M-25exp2-starten.cmd: eine Textur, der noch Stufen fehlen, wird nicht gezeigt; die alte,
-    vollstaendige bleibt stehen (larp #5405). Gegen das schwarze Einblenden beim Drehen?
 
 VI-M 25 (10.12. vormittags): drei Dinge aus larp, 6 Threads weiter Standard.
   - #5399: beim Nachladen von Texturen werden Upload-Puffer nur einmal freigegeben und die
