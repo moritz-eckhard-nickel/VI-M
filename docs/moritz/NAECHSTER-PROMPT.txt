@@ -1,14 +1,30 @@
-Lies zuerst komplett E:\gta6\VI-M\docs\moritz\HANDOFF-2026-12-08.md (die grosse Uebergabe vom 8.12.,
-VI-M 15 auf der neuen RTX 3060 12 GB, Trainer Kerosene, meine Einstellungen als Standard) und danach dein
-Gedaechtnis (C:\Users\wcpbr\.claude\projects\E--gta6\memory\MEMORY.md mit den verlinkten Dateien).
-HANDOFF-2026-12-07.md gilt fuer Bau, PR-Holen und Log-Auswertung weiter.
+Lies zuerst komplett E:\gta6\VI-M\docs\moritz\HANDOFF-2026-12-10.md (Stand 10.12. vormittags: VI-M 25 ist
+mein Standard, VI-M 25exp1 = Q/E fuer alle Stick-Aktionen + neue Tastaturabfrage, VI-M 25exp2 = Mip-Stufen
+gegen schwarzes Einblenden, VI-M 26 liegt fertig vorbereitet auf Zweig try26) und danach dein Gedaechtnis
+(C:\Users\wcpbr\.claude\projects\E--gta6\memory\MEMORY.md mit den verlinkten Dateien). Die Uebergaben vom
+8.12. und 7.12. gelten fuer PC, Bau, PR-Holen und Log-Auswertung weiter.
 
-Dann arbeite die offenen Aufgaben aus Abschnitt 8 der Reihe nach ab, zuerst die 1%-Lows (14-15 fps,
-Haenger von ~1 s) hochkriegen. Fass meine Einstellungen (settings.ini, menu_style.ini, options.ini,
-controls.ini) und meine Spielstaende nicht an und verschieb nichts im Spielordner; teste nur ueber
-LARP_-Umgebungsvariablen und nie, waehrend ich spiele (das Test-Gamepad zeigt sonst Xbox-Tasten).
-Keine fertigen Trainer/Mods aus dem Netz ausfuehren, nur aus Quellcode selbst bauen.
+Dann:
+1. Frag mich, wie Exp1 und Exp2 laufen, falls ich es noch nicht gesagt habe, und bau das Gute in die naechste
+   Version ein.
+2. Mach VI-M 26 fertig (Zweig try26 in E:\gta6\VI-M-18: Tests, Clippy, release-fat, 2 Testlaeufe, Doku,
+   Commit + Tag, Paket mit eigenem Starter).
+3. Starte danach die Nachtschleife wieder: zwei CronCreate-Jobs (Minute 17 alle 3 Stunden und Minute 47 um
+   1-23/3, zusammen alle 1,5 h), jeder mit genau diesem Text:
 
-Frag mich nichts, mach es einfach, wenn das Spiel zu ist und kein Bau laeuft; volle Pipeline (Tests,
-Clippy, Bau, Doku, Paket, lokaler Commit + Tag, echter Spielstart). Nie pushen, VI-M-4-Stable nie
-anfassen. Antworte auf Deutsch, einfach und kurz.
+Nachtschleife (alle 1,5 h, Moritz' Auftrag vom 10.12.): 1) Wenn er spielt (larp ohne Fenstertitel 'VI-M Test'): nichts testen, nur gedrosselt vorbereiten, kurz melden. 2) larp-git fetch, neue larp-PRs seit der letzten Runde und larp main sichten; CPU-, Frame-Pacing- und Frame-Generation-Bildqualitaet zuerst; alles, was sich sauber einbauen laesst und nichts kaputt macht, auf einem Zweig in E:\gta6\VI-M-18 (Worktree) auf main einbauen. 3) Tests larp-gpu/larp-hle, Clippy beide Wege (nur vorbestehende Funde), release-fat bauen. 4) 2 Testlaeufe mit reihe.ps1 (Screenshots ansehen: keine Bildfehler; fps nur auf massiven Einbruch gegen VI-M 20exp1 pruefen, keine kleinen Gewinne behaupten). 5) Wenn ok: naechste VI-M-Nummer, Doku/README/Label, Commit+Tag, Paket nach VI-M-spiel mit eigenem Starter, launch.ps1-Standard 6 Record-Worker behalten; seine ini/Spielstaende nie anfassen, nie pushen, VI-M-Stable*/VI-M-4-Stable nie anfassen. Nichts doppelt starten. Kurz auf Deutsch berichten.
+
+Wichtig dazu:
+- Ich spiele nur Maus und Tastatur (hoechstens PS4-Controller). Ich beurteile fps selbst von Hand; der Autotest
+  ist nur fuer Bildfehler, Abstuerze und massive Einbrueche. Kaempfe und Fahren misst er nicht.
+- Frame-Generation ist in Bewegung haesslich; FSR sieht am besten aus. 6 Record-Worker bleiben Standard.
+- Was du rauslaesst, weil es riskant ist, darfst du als eigenen Exp-Build mit eigenem Starter bauen und von Hand
+  anpassen. Teste ihn selbst, ich bin oft remote und spiele dann nicht.
+- Fass meine Einstellungen (settings.ini, menu_style.ini, options.ini, controls.ini) und meine Spielstaende
+  nicht an und verschieb nichts im Spielordner; teste nur ueber LARP_-Umgebungsvariablen und nie, waehrend ich
+  spiele (das Test-Gamepad zeigt sonst Xbox-Tasten). Keine fertigen Trainer/Mods aus dem Netz ausfuehren, nur
+  aus Quellcode selbst bauen.
+
+Frag mich nichts, mach es einfach, wenn das Spiel zu ist und kein Bau laeuft; volle Pipeline (Tests, Clippy,
+Bau, Doku, Paket, lokaler Commit + Tag, echter Spielstart). Nie pushen, VI-M-4-Stable nie anfassen. Antworte
+auf Deutsch, einfach und kurz.
