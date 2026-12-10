@@ -1,4 +1,4 @@
-VI-M 34 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 35 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,14 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 35 (10.12. nachts): rund 40 Fixes aus larp, alles von VI-M 34 bleibt.
+  - #4283: beim Pipeline-Bauen nimmt ein verspaeteter Thread dem neuen Bild keine
+    Wartezeit mehr weg (gleichmaessigere Bilder, wenn Shader nachgeladen werden).
+  - Steuerung/Menue: Tastatur-Fahren im Menue ohne Neustart umschalten (#1893),
+    Eingabe nach F10 wieder frei (#3669), Karte ziehen bei schneller Maus (#2670).
+  - FSR-Bibliotheken laden sicherer (#4257), viele kleine Absturz-Fixes.
+  - Kein grosser fps-Sprung erwartet. Zurueck: VI-M-34-starten.cmd, VI-M-33-starten.cmd.
 
 VI-M 34 (10.12. nachts): ein kleiner Fix und ein neuer Schalter, alles von VI-M 33 bleibt.
   - #5712: kleiner Fehler im Systemteil behoben.
