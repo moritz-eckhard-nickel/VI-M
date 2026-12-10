@@ -1,4 +1,4 @@
-VI-M 20exp1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 21 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,15 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 21 (10.12. nachts): drei Dinge aus larp, 6 Threads weiter Standard.
+  - larp main #4477: das Spiel wartet an einer Stelle nicht mehr in einer Dauerschleife auf
+    die Grafikkarte, sondern schlaeft, bis sie fertig ist (ein Kern weniger belegt). Aus:
+    LARP_OPT_FENCE_WAIT=0 (im Starter: set VIM_LARP_OPT_FENCE_WAIT=0).
+  - #5119: Kopien von Buffer-Objekten kommen aus vorhandenen Grafik-Heaps statt je einer eigenen
+    Speicherzuteilung (weniger Arbeit, wenn viel Neues geladen wird).
+  - #5122: ein Korrektheits-Fix bei Kopien zwischen Buffern.
+  - Zurueck: VI-M-20-starten.cmd (VI-M 20exp1).
 
 VI-M 20exp1 (10.12. 0:40): 6 Threads fuer die Befehlslisten sind Standard.
   - Moritz: spielt sich viel besser als ohne, auch wenn die langsamsten Bilder laenger sind.
