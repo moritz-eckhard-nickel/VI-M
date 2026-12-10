@@ -7,6 +7,14 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
+Experimente (10.12. vormittags), zum Ausprobieren, dein Standard bleibt VI-M 25:
+  - VI-M-25exp1-starten.cmd: Q halten + Maus = linker Stick, E halten + Maus = rechter Stick
+    (Kofferraum, Schloesser usw.), Q+E zusammen wie bisher (Kurzschliessen). Kurz tippen ohne Maus
+    bleibt Deckung / Benutzen, im Auto bleiben Q und E Radio und Hupe. Die Symbole zeigen Q / E.
+    Dazu liest larp die Tastatur aus den Fensternachrichten (larp #5382). Achte auf haengende Tasten.
+  - VI-M-25exp2-starten.cmd: eine Textur, der noch Stufen fehlen, wird nicht gezeigt; die alte,
+    vollstaendige bleibt stehen (larp #5405). Gegen das schwarze Einblenden beim Drehen?
+
 VI-M 25 (10.12. vormittags): drei Dinge aus larp, 6 Threads weiter Standard.
   - #5399: beim Nachladen von Texturen werden Upload-Puffer nur einmal freigegeben und die
     betroffenen Plaetze in einem Durchgang gesucht (weniger Prozessorarbeit beim Streaming).
