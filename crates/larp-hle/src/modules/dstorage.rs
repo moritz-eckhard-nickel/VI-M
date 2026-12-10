@@ -898,7 +898,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -907,16 +907,16 @@ struct Lane {
     closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory and our own objects; file sources
+// and status arrays count their references atomically (larp #5461), and title
+// buffers stay valid until the title has seen them complete.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -1126,6 +1126,9 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // larp #5461: its hold on the file goes before the scheduler's lock is
+        // taken and before `Lanes::finish` publishes the status after it.
+        job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -1264,7 +1267,12 @@ impl Lanes {
     /// Returns the queue's commands, to be dropped after the scheduler's
     /// lock is let go: dropping them takes the commands lock, which must
     /// never be taken here (the lock order on [`Unsubmitted`]).
-    fn closed(&mut self, id: u64, dropped: &mut Vec<Destination>) -> Option<Arc<Unsubmitted>> {
+    fn closed(
+        &mut self,
+        id: u64,
+        dropped: &mut Vec<Destination>,
+        dropped_requests: &mut Vec<QueuedRequest>,
+    ) -> Option<Arc<Unsubmitted>> {
         let lane = self.lanes.get_mut(&id)?;
         lane.closed = true;
         // Nothing more is enqueued from here on.
@@ -1273,6 +1281,8 @@ impl Lanes {
         let mut ranges = ranges(&self.destinations);
         for (_, r, _, into) in lane.reads.drain(..) {
             ranges.remove(r.address_destination());
+            // Its file is let go by the caller, with no lock held (larp #5461).
+            dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
             }
@@ -1357,8 +1367,9 @@ fn close_lane(id: u64) {
         return;
     };
     let mut dropped = Vec::new();
+    let mut dropped_requests = Vec::new();
     let mut lanes = scheduler.lock();
-    let Some(shared) = lanes.closed(id, &mut dropped) else {
+    let Some(shared) = lanes.closed(id, &mut dropped, &mut dropped_requests) else {
         return;
     };
     drop(lanes);
@@ -1372,6 +1383,7 @@ fn close_lane(id: u64) {
         for command in commands {
             if let Command::Read(r, into) = command {
                 ranges.remove(r.address_destination());
+                dropped_requests.push(r);
                 if let Some(into) = into {
                     dropped.push(into);
                 }
@@ -1395,6 +1407,8 @@ fn close_lane(id: u64) {
         scheduler.finished.notify_all();
     }
     drop(lanes);
+    // Their files are let go with no lock held (larp #5461).
+    drop(dropped_requests);
     // Unrun mip reads land failed, so their buffers and counters are let go
     // (larp #2231), with no lock held.
     for into in dropped {
@@ -1426,6 +1440,12 @@ struct Request {
 }
 
 impl Request {
+    /// Our file object for a file-backed request (`None` for memory sources,
+    /// options that fail before `source` is read, or null; larp #5461).
+    fn file_source(&self) -> Option<*mut Instance<File>> {
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null()).then(|| self.source.cast_mut().cast())
+    }
+
     /// The range of title memory the read writes, if it names it by address
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
@@ -1458,6 +1478,45 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // The title's packages need neither, so requests with them fail.
 
+/// A queued read request, holding a reference on its file source (if any) so
+/// a title that releases its `IDStorageFile` right after enqueueing cannot free
+/// it while the request is still queued or running (larp #5461).
+struct QueuedRequest {
+    request: Request,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        if let Some(file) = request.file_source() {
+            add_ref_instance(file);
+        }
+        Self { request }
+    }
+
+    /// Lets the held file reference go early (outside the scheduler lock and
+    /// before the status after it is published).
+    fn release_file(&mut self) {
+        if let Some(file) = self.request.file_source() {
+            self.request.source = std::ptr::null();
+            release(file);
+        }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
+
+impl std::ops::Deref for QueuedRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
 enum Command {
     /// A read, with where its address destination lies, asked at its
     /// enqueue (`larp_gpu::mips::destination`; none for page
@@ -1465,7 +1524,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
@@ -1499,7 +1558,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2520,6 +2579,43 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// larp #5461: a queued read holds its file, so the title may release its
+    /// `IDStorageFile` right after enqueueing; the read lets it go when done.
+    #[test]
+    fn a_queued_read_holds_its_file_until_it_is_done() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-hold-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let refs = || unsafe { &*file.cast::<Instance<File>>() }.refs.load(Ordering::Acquire);
+        let request = Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut queued = QueuedRequest::new(request);
+        assert_eq!(refs(), 2);
+        // The title lets its own reference go before the read runs.
+        assert_eq!(release::<File>(file.cast()), 1);
+        let mut out = [0u8; 16];
+        assert_eq!(read_from(&queued, &mut out), Ok(()));
+        assert_eq!(out[..], bytes[8..24]);
+        // Done: the last reference goes, once only (dropping does not release again).
+        add_ref_instance::<File>(file.cast());
+        queued.release_file();
+        assert_eq!(refs(), 1);
+        drop(queued);
+        assert_eq!(refs(), 1);
+        // A memory source holds nothing.
+        let memory = QueuedRequest::new(Request { options: MEMORY_SOURCE, ..request });
+        assert_eq!(refs(), 1);
+        drop(memory);
+        assert_eq!(refs(), 1);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// Only a drive known not to seek reads side by side: one that seeks,
     /// or one the host can't tell, keeps reading through its one handle.
     #[test]
@@ -2684,7 +2780,7 @@ mod queue_tests {
         r.source_size = size;
         let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
         assert!(matches!(
-            try_enqueue(&shared, Command::Read(r, None)),
+            try_enqueue(&shared, Command::Read(QueuedRequest::new(r), None)),
             Room::Open
         ));
     }
@@ -2724,7 +2820,7 @@ mod queue_tests {
         read(&mut lanes, 0, 0, 16);
         submitted(&mut lanes, 0);
         assert_eq!(lanes.pending, 2);
-        let shared = lanes.closed(0, &mut Vec::new()).expect("a lane");
+        let shared = lanes.closed(0, &mut Vec::new(), &mut Vec::new()).expect("a lane");
         assert_eq!(lanes.pending, 1, "-cleared reads on close");
         assert!(
             shared.closed.load(Ordering::Acquire),
