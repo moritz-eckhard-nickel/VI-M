@@ -1,4 +1,4 @@
-VI-M 23 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 24 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,12 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 24 (10.12. morgens): fuenf kleine Fixes aus larp main, 6 Threads weiter Standard.
+  - #5356: der DirectStorage-Zwischenspeicher hoert auf zu wachsen, bevor die Platte voll ist
+    (laesst 10 GB frei).
+  - #5312, #5313, #5355, #5321: kleine Korrekturen bei Schaltern und Pfaden.
+  - Kein fps-Unterschied erwartet. Zurueck: VI-M-23-starten.cmd, VI-M-22-starten.cmd.
 
 VI-M 23 (10.12. frueh): fuenf neue larp-PRs, 6 Threads weiter Standard.
   - #5349: der Controller-Thread sucht nur noch alle 8 ms nach neuen Geraeten statt jede
