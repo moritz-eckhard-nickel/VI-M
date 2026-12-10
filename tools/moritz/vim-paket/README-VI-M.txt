@@ -1,4 +1,4 @@
-VI-M 22 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 23 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,14 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 23 (10.12. frueh): fuenf neue larp-PRs, 6 Threads weiter Standard.
+  - #5349: der Controller-Thread sucht nur noch alle 8 ms nach neuen Geraeten statt jede
+    Millisekunde (etwas weniger Prozessorlast; ein abgezogener Controller wird sofort bemerkt).
+  - #5329: ein Shader (Partikel-Kugel) liest keine Muell-Adressen mehr (ein Shader wird neu gebaut).
+  - #5305: 3D-Texturen mit Mip-Stufen werden an der richtigen Stelle gelesen (wie die Hardware).
+  - #5323, #5283: kleine Korrekturen (Rundung, Schalter LARP_CARD_TIMES).
+  - Zurueck: VI-M-22-starten.cmd, VI-M-21-starten.cmd.
 
 VI-M 22 (10.12. frueh): zehn Fixes aus larp main, 6 Threads weiter Standard.
   - #5210/#5133: ein beim Speichern abgebrochener Spielstand verdraengt nicht mehr den letzten
