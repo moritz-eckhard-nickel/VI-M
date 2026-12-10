@@ -1,4 +1,4 @@
-VI-M 21 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 22 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,16 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 22 (10.12. frueh): zehn Fixes aus larp main, 6 Threads weiter Standard.
+  - #5210/#5133: ein beim Speichern abgebrochener Spielstand verdraengt nicht mehr den letzten
+    vollstaendigen (Schutz fuer deine Spielstaende bei Absturz waehrend des Speicherns).
+  - #4355: der Shader-Zwischenspeicher schreibt Eintraege ganz auf die Platte, bevor er sie
+    benutzt; leere (kaputte) Eintraege werden neu erzeugt statt ewig benutzt.
+  - #5145: freigegebene Deskriptor-Plaetze werden geleert, bevor sie wiederverwendet werden.
+  - Kleinere: #4659, #5173, #5195 (Laden der exe/DLLs), #5233 (Videos), #5128 (Netz), #4447 (Ton beim Beenden).
+  - Nicht genommen: larp main komplett (39 Dateien mit Konflikten) und sechs Fixes mit Konflikten.
+  - Zurueck: VI-M-21-starten.cmd, VI-M-20exp1-starten.cmd.
 
 VI-M 21 (10.12. nachts): drei Dinge aus larp, 6 Threads weiter Standard.
   - larp main #4477: das Spiel wartet an einer Stelle nicht mehr in einer Dauerschleife auf
