@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 30** (tag `vim-30`).
+Current version: **VI-M 32** (tag `vim-32`).
 
 ---
 
@@ -36,6 +36,8 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-32` | larp #5635, #5648, #5663 (TLS part) |
+| `vim-31` | larp #3345 + #5548 (better crash reports), #5567, #5576, #5584, #5591, #5594, #5614 (F10 shows launcher overrides), #5632 |
 | `vim-30` | larp #5524 (weapon wheel buttons while driving), #5573 (per-thread command allocator pools), #5538, #5522, #5507, #5543, #5556, #5557, #5561 |
 | `vim-29` | larp #5470, #5488, #5469, #5473, #5480, #5484, #5490 |
 | `vim-28` | larp #5461 (a DirectStorage read keeps its file alive until it ran), #5466 (read-lock unlock leaves a write lock alone) |
