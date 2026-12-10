@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 32** (tag `vim-32`).
+Current version: **VI-M 33** (tag `vim-33`).
 
 ---
 
@@ -30,12 +30,14 @@ Current version: **VI-M 32** (tag `vim-32`).
   folder (`paket.ps1`), with one starter per version so older builds stay one click away.
 
 Experiments that are not in the main line yet live on their own tags (for example `vim-29exp1`,
-`vim-29exp2`, `vim-29exp2.1`), each with notes in `docs/moritz/`.
+`vim-29exp2`, `vim-29exp2.1`, `vim-33exp1`), each with notes in `docs/moritz/`.
 
 ## Versions
 
 | Tag | What |
 |---|---|
+| `vim-33` | larp #5646 (lock-free card_dirty, zero-alloc write-watch scans), #5681, #5676; first pieces from vodka: VB/IB re-set dedup, per-thread draw counters, inline counter fast paths |
+| `vim-33exp1` | experiment: reuse a buffer view's slot within a list (from vodka) |
 | `vim-32` | larp #5635, #5648, #5663 (TLS part) |
 | `vim-31` | larp #3345 + #5548 (better crash reports), #5567, #5576, #5584, #5591, #5594, #5614 (F10 shows launcher overrides), #5632 |
 | `vim-30` | larp #5524 (weapon wheel buttons while driving), #5573 (per-thread command allocator pools), #5538, #5522, #5507, #5543, #5556, #5557, #5561 |
@@ -78,5 +80,9 @@ gleichmaessige Bilder, dann Bildqualitaet. Die Notizen zu jeder Version stehen i
 VI-M stands on the work of everyone behind **LarpCity**, **CNF's original `larp`**,
 **[VIctory](https://github.com/Marvisak/VIctory)**, **Darner** and **XCL**. The full credits are in
 larp's README, kept at [`docs/larp-README.md`](docs/larp-README.md#credits-contributors--license).
+
+Since VI-M 33, VI-M also ports CPU work from **[vodka](https://github.com/skuza-oss/vodka)** by
+**skuza-oss** (GPL-3.0). Every ported piece names its vodka commit in the VI-M commit message and in
+[`docs/moritz/VI-M-NN.md`](docs/moritz/).
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

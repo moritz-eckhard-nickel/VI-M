@@ -1,4 +1,4 @@
-VI-M 32 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 33 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,18 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 33 (10.12. abends): weniger CPU-Arbeit je Bild, erstes Stueck aus vodka.
+  - larp #5646: der Abgleich mit dem Spielspeicher macht weniger Sperren und
+    weniger Speicher-Zuteilungen.
+  - aus vodka (von skuza-oss, mit Dank): gleiche Puffer noch einmal gesetzt = nichts
+    neu aufnehmen; die Draw-Zaehler stoeren sich zwischen den Threads nicht mehr.
+  - #5681, #5676: kleine Fehler behoben.
+  - Kein grosser fps-Sprung erwartet. Zurueck: VI-M-32-starten.cmd, VI-M-31-starten.cmd.
+
+Experiment (10.12. abends), auf VI-M 33:
+  - VI-M-33exp1-starten.cmd: gleiche Pufferansichten in einer Liste wiederverwenden
+    (aus vodka). Bitte auf Bildfehler achten (falsche oder flackernde Flaechen).
 
 VI-M 32 (10.12. abends): drei kleine Fixes aus larp, alles von VI-M 31 bleibt.
   - #5635, #5648, #5663: kleine Fehler beim Laden und im Systemteil behoben.
