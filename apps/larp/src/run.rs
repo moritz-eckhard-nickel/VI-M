@@ -366,7 +366,9 @@ pub fn run(
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+    // VI-M 48exp2: the 16:10 monitors' sizes through the same native path
+    // (the 16:9 interface plane is cropped at its sides, `planes.rs`).
+    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440) | (1680, 1050) | (1920, 1200))
 }
 
 #[cfg(test)]
@@ -380,6 +382,8 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
         ("3840x1200", (3840, 1200)),
         ("3440x1440", (3440, 1440)),
         ("5120x1440", (5120, 1440)),
+        ("1680x1050", (1680, 1050)),
+        ("1920x1200", (1920, 1200)),
     ] {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
