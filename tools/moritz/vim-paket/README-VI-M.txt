@@ -1,4 +1,4 @@
-VI-M 37 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 38 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,12 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 38 (11.12. frueh): Tasten und Klicks gehen bei Rucklern nicht mehr verloren.
+  - larp #3364: jeder kurze Druck (Taste, Mausknopf, Mausrad-Raste) kommt beim Spiel
+    an, auch wenn ein Bild lange dauert; zwei schnelle Drucke bleiben zwei.
+  - Maus-Thread-Schalter von VI-M 37 bleibt (VI-M-38exp1-starten.cmd = an).
+  - Kein fps-Unterschied. Zurueck: VI-M-37-starten.cmd.
 
 VI-M 37 (11.12. nachts): neuer Schalter fuer die Maus, sonst wie VI-M 36.
   - Eigener Maus-Thread (aus vodka): die Mausbewegung wird gezaehlt, wenn sie kommt,
