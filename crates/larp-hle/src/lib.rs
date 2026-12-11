@@ -37,6 +37,7 @@ pub mod modules;
 pub mod inputnames;
 pub mod population;
 mod registry;
+pub mod playtime;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
