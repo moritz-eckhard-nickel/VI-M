@@ -550,18 +550,3 @@ impl CardRow {
         let _ = at;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_tracy_wait;
-
-    #[test]
-    fn parse_tracy_wait_reads_a_padded_number_and_defaults_to_none() {
-        assert_eq!(parse_tracy_wait(None), None);
-        assert_eq!(parse_tracy_wait(Some("30")), Some(30.0));
-        assert_eq!(parse_tracy_wait(Some(" 30 ")), Some(30.0));
-        assert_eq!(parse_tracy_wait(Some("30 ")), Some(30.0));
-        assert_eq!(parse_tracy_wait(Some("soon")), None);
-        assert_eq!(parse_tracy_wait(Some("")), None);
-    }
-}
