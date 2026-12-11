@@ -1,4 +1,4 @@
-VI-M 43 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 44 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 44 (11.12. nachmittags): larp-Fixes, sonst wie VI-M 43.
+  - Weniger Sperren bei den zusaetzlichen Aufnahme-Threads (CPU, #2697).
+  - F10 zeigt deine Spielzeit (Sitzung und gesamt); die Summe steht in
+    data952987A\playtime.txt (#3649). F9 nennt das VRAM-Ziel (#2220).
+  - VI-M-44exp1-starten.cmd = Maus-Thread an.
+  - Kein fps-Unterschied im Autotest. Zurueck: VI-M-43-starten.cmd.
 
 VI-M 43 (11.12. mittags): kleine larp-Fixes, sonst wie VI-M 42.
   - Das Spielfenster ist beim Start schwarz statt weiss (#2783).

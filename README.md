@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 43** (tag `vim-43`).
+Current version: **VI-M 44** (tag `vim-44`).
 
 ---
 
@@ -36,6 +36,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-44` | larp main to 77482fb12: lock-free per-thread cache for the added recording threads (#2697), session and total playtime in F10 (#3649), F9 VRAM target (#2220), frame generation counts only accepted presents (#5120), stall stacks at the first report (#5891), warm-start log line (#2993), #5126, #5894 |
 | `vim-43` | larp #5409 (batched region checks of table constant fills, larp's form of VI-M's batching), #2783 (window erased black at start), #4215 (F10 Controls default hint), PRs #5876, #5872 |
 | `vim-42` | larp main to 3e9fdb0dd: fewer CPU allocations (#3004, #3010, #3756), SLFG frees evicted inputs (#4409), the title's last two static samplers (#3431), RT meshlet bounds and NaN guards (#2004), Through layout checks (#1998); env switch parsing PRs #5847, #5852, #5856, #5861, #5862, #5863 |
 | `vim-41` | larp #1274 (padded numeric env values are read), #5840 (volumetrics_quality locale messages) |
