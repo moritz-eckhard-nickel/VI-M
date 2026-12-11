@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 38** (tag `vim-38`).
+Current version: **VI-M 39** (tag `vim-39`).
 
 ---
 
@@ -36,6 +36,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-39` | larp #4359 (title DLL imports stay inside the title folder), #2265 (crash handler path clamp), #3303 (warn on unparsable LARP_LOG) |
 | `vim-38` | larp #3364 by hand (every KB/M press, click and wheel notch reaches the title through hitches; VI-M's stuck-button guard kept), #5722, #3608 |
 | `vim-37` | opt-in raw-input thread for the mouse (`LARP_MOUSE_RAW_THREAD=1`, used by `VI-M-37exp1-starten.cmd`), ported from skuza-oss/vodka 79a6612; otherwise as vim-36 |
 | `vim-36` | 10 more upstream merges: #1025 (finals refresh without O(H x F) retain and hot-path allocations), #4011 (barriers keep depth twins and owned textures alive), #3372 (bounded card waits), #3328, #4380 and small fixes |
