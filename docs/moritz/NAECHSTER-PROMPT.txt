@@ -1,30 +1,36 @@
-Lies zuerst komplett E:\gta6\VI-M\docs\moritz\HANDOFF-2026-12-10-abend.md (Stand 10.12. ~19:30: VI-M 32 ist
-mein Standard, drei Exp-Builds 29exp1/29exp2/29exp2.1 warten auf mein Urteil, VI-M liegt auch auf
-github.com/moritz-eckhard-nickel/VI-M, vodka von skuza ist neue Quelle) und danach dein Gedaechtnis
-(C:\Users\wcpbr\.claude\projects\E--gta6\memory\MEMORY.md mit den verlinkten Dateien). Die aelteren Uebergaben
-(10.12. vormittags, 8.12., 7.12.) gelten fuer PC, Bau, PR-Holen und Log-Auswertung weiter.
+Lies zuerst komplett E:\gta6\VI-M\docs\moritz\HANDOFF-2026-12-11-nacht.md (Stand 11.12. ~21:15: VI-M 47 ist
+main und auf github.com/moritz-eckhard-nickel/VI-M, larp main ist per Merge drin, 47exp1 mit Join-Wake ist nur
+lokal, neue Sicherung VI-M-46-Stable(-spiel)) und danach dein Gedaechtnis
+(C:\Users\wcpbr\.claude\projects\E--gta6\memory\MEMORY.md mit den verlinkten Dateien). Die Uebergabe vom
+10.12. abends gilt fuer Testwerkzeuge, Trainer und "Nicht genommen" weiter.
 
 Dann:
-1. Frag mich kurz, wie die Exp-Builds laufen, falls ich es noch nicht gesagt habe, und bau das Gute in die
-   naechste Version ein.
-2. Mach eine Runde: larp-PRs ab #5667 und larp main nach b99238c78 sichten, dazu vodka (E:\gta6\vodka-git,
-   Sichtung in docs\moritz\VODKA-SICHTUNG.md). Von vodka darfst du Code und PRs uebernehmen, so viel du willst,
-   aber immer mit Credits (Commit, VI-M-NN.md, README). Volle Pipeline bis zur naechsten VI-M-Nummer.
-3. Starte danach die Nachtschleife: zwei CronCreate-Jobs (Minute 17 alle 3 Stunden und Minute 47 um 1-23/3,
-   zusammen alle 1,5 h), jeder mit genau diesem Text:
+1. Schau, ob noch ein larp laeuft. Wenn es das VI-M 47 ist, das du (die alte Sitzung) um 21:05 zum
+   Shader-Bau gestartet hast (PID 33516), und der Shader-Bau fertig ist, schliess genau dieses. Laeuft
+   ein Spiel von mir, fass es nicht an.
+2. Mach die offenen Punkte 2 bis 4 aus Abschnitt 9 der Uebergabe: 47exp1 fertig bauen, je 2 Autotest-
+   Laeufe fuer VI-M 47 und 47exp1 mit Bildern, Join-Wake im Log pruefen, Ergebnis in VI-M-47.md, dann
+   bin\larp.exe und BUILD.txt auf die bessere saubere Version stellen und kurz berichten.
+3. Starte danach die Nachtschleife: zwei CronCreate-Jobs (Minute 17 alle 3 Stunden und Minute 47 um
+   1-23/3, zusammen alle 1,5 h), jeder mit genau diesem Text:
 
-Nachtschleife (alle 1,5 h, Moritz' Auftrag): 1) Wenn er spielt (larp ohne Fenstertitel 'VI-M Test'): nichts testen, nur gedrosselt vorbereiten, kurz melden. 2) larp-git und vodka-git fetchen, neue larp-PRs, larp main und neue vodka-Commits/PRs seit der letzten Runde sichten; CPU-, Frame-Pacing- und Frame-Generation-Bildqualitaet zuerst; alles, was sich sauber einbauen laesst und nichts kaputt macht, auf einem Zweig in E:\gta6\VI-M-18 (Worktree) auf main einbauen, vodka-Stuecke immer mit Credits. 3) Tests larp-gpu/larp-hle (plus beruehrte Pakete), Clippy beide Wege (nur vorbestehende Funde), release-fat bauen. 4) 2 Testlaeufe mit reihe.ps1 (Screenshots mit sheet.py ansehen: keine Bildfehler; fps nur auf massiven Einbruch pruefen, keine kleinen Gewinne behaupten). 5) Wenn ok: naechste VI-M-Nummer, Doku/README-VI-M/Label, Commit+Tag, main fast-forward, Paket nach VI-M-spiel mit eigenem Starter, echter Start; launch.ps1-Standard 6 Record-Worker und Q/E behalten; dann README.md (Current version, Versionstabelle) nachziehen und main plus alle vim-Tags nach github.com/moritz-eckhard-nickel/VI-M pushen (per URL, mit ls-remote pruefen). Nie nach larp pushen; seine ini/Spielstaende nie anfassen; VI-M-Stable*/VI-M-4-Stable nie anfassen. Nichts doppelt starten. Kurz auf Deutsch berichten.
+Nachtschleife (alle 1,5 h, Moritz' Auftrag). OBERSTE REGEL: sein Spiel NIE schliessen, beenden, neu starten oder stoeren (kein Stop-Process larp, kein version-starten, kein echter Start, keine reihe.ps1-Laeufe und kein Tausch von bin\larp.exe, solange larp laeuft). 1) Pruefen, ob larp laeuft: wenn ja, alles nur gedrosselt (Idle-Prioritaet, 2 Jobs) bauen und vorbereiten, Testlaeufe und echten Start auf eine Runde verschieben, in der kein larp laeuft. 2) larp-git und vodka-git fetchen; larp main per git merge in VI-M holen (so nah an upstream wie moeglich, VI-M-Eigenes behalten), neue larp-PRs und neue vodka-Commits/PRs seit der letzten Runde sichten; CPU-, Frame-Pacing- und Frame-Generation-Bildqualitaet zuerst; alles, was sich sauber einbauen laesst und nichts kaputt macht, auf einem Zweig in E:\gta6\VI-M-18 (Worktree) auf main einbauen, vodka-Stuecke immer mit Credits. Shader-Neubau (larp-shader/, shaders/, shader_cache.rs, Blob-Schluessel) nur mit Ansage im Bericht. 3) Tests larp-gpu/larp-hle (plus beruehrte Pakete), Clippy beide Wege (nur vorbestehende Funde), release-fat bauen. 4) Nur wenn kein larp laeuft: 2 Testlaeufe mit reihe.ps1 (Screenshots mit sheet.py ansehen: keine Bildfehler; fps nur auf massiven Einbruch pruefen). 5) Wenn ok: naechste VI-M-Nummer, Doku/README-VI-M/Label, Commit+Tag, main fast-forward, Paket nach VI-M-spiel nur als bin\larp.exe.vimNN plus eigenem Starter VI-M-NN-starten.cmd (bin\larp.exe und BUILD.txt nur tauschen, wenn kein larp laeuft); launch.ps1-Standard 6 Record-Worker und Q/E behalten; README.md (Current version, Versionstabelle) nachziehen und main plus alle vim-Tags nach github.com/moritz-eckhard-nickel/VI-M pushen (per URL, Tags mit vollem Namen refs/tags/..., mit ls-remote pruefen). Nie nach larp pushen; seine ini/Spielstaende nie anfassen; VI-M-Stable*/VI-M-4-Stable/VI-M-46-Stable* nie anfassen. Nichts doppelt starten. Kurz auf Deutsch berichten.
+
+4. Offen von mir: Ich sage dir noch, ob am Kofferraum "E halten und Maus nach links ziehen" geht. Geht es,
+   stell das Bild dort auf E. Geht es nicht, bau es so um, dass dort die Maus allein reicht (Abschnitt 6.1).
+   Ausserdem sinken meine fps, je laenger ein Cop-Kampf dauert: schau in meinen Logs nach, warum.
 
 Wichtig dazu:
 - Ich spiele nur Maus und Tastatur. Ich beurteile fps selbst von Hand; der Autotest ist nur fuer Bildfehler,
-  Abstuerze und massive Einbrueche. Kaempfe und Fahren misst er nicht.
-- Frame-Generation ist in Bewegung haesslich; FSR sieht am besten aus. 6 Record-Worker und Q/E bleiben Standard.
-- Was du rauslaesst, weil es riskant ist, darfst du als eigenen Exp-Build mit eigenem Starter bauen und von Hand
-  anpassen. Teste ihn selbst, ich bin oft remote und spiele dann nicht.
+  Abstuerze und massive Einbrueche.
+- Mein Spiel nie schliessen oder neu starten, ausser ich sage es in dem Moment.
+- Was du rauslaesst, weil es riskant ist, darfst du als eigenen Exp-Build mit eigenem Starter bauen. Teste ihn
+  selbst, wenn ich nicht spiele.
+- Spiel-Maschinencode (wie Join-Wake) nur lokal bauen, nie committen oder pushen.
 - Fass meine Einstellungen (settings.ini, menu_style.ini, options.ini, controls.ini) und meine Spielstaende
   nicht an und verschieb nichts im Spielordner; teste nur ueber LARP_-Umgebungsvariablen und nie, waehrend ich
   spiele. Keine fertigen Trainer/Mods aus dem Netz ausfuehren, nur aus Quellcode selbst bauen.
 
-Frag mich nichts, mach es einfach, wenn das Spiel zu ist und kein Bau laeuft; volle Pipeline (Tests, Clippy,
-Bau, Doku, Paket, Commit + Tag, echter Spielstart, Push nach GitHub VI-M). Nie nach larp pushen,
-VI-M-4-Stable nie anfassen. Antworte auf Deutsch, einfach und kurz.
+Frag mich nichts, mach es einfach. Volle Pipeline (Tests, Clippy, Bau, Doku, Paket, Commit + Tag, echter
+Spielstart wenn ich nicht spiele, Push nach GitHub VI-M). Nie nach larp pushen, die Stable-Ordner nie
+anfassen. Antworte auf Deutsch, einfach und kurz.
