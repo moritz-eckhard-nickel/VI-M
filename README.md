@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 47** (tag `vim-47`).
+Current version: **VI-M 48** (tag `vim-48`).
 
 ---
 
