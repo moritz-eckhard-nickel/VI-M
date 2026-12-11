@@ -43,3 +43,13 @@ larp-hle 550, larp-pe 24, larp 185 gruen. Clippy beide Wege: 23 Funde, alle scho
 ## Testlaeufe
 
 Keine Autotest-Laeufe: Moritz testet VI-M 46 per Hand (Shader-Aufwaermen und Spielen).
+
+## VI-M 46.1
+
+Moritz (VI-M 45, Kofferraum knacken): der rechte Stick zeigte J. Seit larp der Tastatur
+Standard-Tasten fuer den rechten Stick gibt (I, J, K, L), nahmen VI-Ms Tastenbilder diese
+Taste statt des Maus-Bilds. Jetzt zeigt jedes Bild des rechten Sticks mit
+`LARP_PROMPT_MOUSE_ICONS` die Maus; Q/E-Bilder (`LARP_QE_STICKS`) bleiben. Test in
+`prompts.rs`, larp-game 110 gruen. Kein Shader-Neubau (Uebersetzer unveraendert).
+Nur das Exe (DC66A0E3...) und der Starter `VI-M-46.1-starten.cmd`; Titel ueber
+`VIM_LARP_WINDOW_NAME`.
