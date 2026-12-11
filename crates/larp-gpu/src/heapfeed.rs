@@ -300,7 +300,9 @@ fn coalesce_spans_into(
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at, w.scratch_off));
+    if !writes.is_sorted_by_key(|w| (w.at, w.scratch_off)) {
+        writes.sort_unstable_by_key(|w| (w.at, w.scratch_off));
+    }
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -648,6 +650,32 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// [`take`] of `len` bytes from title address `src` appended to `buf`
+/// (cached RAM of ours), with no zero fill first on the in-place path: the
+/// bytes are written straight into the spare capacity. Returns where in
+/// `buf` they start.
+#[inline]
+fn take_into_vec(src: usize, buf: &mut Vec<u8>, len: usize) -> usize {
+    let off = buf.len();
+    buf.reserve(len);
+    // SAFETY: `reserve` leaves at least `len` spare bytes past `off`.
+    let dst = unsafe { buf.as_mut_ptr().add(off) };
+    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+        // SAFETY: `copy_known` returned true: all `len` bytes at `dst` are written.
+        unsafe { buf.set_len(off + len) };
+        return off;
+    }
+    count(FAULTED, 1);
+    // The cold way, as [`take`]: zeroed first, then the kernel's read, and
+    // zeros where it cannot read either.
+    buf.resize(off + len, 0);
+    let into = &mut buf[off..off + len];
+    if !crate::host::read_title(src as *const u8, into) {
+        into.fill(0);
+    }
+    off
+}
+
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
@@ -857,10 +885,7 @@ impl Feed {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
-            let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            let scratch_off = take_into_vec(from, &mut self.scratch, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -977,6 +1002,9 @@ struct ShardWriting([std::sync::atomic::AtomicUsize; 2]);
 static SHARD_WRITING: [ShardWriting; MAX_SHARDS] =
     [const { ShardWriting([const { std::sync::atomic::AtomicUsize::new(0) }; 2]) }; MAX_SHARDS];
 const MAX_SHARDS: usize = 32;
+/// The shards made, so the writer counts a submission waits on
+/// ([`writers_done`]): those past them are never counted in.
+const ACTIVE_SHARDS: usize = if SHARDS_MADE < MAX_SHARDS { SHARDS_MADE } else { MAX_SHARDS };
 
 /// Whether [`CARDS_OWN`] holds any range: when not (the usual case), an
 /// announcement does not take its lock (a read lock and an `Arc` clone a
@@ -1067,18 +1095,19 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     if from >= to {
         return true;
     }
-    // The usual case, no card's own range met: one piece, nothing allocated.
-    let split = if CARDS_OWN_ANY.load(Ordering::Acquire) {
+    // The usual case, no card's own range met: one piece, nothing allocated;
+    // a range a card's own range splits keeps up to `OUTSIDE_INLINE` pieces
+    // on the stack too ([`OutsidePieces`]).
+    let pieces = if CARDS_OWN_ANY.load(Ordering::Acquire) {
         cards_own_mine(|own| {
             let own = own?;
             let i = own.partition_point(|&(_, b)| b <= from);
-            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own).into_iter().collect::<Vec<_>>())
+            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own))
         })
     } else {
         None
-    };
-    let single = [(from, to)];
-    let pieces: &[(usize, usize)] = split.as_deref().unwrap_or(&single);
+    }
+    .unwrap_or_else(|| OutsidePieces::single(from, to));
     let kept: usize = pieces.iter().map(|&(a, b)| b - a).sum();
     if kept < to - from {
         count(REFUSED, 1);
@@ -1095,7 +1124,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         {
             let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
             while i < pieces.len() && n < pending.len() {
-                let (a, b) = pieces[i];
+                let (a, b) = pieces.get(i);
                 match s.staging.cut_from((b - a) as u64, &mut made) {
                     Ok(Piece { buffer, offset, data, arena }) => {
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
@@ -1167,18 +1196,35 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
 /// (`feed_queued`, its staging told by the caller) merged in, in [`SEQ`]
 /// order. Returns the generation taken.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>) -> usize {
-    let shards = shards();
-    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> = shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
-    let generation = next_generation();
-    let mut queues = Vec::with_capacity(held.len());
-    for s in held.iter_mut() {
-        let q = std::mem::take(&mut s.queued);
-        take_queued_pieces(&q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, number));
-        queues.push(q);
+    thread_local! {
+        /// The shards' queues as taken, one per shard: swapped with the
+        /// shard's (emptied, so each keeps its capacity) and emptied into
+        /// the feed's queue, with nothing allocated a submission.
+        static TAKEN: std::cell::RefCell<Vec<Vec<Queued>>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    drop(held);
-    merge_in_seq(feed_queued, queues, |q| q.seq);
-    generation
+    let shards = shards();
+    let n = shards.len().min(MAX_SHARDS);
+    TAKEN.with_borrow_mut(|taken| {
+        if taken.len() < n {
+            taken.resize_with(n, Vec::new);
+        }
+        let mut held: [Option<std::sync::MutexGuard<'static, Shard>>; MAX_SHARDS] = [const { None }; MAX_SHARDS];
+        for (slot, m) in held[..n].iter_mut().zip(shards) {
+            *slot = Some(m.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let generation = next_generation();
+        for (slot, q) in held[..n].iter_mut().zip(taken.iter_mut()) {
+            let Some(s) = slot.as_mut() else { continue };
+            if !s.queued.is_empty() {
+                debug_assert!(q.is_empty());
+                std::mem::swap(&mut s.queued, q);
+                take_queued_pieces(q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, number));
+            }
+        }
+        drop(held);
+        merge_in_seq(feed_queued, taken[..n].iter_mut(), |q| q.seq);
+        generation
+    })
 }
 
 /// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`]
@@ -1186,13 +1232,25 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>) -> usize {
 /// so a later copy of the same bytes lands later on the card. Each queue is
 /// in that order already (numbered and pushed under its own lock); the
 /// numbers are unique, so an unstable sort keeps no tie.
-fn merge_in_seq<T>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Vec<T>>, seq: impl Fn(&T) -> u64) {
-    let mut any = false;
-    for q in queues {
-        any |= !q.is_empty();
-        into.extend(q);
+/// The queues are emptied into `into` (each keeps its capacity), and sorted
+/// only where one starts below the end of what came before it: runs in
+/// order that do not interleave (the usual case) are in order whole.
+fn merge_in_seq<T, Q: std::borrow::BorrowMut<Vec<T>>>(
+    into: &mut Vec<T>,
+    queues: impl IntoIterator<Item = Q>,
+    seq: impl Fn(&T) -> u64,
+) {
+    let mut needs_sort = false;
+    for mut q in queues {
+        let q = q.borrow_mut();
+        if let (Some(last), Some(first)) = (into.last(), q.first())
+            && seq(first) < seq(last)
+        {
+            needs_sort = true;
+        }
+        into.append(q);
     }
-    if any {
+    if needs_sort {
         into.sort_unstable_by_key(|x| seq(x));
     }
 }
@@ -1257,7 +1315,7 @@ fn writers_done(generation: usize) {
     let mut spins = 0u32;
     let busy = || {
         WRITING[generation].load(Ordering::Acquire) != 0
-            || SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
+            || SHARD_WRITING[..ACTIVE_SHARDS].iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
     };
     let mut since = None;
     while busy() {
@@ -1429,7 +1487,26 @@ impl OutsidePieces {
         }
     }
 
-    #[cfg(any(feature = "diagnostics", test))]
+    /// The one piece `[from, to)`.
+    #[inline]
+    fn single(from: usize, to: usize) -> Self {
+        let mut inline = [(0, 0); OUTSIDE_INLINE];
+        inline[0] = (from, to);
+        Self { inline, inline_len: 1, spilled: Vec::new() }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.spilled.len()
+    }
+
+    /// Piece `i` (below [`Self::len`]).
+    #[inline]
+    fn get(&self, i: usize) -> (usize, usize) {
+        if i < self.inline_len { self.inline[i] } else { self.spilled[i - self.inline_len] }
+    }
+
+    #[inline]
     fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
         self.inline[..self.inline_len].iter().chain(self.spilled.iter())
     }
@@ -3729,5 +3806,55 @@ mod tests {
         });
         assert_eq!(checked, WRITERS * EACH);
         drop(uploads);
+    }
+
+    /// `merge_in_seq` leaves runs that do not interleave as they are, sorts
+    /// those that do, and empties the queues it is given by reference
+    /// (vodka #435).
+    #[test]
+    fn merge_in_seq_sorts_only_interleaved_runs_and_empties_queues() {
+        let mut into = vec![1u64, 2, 3];
+        let mut a = vec![4u64, 5];
+        let mut b = Vec::new();
+        let mut c = vec![6u64, 9];
+        merge_in_seq(&mut into, [&mut a, &mut b, &mut c], |&x| x);
+        assert_eq!(into, [1, 2, 3, 4, 5, 6, 9]);
+        assert!(a.is_empty() && c.is_empty() && a.capacity() >= 2);
+        let mut d = vec![7u64, 10];
+        let mut e = vec![8u64];
+        merge_in_seq(&mut into, [&mut d, &mut e], |&x| x);
+        assert_eq!(into, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let mut owned = vec![0u64];
+        merge_in_seq(&mut owned, [vec![], vec![11u64]], |&x| x);
+        assert_eq!(owned, [0, 11]);
+    }
+
+    /// `OutsidePieces::single` and `get` give what `iter` gives, inline and
+    /// spilled (vodka #435).
+    #[test]
+    fn outside_pieces_single_and_split_match_iter() {
+        let s = OutsidePieces::single(0x1000, 0x2000);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.get(0), (0x1000, 0x2000));
+        assert_eq!(s.iter().copied().collect::<Vec<_>>(), vec![(0x1000, 0x2000)]);
+        let skip: Vec<(usize, usize)> = (0..6).map(|i| (0x1000 + i * 0x200 + 0x100, 0x1000 + i * 0x200 + 0x180)).collect();
+        let pieces = outside(0x1000, 0x2000, &skip);
+        assert!(pieces.len() > OUTSIDE_INLINE);
+        let by_index: Vec<_> = (0..pieces.len()).map(|i| pieces.get(i)).collect();
+        assert_eq!(by_index, pieces.iter().copied().collect::<Vec<_>>());
+    }
+
+    /// `take_into_vec` appends the bytes read in place after what `buf`
+    /// held, as `take` into a zeroed piece would (vodka #435).
+    #[test]
+    fn take_into_vec_appends_the_bytes_after_the_buffer() {
+        let src: Vec<u8> = (0..200u8).collect();
+        let mut buf = vec![0xEEu8; 3];
+        let off = take_into_vec(src.as_ptr() as usize, &mut buf, src.len());
+        assert_eq!(off, 3);
+        assert_eq!(&buf[..3], &[0xEE; 3]);
+        assert_eq!(&buf[3..], &src[..]);
+        let off = take_into_vec(src[10..].as_ptr() as usize, &mut buf, 5);
+        assert_eq!((off, &buf[off..]), (203, &src[10..15]));
     }
 }
