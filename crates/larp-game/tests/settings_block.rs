@@ -26,6 +26,10 @@ fn settings_fields_fit_in_the_title_block() {
                 check_field(width_at, 4);
                 check_field(height_at, 4);
             }
+            // VI-M: the draw scale has no field of its own; it writes the
+            // fields of other settings (object_detail_distance, grass_lod,
+            // small_cull_threshold), which their own rows check here.
+            Target::DrawScale => {}
             target => assert!(
                 !target.in_block(),
                 "unhandled block target for {}",
