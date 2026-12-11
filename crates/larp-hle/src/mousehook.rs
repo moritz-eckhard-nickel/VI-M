@@ -50,7 +50,16 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
 /// A second look camera that asks within this time gets the same motion.
-const BLEND_US: u64 = 1_500;
+/// 2.5 ms, not 1.5: a slow frame put the second camera past it, so one
+/// camera turned by a fast swipe and the other did not, and the character
+/// flicked between them (LarpCeption d2f1ae8, via DelusionalWizard/Delusion
+/// 2.0.0-experimental.1).
+const BLEND_US: u64 = 2_500;
+/// Counts older than this when the look runs again are dropped (a map, a
+/// cut-scene): 350 ms, not the 100 ms of [`LIVE_US`], so a frame or
+/// streaming hitch past 100 ms no longer drops a whole fast swipe
+/// (LarpCeption d2f1ae8, via DelusionalWizard/Delusion).
+const STALE_US: u64 = 350_000;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
@@ -183,7 +192,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= STALE_US { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
