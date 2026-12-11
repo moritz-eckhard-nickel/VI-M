@@ -1,4 +1,4 @@
-VI-M 45 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 46 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 46 (11.12. spaetnachmittags): ganz larp main eingebaut (Merge), VI-M ist wieder auf larp-Stand.
+  - Alles, was larp seit dem 08.12. gemacht hat (660 Commits), dazu VI-Ms eigene Sachen:
+    Q/E, Esc-Pause, 6 Worker, Maus-Thread, Trainer, Spielzeit.
+  - Erster Start baut die Shader neu (etwa eine Stunde).
+  - VI-M-46exp1-starten.cmd = Maus-Thread an.
+  - Zurueck: VI-M-45-starten.cmd.
 
 VI-M 45 (11.12. nachmittags): kleine larp-Fixes, sonst wie VI-M 44.
   - Etwas weniger CPU-Arbeit beim Durchsuchen des Spielspeichers (#3091).
