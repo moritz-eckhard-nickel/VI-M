@@ -344,6 +344,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        /// Console bytes it spans, and per page (page, from, to) within it
+        /// (larp #1816, ported from skuza-oss/vodka 79a6612).
+        bytes: u64,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
     static ONE_HEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let one_heap = *ONE_HEAP.get_or_init(|| {
@@ -390,7 +394,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let spans = pages[first..]
+            .iter()
+            .take_while(|p| p.0 < m.end)
+            .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
+            .collect();
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: (m.end - address) as u64,
+            spans,
+        });
     }
     let n = ones.len();
     let stride = n.div_ceil(64).max(1);
@@ -405,13 +423,48 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    // larp #1816 / vodka #215 (hasmangreg, ivorycrayon; ported from
+    // skuza-oss/vodka 79a6612): two members sharing a console page usually
+    // share only part of their bytes, and the title reads retained bytes from
+    // the rest even across an UNDEFINED barrier. Unbounded host overlap wrote
+    // over them: bright red/blue/purple outlines along water edges. Host
+    // overlap is bounded to each pair's common console bytes, scaled to host
+    // size (LARP_ALIAS_OVERLAP_LIMIT=0 turns the bound off).
+    let limit_overlap = alias_overlap_limit();
+    let common: Vec<Vec<u64>> = if limit_overlap {
+        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+        for (i, one) in ones.iter().enumerate() {
+            for &(page, lo, hi) in &one.spans {
+                on_page.entry(page).or_default().push((i, lo, hi));
+            }
+        }
+        let mut c = vec![vec![0u64; n]; n];
+        for there in on_page.values() {
+            for &(i, a0, a1) in there {
+                for &(j, b0, b1) in there {
+                    if i != j && a1.min(b1) > a0.max(b0) {
+                        c[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
+                    }
+                }
+            }
+        }
+        c
+    } else {
+        Vec::new()
+    };
+    let allow = |i: usize, j: usize| -> u64 {
+        if !limit_overlap {
+            return u64::MAX;
+        }
+        allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
+    };
     // Largest first, each at the lowest aligned offset where everything placed
-    // that it would overlap shares a page with it.
+    // that it would overlap shares a page with it, by no more than `allow`.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
     let specs: Vec<(u64, u64, usize)> = ones.iter().map(|o| (o.size, o.alignment, o.heap)).collect();
-    let (placed, offsets) = pack_members(&specs, &order, &shares, stride, heaps_n);
+    let (placed, offsets) = pack_members(&specs, &order, &shares, stride, heaps_n, allow);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -489,12 +542,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 /// placed member `j` in the same heap unless `shares` has bit `(i, j)` set.
 /// Keeping each heap's placed list sorted by `from` finds the exact lowest
 /// valid offset in O(N) per member (O(N²) total instead of O(N³)).
+/// A shared pair may overlap by at most `allow(i, j)` bytes (larp #1816);
+/// as that bound depends on the offset, the sweep repeats until a pass
+/// moves nothing (one pass when `allow` is unbounded).
 fn pack_members(
     specs: &[(u64, u64, usize)],
     order: &[usize],
     shares: &[u64],
     stride: usize,
     heaps_n: usize,
+    allow: impl Fn(usize, usize) -> u64,
 ) -> (Vec<Vec<(u64, u64, usize)>>, Vec<u64>) {
     let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
     let mut offsets = vec![0u64; specs.len()];
@@ -503,20 +560,49 @@ fn pack_members(
         let row = &shares[i * stride..(i + 1) * stride];
         let there = &mut placed[heap];
         let mut at = 0u64;
-        for &(from, to, j) in there.iter() {
-            if from >= at + size {
+        loop {
+            let mut moved = false;
+            for &(from, to, j) in there.iter() {
+                if from >= at + size {
+                    break;
+                }
+                if to <= at {
+                    continue;
+                }
+                if (row[j >> 6] & (1u64 << (j & 63))) != 0 && to.min(at + size) - from.max(at) <= allow(i, j) {
+                    continue;
+                }
+                at = to.next_multiple_of(alignment);
+                moved = true;
+            }
+            if !moved {
                 break;
             }
-            if to <= at || (row[j >> 6] & (1u64 << (j & 63))) != 0 {
-                continue;
-            }
-            at = to.next_multiple_of(alignment);
         }
         offsets[i] = at;
         let spot = there.partition_point(|&(from, _, _)| from < at);
         there.insert(spot, (at, at + size, i));
     }
     (placed, offsets)
+}
+
+/// Whether alias-pool host overlaps are bounded to each pair's common console
+/// bytes (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; larp
+/// #1816, ported from skuza-oss/vodka 79a6612).
+fn alias_overlap_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_OVERLAP_LIMIT").is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)");
+        on
+    })
+}
+
+/// The most host bytes two alias-pool members sharing `common` console bytes
+/// may overlap: the common bytes scaled to each one's host size, the smaller.
+fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+    let scaled = |bytes: u64, size: u64| (u128::from(common.min(bytes)) * u128::from(size) / u128::from(bytes.max(1))) as u64;
+    scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -580,7 +666,29 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::pack_members;
+    use super::{allowed_overlap, pack_members};
+
+    #[test]
+    fn allowed_overlap_scales_common_console_bytes_to_host_size() {
+        // 1 MiB shared of a 4 MiB (host 4 MiB) and a 2 MiB (host 3 MiB) member: min(1, 1.5) MiB.
+        assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20), 1 << 20);
+        // No common bytes: no host overlap, even when pages touch.
+        assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
+        // All shared: capped at the smaller member's host size.
+        assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn a_shared_pair_overlaps_no_more_than_allowed() {
+        // Two 1 MiB members sharing a page, allowed 256 KiB of overlap: the
+        // second goes where it overlaps the first by at most that.
+        let specs = [(1u64 << 20, 64u64 << 10, 0usize), (1 << 20, 64 << 10, 0)];
+        let shares = [0b10u64, 0b01];
+        let (_, unbounded) = pack_members(&specs, &[0, 1], &shares, 1, 1, |_, _| u64::MAX);
+        assert_eq!(unbounded, [0, 0]);
+        let (_, bounded) = pack_members(&specs, &[0, 1], &shares, 1, 1, |_, _| 256 << 10);
+        assert_eq!(bounded, [0, 1 << 20]);
+    }
 
     #[test]
     fn pack_members_matches_cubic_reference() {
@@ -637,7 +745,7 @@ mod tests {
             }
         }
 
-        let (_, fast_offsets) = pack_members(&specs, &order, &shares_bits, stride, 1);
+        let (_, fast_offsets) = pack_members(&specs, &order, &shares_bits, stride, 1, |_, _| u64::MAX);
         assert_eq!(fast_offsets, ref_offsets);
     }
 }
