@@ -36,6 +36,9 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-48` | larp main merged up to 6827bce9a (19 commits, shader fixes: ~1 h rebuild) and PR #6026; water halo fix from vodka 79a6612; RT prebuild-size cache and mouse-wheel scope zoom from DarlingLucia; mouse swipe blend and EcoQoS off from Delusion; game language `LARP_GAME_LANGUAGE` (de-DE in VI-M's launcher) |
+| `vim-48exp1` | vim-48 + title thread priority cap on <=12 threads (vodka a89d025, MiniXS #501) + lock-free title memory reads (Revive 26093dd, #58, Szabolcs05) |
+| `vim-48exp2` | vim-48 + native 1680x1050 and 1920x1200 output through the ultrawide path |
 | `vim-47` | larp main merged up to 3bd694ac6 (47 commits, incl. 10 shader fixes: one ~1 h shader rebuild); from vodka #440, #435 (descriptor and heapfeed hot paths, Mae McConigly) and #432's stress test |
 | `vim-46.2` | Q/E single-stick drag starts only after a deliberate mouse pull (holding Q to drink walked sideways) |
 | `vim-46.1` | right-stick prompt icons show the mouse again, not larp's new I/J/K/L keys (trunk break-in showed J) |
@@ -100,5 +103,11 @@ larp's README, kept at [`docs/larp-README.md`](docs/larp-README.md#credits-contr
 Since VI-M 33, VI-M also ports CPU and input work (VI-M 37: the raw-input mouse thread) from **[vodka](https://github.com/skuza-oss/vodka)** by
 **skuza-oss** (GPL-3.0). Every ported piece names its vodka commit in the VI-M commit message and in
 [`docs/moritz/VI-M-NN.md`](docs/moritz/).
+
+Since VI-M 48, pieces also come from **[DarlingLucia](https://github.com/Praisser/DarlingLucia)** (Praisser),
+**[Delusion](https://github.com/DelusionalWizard/Delusion)** (DelusionalWizard, with LarpCeption's work),
+**[Revive](https://github.com/VictoryX-dev/Revive)** (VictoryX-dev, Szabolcs05); reviewed but not taken:
+**[kestrel-next](https://github.com/niansi12580/kestrel-next)** and **[victory-rx580](https://github.com/bymsec/victory-rx580)**.
+Each ported piece names its source commit and author in the commit message and in `docs/moritz/VI-M-48.md`.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

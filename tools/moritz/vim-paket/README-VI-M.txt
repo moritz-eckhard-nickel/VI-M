@@ -1,4 +1,4 @@
-VI-M 47 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 48 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,15 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 48 (12.12. nachts): larp neu + Teile aus vodka, DarlingLucia, Delusion, Revive.
+  - Spiel auf Deutsch (Menues, Untertitel). Zurueck: set VIM_LARP_GAME_LANGUAGE=system im Starter.
+  - Mausrad zoomt durch das Zielfernrohr (Scharfschuetzengewehr, beim Zielen).
+  - Schnelle Mausschwenks gehen bei Rucklern nicht mehr verloren. Bunte Wasserraender weg.
+  - larp-Shader-Fixes: der erste Start baut die Shader neu (~1 Stunde).
+  - Start: VI-M-48-starten.cmd. Ohne Raytracing: VI-M-48-RT-aus-starten.cmd.
+  - VI-M-48exp1-starten.cmd: + zwei CPU-Experimente (Thread-Prioritaeten, Lesen ohne Sperre).
+  - VI-M-48exp2-starten.cmd: rechnet genau 1680x1050 (dein Monitor) + Fix fuer schnelle Drehungen.
 
 VI-M 47 (11.12. spaet nachts): larp auf dem neuesten Stand + vodka.
   - 47 neue larp-Aenderungen, darunter 10 Shader-Fixes: der erste Start baut die Shader
