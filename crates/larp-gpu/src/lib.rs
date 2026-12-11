@@ -33,6 +33,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -104,6 +105,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -148,8 +150,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, erase_background, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_report, set_borderless,
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, erase_background, on_alt_enter,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
 /// `LARP_RT=off` (read once): every ray the title traces misses and no structure is
 /// built (`rt`'s docs); otherwise hardware ray tracing where the card has tier 1.1. For F1's

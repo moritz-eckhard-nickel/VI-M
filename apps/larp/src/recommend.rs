@@ -47,7 +47,7 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<Option<u32>>) -> Result
     let hw = recommend::hardware();
     let proposal = recommend::propose(hw, heap);
     println!("this PC        {}", recommend::hardware_line(hw));
-    if let Some(line) = cpu_line(cpu_name().as_deref()) {
+    if let Some(line) = cpu_line(crate::header::cpu_name().as_deref()) {
         println!("{line}");
     }
     println!("class          {:?}, {:?}", proposal.family, proposal.tier);
@@ -109,32 +109,3 @@ mod tests {
         assert_eq!(cpu_line(None), None);
     }
 }
-
-// VI-M has no `header` module (larp's play.log header, 6bb01476a): the
-// processor's name lives here, as larp's header.rs has it.
-
-/// The processor's name as it gives it (CPUID's brand string).
-#[cfg(target_arch = "x86_64")]
-fn cpu_name() -> Option<String> {
-    use std::arch::x86_64::__cpuid;
-    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(48);
-    for leaf in 0x8000_0002u32..=0x8000_0004 {
-        let r = __cpuid(leaf);
-        for reg in [r.eax, r.ebx, r.ecx, r.edx] {
-            bytes.extend_from_slice(&reg.to_le_bytes());
-        }
-    }
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let name = String::from_utf8_lossy(&bytes[..end]);
-    // The string is padded, and some have runs of spaces inside.
-    Some(name.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn cpu_name() -> Option<String> {
-    None
-}
-

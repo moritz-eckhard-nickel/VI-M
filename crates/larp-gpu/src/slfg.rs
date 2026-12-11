@@ -198,8 +198,8 @@ pub(crate) fn buffers() -> u32 {
 /// The folder Streamline is loaded from: `LARP_STREAMLINE_DIR`, else the
 /// first of the usual places that holds the interposer.
 pub fn dir() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(v));
+    if let Some(v) = larp_core::config::env_path("LARP_STREAMLINE_DIR") {
+        return Some(v);
     }
     usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
 }
@@ -211,8 +211,8 @@ fn usual_dirs() -> Vec<PathBuf> {
         candidates.push(exe_dir.join("streamline"));
         candidates.push(exe_dir.join("dlss"));
     }
-    if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(dlss));
+    if let Some(dlss) = larp_core::config::env_path("LARP_DLSS_PATH") {
+        candidates.push(dlss);
     }
     candidates
 }
@@ -234,8 +234,8 @@ pub struct MissingFile {
 /// verified here: [`init`] does both.
 pub fn find_runtime() -> Result<PathBuf, MissingFile> {
     let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
-        let searched = match std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
-            Some(v) => vec![PathBuf::from(v)],
+        let searched = match larp_core::config::env_path("LARP_STREAMLINE_DIR") {
+            Some(v) => vec![v],
             None => usual_dirs(),
         };
         return Err(MissingFile { file: INTERPOSER, searched });
@@ -989,6 +989,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -1278,19 +1279,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn streamline_log_zero_is_off_even_with_cmds_trailing_space() {
-        let folder = |v: &str| log_folder(Some(std::ffi::OsStr::new(v)));
-        assert_eq!(log_folder(None), None, "unset");
-        for value in ["", "0", "0 ", " 0", "0\t", " 0\r\n"] {
-            assert_eq!(folder(value), None, "{value:?} should switch the log off");
-        }
-        assert_eq!(folder(r"C:\logs"), Some(PathBuf::from(r"C:\logs")));
-        // Only the sentinel compare trims: a folder value is used as written.
-        assert_eq!(folder(r"C:\logs "), Some(PathBuf::from(r"C:\logs ")));
-        assert_eq!(folder("0logs"), Some(PathBuf::from("0logs")));
-    }
-
     /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
     /// took the options and every present showed the title's frame alone.
     #[test]
@@ -1312,6 +1300,19 @@ mod tests {
         assert_eq!(quiet_step(quiet, 3), (0, false));
         assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
         assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+    }
+
+    #[test]
+    fn streamline_log_zero_is_off_even_with_cmds_trailing_space() {
+        let folder = |v: &str| log_folder(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(log_folder(None), None, "unset");
+        for value in ["", "0", "0 ", " 0", "0\t", " 0\r\n"] {
+            assert_eq!(folder(value), None, "{value:?} should switch the log off");
+        }
+        assert_eq!(folder(r"C:\logs"), Some(PathBuf::from(r"C:\logs")));
+        // Only the sentinel compare trims: a folder value is used as written.
+        assert_eq!(folder(r"C:\logs "), Some(PathBuf::from(r"C:\logs ")));
+        assert_eq!(folder("0logs"), Some(PathBuf::from("0logs")));
     }
 
     #[test]

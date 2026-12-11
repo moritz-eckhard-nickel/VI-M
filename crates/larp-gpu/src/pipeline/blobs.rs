@@ -247,6 +247,11 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        None => {}
+    }
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -275,15 +280,24 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
+fn vkd3d_app_cache_config(has_dir: bool, on_wine: bool, blobs_enabled: bool, existing: &str) -> Option<String> {
+    if !has_dir || !on_wine || !blobs_enabled {
+        return None;
+    }
+    if existing.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
+        return None;
+    }
+    Some(if existing.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{existing},{APP_CACHE}") })
+}
+
 pub(crate) fn prepare_host() {
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
     }
-    let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-    if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
+    let existing = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    let Some(config) = vkd3d_app_cache_config(true, true, blobs_on(), &existing) else {
         return;
-    }
-    let config = if config.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{config},{APP_CACHE}") };
+    };
     // SAFETY: on Windows the standard library sets the variable under its
     // own lock with SetEnvironmentVariableW, which is safe to call while
     // other threads run; nothing holds a pointer into the environment.
@@ -403,6 +417,28 @@ thread_local! {
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The name of the pipeline [`pipeline`] was last asked for on this
+    /// thread ([`take_last_name`]).
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The name on disk of the pipeline [`pipeline`] was last asked for on this
+/// thread, made, loaded or passed over, taken (so `None` until it is asked
+/// for another): what `super::manifest` keeps against a title pipeline's key.
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The folder this run's blobs are kept in: `None` with the blobs off
+/// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
+    store()?.entries.as_deref()
+}
+
+/// Whether the blob named `name` is queued for the writer or on disk
+/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
+pub(crate) fn on_disk(name: &str) -> bool {
+    store().is_some_and(|store| store.on_disk(name))
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -684,6 +720,7 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && (fresh_lut || store.is_some_and(|store| store.on_disk(name))) {
         WARMING.set((true, true));
         if !fresh_lut {

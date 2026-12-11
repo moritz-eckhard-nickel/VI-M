@@ -103,6 +103,7 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -651,6 +652,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    // Said right under the address, where it is read first, and before the
+    // frames: a fault while unwinding must not lose it.
+    if to_file && let Some(lines) = known_end_lines(at) {
+        for l in lines {
+            line(l);
+        }
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -1011,6 +1019,12 @@ pub fn locate(address: usize) -> String {
 }
 
 fn module_of(address: usize) -> Option<String> {
+    module_and_offset(address).map(|(name, rva)| format!("{name}+{rva:#x}"))
+}
+
+/// The file name of the module `address` is in, and the address's offset
+/// in it.
+fn module_and_offset(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -1028,7 +1042,22 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(path_name(&path, len as usize));
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    Some((name.to_owned(), address - module as usize))
+}
+
+/// For an end of the title whose cause is known (`hooks::known_end`), the
+/// report's lines that say it, for the user who reads the address and would
+/// otherwise look it up in the troubleshooting page.
+fn known_end_lines(at: usize) -> Option<[String; 2]> {
+    let (image, rva) = module_and_offset(at)?;
+    let end = crate::hooks::known_end(&image, rva)?;
+    Some([
+        format!("  known cause: {}", end.cause),
+        format!(
+            "  what helps: {} (docs/troubleshooting-and-crashes.md, +{rva:#x})",
+            end.what_helps
+        ),
+    ])
 }
 
 /// What is at `address`, for an access violation there: nothing, memory

@@ -349,7 +349,8 @@ extern "system" fn window_proc(
         return 1;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        // DefWindowProc asks the parent first and honors its cursor only on TRUE.
+        return isize::from(message == wm::WM_SETCURSOR);
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
@@ -537,6 +538,10 @@ mod wndproc_tests {
 
     #[test]
     fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
+        // `CreateWindowExA` hooks the window into `mouse::handle_window_message`
+        // and registers the presenter callback; serialize with `mouse` tests that
+        // install process-global `MockOsGuard` / capture state under `MOUSE_TEST_LOCK`.
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
         PAINT_COUNT.store(0, Ordering::SeqCst);
         CUSTOM_COUNT.store(0, Ordering::SeqCst);
 

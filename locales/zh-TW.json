@@ -8,8 +8,8 @@
         "zh-CHT"
     ],
     "messages": {
+        "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：{0}",
         "advisor.low_vram_4k": "[advisor] 顯示記憶體 {0} GB，而遊戲預設輸出 4K：幀率可能很低。請在 data/<title>/settings.ini 中設定 resolution = 1920x1080 並使用 upscaler = dlss 或 fsr，或在 F10 選單中選擇（見 docs/low-vram-preset.md）。LARP_NO_ADVISOR=1 可隱藏此提示。",
-        "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] NVIDIA 著色器堆積仍為預設 512 MiB（可能導致 0x887A0005 裝置遺失當機）。",
         "advisor.ram_below_rated": "[advisor] 桌面記憶體目前運行於 {0} MT/s（額定 {1} MT/s，BIOS 中可能未開啟 XMP/EXPO）。",
         "controls.about.keyboard_driving": "啟用後，W/S 控制汽車、船隻和機車的油門與煞車。",
@@ -201,6 +201,8 @@
         "menu.choice.auto": "自動",
         "menu.choice.balanced": "平衡",
         "menu.choice.boost": "增強",
+        "menu.choice.centered": "置中",
+        "menu.choice.custom": "自訂",
         "menu.choice.full": "完整",
         "menu.choice.high": "高",
         "menu.choice.low": "低",
@@ -210,6 +212,8 @@
         "menu.choice.on": "開",
         "menu.choice.performance": "效能",
         "menu.choice.quality": "品質",
+        "menu.choice.screen_edges": "螢幕邊緣",
+        "menu.choice.special": "特殊",
         "menu.choice.ultra": "超高",
         "menu.choice.ultra_performance": "超級效能",
         "menu.choice.ultra_quality": "超高畫質",

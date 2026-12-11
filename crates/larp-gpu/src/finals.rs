@@ -678,9 +678,9 @@ impl Held {
         let held = self.lock();
         match held.get(&f.start) {
             Some((generation, parts)) if *generation == f.generation => {
-                let mut missing = 0usize;
-                for_missing(parts, a, b, |x, y| missing += y - x);
-                (b - a) - missing
+                let mut absent = 0usize;
+                for_each_missing(parts, a, b, |x, y| absent += y - x);
+                (b - a) - absent
             }
             _ => 0,
         }
@@ -720,14 +720,20 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     parts.truncate(write + 1);
 }
 
-/// Visits the uncovered parts of the requested range in order, without
-/// allocating an intermediate vector. Callers append into their own buffer.
-fn for_missing(
-    parts: &[(usize, usize)],
-    a: usize,
-    b: usize,
-    mut push: impl FnMut(usize, usize),
-) {
+/// Calls `emit(x, y)` for each sub-range of `[a, b)` not covered by sorted,
+/// disjoint `parts`, without allocating.
+#[inline]
+fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
+    if a >= b {
+        return;
+    }
+    // Common steady-state hit: a single stored interval covers `[a, b)`.
+    if let [(x, y)] = parts
+        && *x <= a
+        && b <= *y
+    {
+        return;
+    }
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -737,7 +743,7 @@ fn for_missing(
             break;
         }
         if x > at {
-            push(at, x);
+            emit(at, x);
         }
         at = at.max(y);
         if at >= b {
@@ -745,7 +751,7 @@ fn for_missing(
         }
     }
     if at < b {
-        push(at, b);
+        emit(at, b);
     }
 }
 
@@ -824,7 +830,7 @@ pub(crate) fn refresh(
             }
             #[cfg(feature = "diagnostics")]
             let mut taking = 0usize;
-            for_missing(&entry.1, a, b, |x, y| {
+            for_each_missing(&entry.1, a, b, |x, y| {
                 #[cfg(feature = "diagnostics")]
                 {
                     taking += y - x;
@@ -1703,7 +1709,7 @@ mod tests {
     fn for_each_missing_matches_reference_across_layouts() {
         fn collect(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
             let mut out = Vec::new();
-            for_missing(parts, a, b, |x, y| out.push((x, y)));
+            for_each_missing(parts, a, b, |x, y| out.push((x, y)));
             out
         }
 
@@ -1844,7 +1850,7 @@ mod tests {
                         *entry = (f.generation, Vec::new());
                     }
                     let mut wanted = Vec::new();
-                    for_missing(&entry.1, a, b, |x, y| wanted.push((x, y)));
+                    for_each_missing(&entry.1, a, b, |x, y| wanted.push((x, y)));
                     upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
                     at = b;
                 }
@@ -1894,7 +1900,7 @@ mod missing_append_tests {
         let mut out = Vec::with_capacity(3);
         let capacity = out.capacity();
 
-        for_missing(&parts, 0, 50, |a, b| out.push((a, b)));
+        for_each_missing(&parts, 0, 50, |a, b| out.push((a, b)));
 
         assert_eq!(out, [(0, 10), (20, 30), (40, 50)]);
         assert_eq!(out.capacity(), capacity);
@@ -1905,18 +1911,18 @@ mod missing_append_tests {
         let parts = [(10, 20), (30, 40)];
         let mut out = Vec::new();
 
-        for_missing(&parts, 15, 35, |a, b| out.push((a, b)));
+        for_each_missing(&parts, 15, 35, |a, b| out.push((a, b)));
         assert_eq!(out, [(20, 30)]);
 
         out.clear();
-        for_missing(&parts, 12, 18, |a, b| out.push((a, b)));
+        for_each_missing(&parts, 12, 18, |a, b| out.push((a, b)));
         assert!(out.is_empty());
 
-        for_missing(&parts, 20, 20, |a, b| out.push((a, b)));
+        for_each_missing(&parts, 20, 20, |a, b| out.push((a, b)));
         assert!(out.is_empty());
 
         out.clear();
-        for_missing(&parts, 0, 10, |a, b| out.push((a, b)));
+        for_each_missing(&parts, 0, 10, |a, b| out.push((a, b)));
         assert_eq!(out, [(0, 10)]);
     }
 }

@@ -6,8 +6,8 @@
         "en-GB"
     ],
     "messages": {
+        "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0}",
         "advisor.low_vram_4k": "[advisor] {0} GB of video memory and the title's default 4K output: expect low frame rates. Set resolution = 1920x1080 with upscaler = dlss or fsr in data/<title>/settings.ini, or pick it in the F10 menu (see docs/low-vram-preset.md). LARP_NO_ADVISOR=1 hides this.",
-        "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
         "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
         "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes.",
@@ -199,6 +199,8 @@
         "menu.choice.auto": "auto",
         "menu.choice.balanced": "balanced",
         "menu.choice.boost": "boost",
+        "menu.choice.centered": "centered",
+        "menu.choice.custom": "custom",
         "menu.choice.full": "full",
         "menu.choice.high": "high",
         "menu.choice.low": "low",
@@ -208,6 +210,8 @@
         "menu.choice.on": "on",
         "menu.choice.performance": "performance",
         "menu.choice.quality": "quality",
+        "menu.choice.screen_edges": "screen edges",
+        "menu.choice.special": "special",
         "menu.choice.ultra": "ultra",
         "menu.choice.ultra_performance": "ultra performance",
         "menu.choice.ultra_quality": "ultra quality",

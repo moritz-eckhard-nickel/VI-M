@@ -61,30 +61,41 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// Default top-tier heap size on 12+ GB cards (16/32/32/64/64 MiB pools).
+/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+/// up to this are cut from such heaps (the allocator's own default size for
+/// its heaps). The shim cuts its size-segregated pools from it (VI-M: block,
+/// block / 2 and block / 4, `d3d12ma/shim.cpp`).
 pub(crate) const BLOCK: u64 = 64 << 20;
-/// Top-tier heap size on <= 8 GiB budget cards (8/16/16/32/32 MiB pools).
-const BLOCK_LOW_VRAM: u64 = 32 << 20;
-/// DXGI local budget threshold below which smaller pools are used.
-const LOW_VRAM_BUDGET: u64 = 8 << 30;
+/// The size of a heap on a smaller card. A heap goes back only when it is
+/// empty, and the title's streamed textures come and go in pieces of a few
+/// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
+/// textures and 773 MB of free space, with the card past its budget by
+/// 820 MB. Half the size leaves half as much stranded in a heap with one
+/// texture left, and lets a heap empty twice as soon.
+pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
+const SMALL_CARD: u64 = 10 << 30;
 
-static ACTIVE_BLOCK: OnceLock<u64> = OnceLock::new();
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown, the default).
+pub(crate) fn block_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+}
 
-pub(crate) fn block_size(host: &crate::host::Host) -> u64 {
-    *ACTIVE_BLOCK.get_or_init(|| {
-        if let Ok(raw) = std::env::var("LARP_TEX_BLOCK_MB")
-            && let Ok(mb) = raw.trim().parse::<u64>()
-            && (8..=256).contains(&mb)
-        {
-            return mb << 20;
-        }
-        let budget = host.video_memory().map(|[b, ..]| b);
-        if budget.is_some_and(|b| b <= LOW_VRAM_BUDGET) {
-            BLOCK_LOW_VRAM
-        } else {
-            BLOCK
-        }
-    })
+/// VI-M: `LARP_TEX_BLOCK_MB` (8 to 256) sets the heap size over
+/// [`block_for`]'s choice.
+fn block_override() -> Option<u64> {
+    let raw = std::env::var("LARP_TEX_BLOCK_MB").ok()?;
+    let mb = raw.trim().parse::<u64>().ok()?;
+    (8..=256).contains(&mb).then_some(mb << 20)
+}
+
+/// The heap size chosen at the allocator's making ([`block_for`]).
+static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
+
+/// The heap size of the pools now.
+pub(crate) fn block() -> u64 {
+    CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -100,13 +111,15 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
-            let block = block_size(host);
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+                    let block = block_override().unwrap_or_else(|| block_for(dedicated));
+                    CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
@@ -117,9 +130,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MB, med {} MB, tiny {} MB), a heap made while the card's budget allows",
-                        block >> 20,
-                        (block / 2) >> 20,
-                        (block / 4) >> 20
+                        block() >> 20,
+                        (block() / 2) >> 20,
+                        (block() / 4) >> 20
                     );
                     Some(allocator)
                 }
@@ -145,7 +158,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block_size(host));
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -213,4 +226,18 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
 }

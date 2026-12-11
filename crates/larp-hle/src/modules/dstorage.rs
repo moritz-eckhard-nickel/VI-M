@@ -745,11 +745,15 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Workers that started; zero when every spawn failed, so
+    /// [`scheduler`] reports none instead of queueing work no worker runs.
+    workers_started: AtomicUsize,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
@@ -770,9 +774,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
     /// Submitted reads waiting or running, over all queues, kept as reads
     /// move through those states: `/report`'s depth is O(1).
     pending: usize,
@@ -916,8 +920,8 @@ struct Lane {
 }
 
 // SAFETY: requests point into title memory and our own objects; file sources
-// and status arrays count their references atomically (larp #5461), and title
-// buffers stay valid until the title has seen them complete.
+// and status arrays count their references atomically, and title buffers stay
+// valid until the title has seen them complete.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
@@ -1029,15 +1033,16 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                     pending: 0,
                     finished_waiters: 0,
                 }),
                 destinations,
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                workers_started: AtomicUsize::new(0),
             })
         })
         .as_ref()?;
@@ -1066,11 +1071,18 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        scheduler.workers_started.store(started, Ordering::Release);
         tracing::debug!(workers = started, priority, "dstorage: workers started");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
-    Some(scheduler)
+    available(scheduler)
+}
+
+/// The scheduler itself once a worker runs; none when none started, so
+/// requests fail instead of waiting on `finished` for a worker that never ran.
+fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
+    (scheduler.workers_started.load(Ordering::Acquire) > 0).then_some(scheduler)
 }
 
 /// The address ranges queued or running reads write, locked.
@@ -1134,8 +1146,8 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        // larp #5461: its hold on the file goes before the scheduler's lock is
-        // taken and before `Lanes::finish` publishes the status after it.
+        // Release the file handle before taking the scheduler lock and before
+        // `Lanes::finish` publishes status completion.
         job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
@@ -1310,7 +1322,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Arc::new(Unsubmitted::new(usize::from(capacity))),
@@ -1448,16 +1460,56 @@ struct Request {
 }
 
 impl Request {
-    /// Our file object for a file-backed request (`None` for memory sources,
-    /// options that fail before `source` is read, or null; larp #5461).
-    fn file_source(&self) -> Option<*mut Instance<File>> {
-        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null()).then(|| self.source.cast_mut().cast())
-    }
-
     /// The range of title memory the read writes, if it names it by address
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
+    }
+
+    /// Our file object for a file-backed request (`None` for memory sources,
+    /// unsupported options that never dereference `source`, or null).
+    fn file_source(&self) -> Option<*mut Instance<File>> {
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+            .then(|| self.source.cast_mut().cast())
+    }
+}
+
+/// A queued read request, holding a reference on its file source (if any) so
+/// releasing an `IDStorageFile` after enqueueing cannot free it while the
+/// request is still queued or running.
+struct QueuedRequest {
+    request: Request,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        if let Some(file) = request.file_source() {
+            add_ref_instance(file);
+        }
+        Self { request }
+    }
+
+    /// Releases the held file reference early (outside the scheduler lock and
+    /// before status completion is published).
+    fn release_file(&mut self) {
+        if let Some(file) = self.request.file_source() {
+            self.request.source = std::ptr::null();
+            release(file);
+        }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
+
+impl std::ops::Deref for QueuedRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
@@ -1485,45 +1537,6 @@ const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // The title's packages need neither, so requests with them fail.
-
-/// A queued read request, holding a reference on its file source (if any) so
-/// a title that releases its `IDStorageFile` right after enqueueing cannot free
-/// it while the request is still queued or running (larp #5461).
-struct QueuedRequest {
-    request: Request,
-}
-
-impl QueuedRequest {
-    fn new(request: Request) -> Self {
-        if let Some(file) = request.file_source() {
-            add_ref_instance(file);
-        }
-        Self { request }
-    }
-
-    /// Lets the held file reference go early (outside the scheduler lock and
-    /// before the status after it is published).
-    fn release_file(&mut self) {
-        if let Some(file) = self.request.file_source() {
-            self.request.source = std::ptr::null();
-            release(file);
-        }
-    }
-}
-
-impl Drop for QueuedRequest {
-    fn drop(&mut self) {
-        self.release_file();
-    }
-}
-
-impl std::ops::Deref for QueuedRequest {
-    type Target = Request;
-
-    fn deref(&self) -> &Request {
-        &self.request
-    }
-}
 
 enum Command {
     /// A read, with where its address destination lies, asked at its
@@ -1754,6 +1767,19 @@ fn source_path(request: &Request) -> &str {
     file_id(request).map_or("", store::FileId::path)
 }
 
+/// A short actionable hint for common source-data failures.
+fn failure_hint(hr: HRESULT) -> Option<&'static str> {
+    match hr {
+        INVALID_DATA => Some(
+            "the compressed source was rejected as invalid; if this repeats for one title, verify its game files",
+        ),
+        END_OF_FILE => Some(
+            "the requested range extends past the source length; check the request offset and file size",
+        ),
+        _ => None,
+    }
+}
+
 /// Says why a request failed; its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
@@ -1766,6 +1792,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         name = text(request.name),
         path = source_path(request),
         hr = format_args!("{:#010x}", hr as u32),
+        hint = ?failure_hint(hr),
         "dstorage: request failed: {why}"
     );
     hr
@@ -1884,8 +1911,8 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
@@ -2358,7 +2385,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     // larp's own handle for each read (#3951) unless LARP_DSTORAGE_IO chose
     // a way of ours.
@@ -2515,6 +2543,17 @@ mod queue_tests {
             }
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn invalid_source_errors_include_a_repair_hint() {
+        assert!(failure_hint(INVALID_DATA).is_some_and(|hint| {
+            hint.contains("compressed source") && hint.contains("verify its game files")
+        }));
+        assert!(failure_hint(END_OF_FILE).is_some_and(|hint| {
+            hint.contains("requested range") && hint.contains("file size")
+        }));
+        assert_eq!(failure_hint(E_INVALIDARG), None);
     }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
@@ -2774,6 +2813,59 @@ mod queue_tests {
         assert_eq!(priority_from(Some("")), 0);
     }
 
+    /// larp #4373 (VI-M's `Scheduler`, with its `destinations`).
+    #[test]
+    fn scheduler_is_none_when_no_worker_started() {
+        // Pure construction: the started count is a field, so no spawn
+        // failure needs staging; `available` is the decision `scheduler` makes.
+        let with_workers = |started| {
+            let l = lanes(32 << 20);
+            let destinations = Arc::clone(&l.destinations);
+            Box::leak(Box::new(Scheduler {
+                lanes: Mutex::new(l),
+                destinations,
+                work: Condvar::new(),
+                finished: Condvar::new(),
+                workers_started: AtomicUsize::new(started),
+            }))
+        };
+        let none: &'static Scheduler = with_workers(0);
+        assert!(available(none).is_none());
+        let some: &'static Scheduler = with_workers(1);
+        assert!(std::ptr::eq(available(some).expect("a worker started"), some));
+    }
+
+    /// larp #4014: the four console priority classes stay apart.
+    #[test]
+    fn queue_priority_preserves_all_four_console_classes() {
+        let classes = [-1, 0, 1, 2].map(|priority| Lane::new(priority, 8).class);
+        assert_eq!(classes, [0, 1, 2, 3]);
+        assert_eq!(Lane::new(i8::MIN, 8).class, 0);
+        assert_eq!(Lane::new(i8::MAX, 8).class, 3);
+    }
+
+    /// larp #4014, on VI-M's enqueue helpers (`read`, `submitted`).
+    #[test]
+    fn realtime_lane_has_its_own_virtual_clock_after_high_starts() {
+        let mut lanes = lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        lanes.lanes.insert(3, Lane::new(2, 8));
+        for id in [1, 2, 3] {
+            read(&mut lanes, id, 0, 1 << 20);
+            submitted(&mut lanes, id);
+        }
+        // The first high-priority request ties at virtual time zero and starts
+        // before real-time. Once high advances its class clock, real-time must
+        // win before another high lane; the old three-class clamp merged them.
+        let high = lanes.start().expect("high-priority request starts");
+        assert_eq!(high.lane, 1);
+        lanes.finish(&high, Ok(()));
+        let realtime = lanes.start().expect("real-time request starts next");
+        assert_eq!(realtime.lane, 3);
+        lanes.finish(&realtime, Ok(()));
+    }
+
     /// A `Lanes` for the scheduler's own tests.
     fn lanes(staging: u64) -> Lanes {
         Lanes {
@@ -2784,9 +2876,9 @@ mod queue_tests {
             staged: 0,
             staging,
             starved: false,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
             pending: 0,
             finished_waiters: 0,
         }
@@ -3139,4 +3231,5 @@ mod queue_tests {
         release(a);
         release(b);
     }
+
 }

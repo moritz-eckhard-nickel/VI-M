@@ -837,6 +837,14 @@ const CLUSTER_SIZE: usize = 2 * MIB;
 const CLUSTER_PAGES: usize = CLUSTER_SIZE / PAGE;
 const XMEM_2MB_CLUSTERS: u64 = 0x2000_0000;
 
+fn physical_mapping_size(n: usize) -> Option<usize> {
+    n.checked_mul(PAGE)
+}
+
+fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
+    physical_mapping_size(n).and_then(|size| base.checked_add(size))
+}
+
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
@@ -1488,7 +1496,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || physical_mapping_end(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         larp_gpu::mapping_note(0, 1);
         larp_gpu::mapping_note(1, n as u64);
@@ -1537,7 +1549,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -2077,6 +2089,23 @@ pub(crate) fn release_module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_mapping_size_rejects_overflow() {
+        assert_eq!(physical_mapping_size(usize::MAX), None);
+        assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
+    }
+
+    /// A span that ends exactly at the top of the address space fits, so the
+    /// guard must accept it: what it rejects is the overflow, not a base that
+    /// is merely close to `usize::MAX`.
+    #[test]
+    fn physical_mapping_end_accepts_a_span_that_reaches_the_top() {
+        let base = usize::MAX - 2 * PAGE;
+        assert_eq!(physical_mapping_end(base, 2), Some(usize::MAX));
+        // A third page does not fit past the top.
+        assert_eq!(physical_mapping_end(base, 3), None);
+    }
 
     /// A complete walk's total.
     fn walk(reservations: &mut Vec<(usize, usize)>) -> usize {

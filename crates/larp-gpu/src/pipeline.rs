@@ -235,6 +235,16 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    // One of the title's known ones (#81): counted, and said in one line for all.
+                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                        tracing::debug!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                        );
+                        known::met();
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -990,7 +1000,9 @@ pub(crate) fn asked_counts() -> [u64; 3] {
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
+mod manifest;
 mod used;
 pub(crate) mod samplers;
 
@@ -1014,6 +1026,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::configure_preload_threads;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1036,6 +1049,12 @@ pub fn holding_input() -> bool {
 /// Whether the pipeline hold has ended (`make::hold_over`): the title is past its menu.
 pub(crate) fn hold_over() -> bool {
     make::hold_over()
+}
+
+/// When the title got its input, the hold above over
+/// (`make::input_given_at`); `None` before.
+pub fn input_given_at() -> Option<std::time::Instant> {
+    make::input_given_at()
 }
 
 /// Holds the calling title thread until every queued pipeline is made

@@ -37,6 +37,7 @@
     //   register, is set to 0 under that EXEC (0x4ac / 0x4d4), and a lane outside it still holds
     //   a gathered texel's bits there (`image_gather4_lz v[20:23]`, 0xe8 / 0xf8).
     0x5dc3b25986622949, // CS_TV_Tiled
+    0x6f225b641c5b0708, // TV_Tiled_LocalLights
     // The other programs that read LDS in a form with skips or early-outs left out and have no
     // replacement shader: the same holds for each (every `ds_read` behind a branch left out is
     // reached by the lanes the console kept from it), the places not listed one by one.
@@ -57,7 +58,6 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
-    0x6f225b641c5b0708, // TV_Tiled_LocalLights
     0x6871d6e4b3ac9a10, // CS_TransmissionVolumetrics (fallback)
     0xa10179ab7eda0dc3, // CS_TransmissionVolumetrics_VolumePortalsOnly (fallback)
     0x926c46bab3b86bd6, // CS_TransmissionVolumetricsSubmerged (fallback)

@@ -21,7 +21,7 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// no machine instruction names them.
+/// they name no machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
@@ -32,7 +32,10 @@ pub enum Reg {
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`].
+/// The first scalar code past the machine's (0-127): see [`Reg`]. Only
+/// scalar ALU instructions (`Fields::Sop`, where `build` writes parked codes
+/// into moves) may carry it and the codes above it; elsewhere the IR refuses
+/// them.
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
@@ -159,7 +162,28 @@ impl Inst {
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
+///
+/// The IR is the program's alone but for one step: on a host of 32-lane waves
+/// ([`crate::emit::host_uses_wave32`]) a scalar pair parked in lanes that hold other scalars
+/// elsewhere moves as a pair ([`unspill`], [`site_pairs`]; #432, for the tiled shadow programs
+/// there). A host of 64-lane waves gets the IR it had before that, to the byte of its DXIL,
+/// until the step has been measured on such a host. Every translation builds its IR once
+/// (`spill::build`), before any form of the program is tried, so the answer is the host's
+/// (lane pairs, which lower as for 64 lanes, come later). The host's wave is part of every
+/// shader cache key. #432's other IR changes are in the stripped forms
+/// ([`without_early_outs`], [`without_skips`]), which only a 32-lane host makes
+/// (`emit::emit_forms`).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    build_on(code, wave64, vgprs, crate::emit::host_uses_wave32())
+}
+
+/// [`build`] for a host of 32-lane waves (`host_wave32`) or any other.
+pub(crate) fn build_on(
+    code: &[u8],
+    wave64: bool,
+    vgprs: u16,
+    host_wave32: bool,
+) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -182,7 +206,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &leaders, &flows, wave64, lanes, vgprs);
+    let webs = host_wave32.then_some(flows.as_slice());
+    let parked = unspill(&mut list, &leaders, webs, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -267,7 +292,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
+/// names, then codes from [`PARKED`] up, which name no machine register), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -282,11 +307,13 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// scalars elsewhere (the compiler reuses lanes) has such pairs all the same, one by one: a
 /// save of a pair into two lanes and the restores that read exactly that save, with no write
 /// to the lanes on the way ([`site_pairs`]; ported from our VIctory commit 077f9da, Bruno
-/// Magalhães).
+/// Magalhães). Those are looked for only with `flows` (each instruction's way on): [`build`]
+/// gives them on a host of 32-lane waves. Without them every such lane moves one scalar at a
+/// time, as all did before #432.
 fn unspill(
     list: &mut [gfx10::Instruction],
     leaders: &[usize],
-    flows: &[Flow],
+    flows: Option<&[Flow]>,
     wave64: bool,
     lanes: u8,
     vgprs: u16,
@@ -475,33 +502,57 @@ fn unspill(
         codes.push(((reg, lane), c));
         codes.push(((reg, lane + 1), c + 1));
     }
-    let graph = BlockGraph::new(list, leaders, flows);
-    let candidates: Vec<(u8, u32)> = slots
-        .iter()
-        .copied()
-        .filter(|&(reg, lane)| {
-            let near = [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
-            wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
-        })
-        .collect();
-    let mut webs = site_webs(&candidates, &parks, &partner, &graph);
-    for web in &mut webs {
-        let Some(c) = take_pair(&mut free) else {
-            return Vec::new();
-        };
-        web.code = c;
-    }
-    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
-    for &slot in &slots {
-        if codes.iter().any(|c| c.0 == slot) {
-            continue;
+    let mut webs = match flows {
+        Some(flows) => {
+            let graph = BlockGraph::new(list, leaders, flows);
+            let candidates: Vec<(u8, u32)> = slots
+                .iter()
+                .copied()
+                .filter(|&(reg, lane)| {
+                    let near =
+                        [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
+                    wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
+                })
+                .collect();
+            site_webs(&candidates, &parks, &partner, &graph)
         }
-        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c]) else {
-            return Vec::new();
-        };
-        free[c] = false;
-        codes.push((slot, c as u8));
-    }
+        None => Vec::new(),
+    };
+    // A code of its own for every parked lane that has none yet, from the codes `left` has free.
+    let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
+        let mut out = Vec::new();
+        for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
+            let c = (108..=123)
+                .chain((0..105).rev())
+                .chain(past..255)
+                .find(|&c| left[c])?;
+            left[c] = false;
+            out.push((slot, c as u8));
+        }
+        Some(out)
+    };
+    // The webs take their pairs first. If they don't all get one, or leave a lane without a
+    // code, no web keeps any: their sites move one scalar at a time like the others.
+    let mut after_webs = free;
+    let web_codes: Option<Vec<u8>> = webs.iter().map(|_| take_pair(&mut after_webs)).collect();
+    let fitted = web_codes.and_then(|c| Some((c, single_codes(after_webs)?)));
+    let singles = match fitted {
+        Some((web_codes, singles)) => {
+            for (web, c) in webs.iter_mut().zip(web_codes) {
+                web.code = c;
+            }
+            singles
+        }
+        None => {
+            webs.clear();
+            let Some(singles) = single_codes(free) else {
+                return Vec::new();
+            };
+            singles
+        }
+    };
+    codes.extend(singles);
+    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
     let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction {
@@ -1068,11 +1119,13 @@ fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
     }
 }
 
-/// Whether the stripped forms of the program being translated keep the branches they leave
-/// out as marks and keep a wave with no lane left there from the region behind them: for the
-/// programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The stripped forms of other
-/// programs leave such a wave to walk the region like any other (its scalar loads and loops on
-/// whatever its registers hold).
+/// Whether the stripped forms of the program being translated keep the `s_cbranch_execz`
+/// branches they leave out as marks and keep a wave with no lane left there from the region
+/// behind them: for the programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The
+/// stripped forms of other programs leave such a wave to walk the region like any other (its
+/// scalar loads and loops on whatever its registers hold). An early-out over a far jump
+/// (`s_cbranch_execnz`, [`early_out_continuation`]) has no mark either way: a wave with no
+/// lane left there walks the rest of the program.
 pub(crate) fn gone_on() -> bool {
     GONE.get()
 }
@@ -2254,8 +2307,10 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
+    // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
+    let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2575,15 +2630,22 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 }
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// `scc` or `lds_direct` reads the register behind it. Scalar codes from
+/// [`PARKED`] up name parked scalars only where `allow_parked` says so.
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            // scalar (`unspill`) within those past them. An 8-bit VALU scalar
+            // destination can encode a code past the machine's, which names
+            // no register.
+            let limit = match code {
+                ..PARKED => 128,
+                _ if allow_parked => 256,
+                _ => return Err(()),
+            };
             if end > limit {
                 return Err(());
             }

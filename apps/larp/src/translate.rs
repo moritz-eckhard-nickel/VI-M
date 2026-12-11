@@ -182,7 +182,6 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    // `LARP_HOST_NVIDIA=1`: translate as for an NVIDIA host (`USER_ZERO`, #2811).
     let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
         let s = v.trim();
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")

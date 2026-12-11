@@ -250,7 +250,7 @@ pub(crate) fn take_run_own() -> bool {
 /// order does not matter, the places of [`TITLE`] when [`prime`] placed it
 /// whole, and with how many it placed when the driver refused one. A run
 /// then never reads the manifest of one that placed a different number.
-#[allow(dead_code)] // VI-M: larp's warm manifest (super::manifest) is not in VI-M
+#[allow(dead_code)] // VI-M: unused while larp's warm manifest (super::manifest) is not built in
 pub(crate) fn identity() -> Vec<u8> {
     let Some(made) = MADE.get() else {
         return b"unordered".to_vec();

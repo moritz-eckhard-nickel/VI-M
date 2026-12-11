@@ -9,8 +9,8 @@
         "fr-LU"
     ],
     "messages": {
+        "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : {0}",
         "advisor.low_vram_4k": "[advisor] {0} Go de mémoire vidéo et la sortie 4K par défaut du jeu : attendez-vous à peu d'images par seconde. Mettez resolution = 1920x1080 avec upscaler = dlss ou fsr dans data/<title>/settings.ini, ou choisissez-le dans le menu F10 (voir docs/low-vram-preset.md). LARP_NO_ADVISOR=1 le masque.",
-        "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).",
         "advisor.ram_below_rated": "[advisor] La RAM fonctionne à {0} MT/s (nominale {1} MT/s — XMP/EXPO semble désactivé dans le BIOS).",
         "controls.about.keyboard_driving": "Activée, W/S contrôlent l'accélérateur et le frein des voitures, bateaux et motos.",
@@ -202,6 +202,8 @@
         "menu.choice.auto": "auto",
         "menu.choice.balanced": "équilibré",
         "menu.choice.boost": "boost",
+        "menu.choice.centered": "centré",
+        "menu.choice.custom": "personnalisé",
         "menu.choice.full": "complet",
         "menu.choice.high": "élevé",
         "menu.choice.low": "bas",
@@ -211,6 +213,8 @@
         "menu.choice.on": "activé",
         "menu.choice.performance": "performance",
         "menu.choice.quality": "qualité",
+        "menu.choice.screen_edges": "bords de l’écran",
+        "menu.choice.special": "spécial",
         "menu.choice.ultra": "ultra",
         "menu.choice.ultra_performance": "ultra performance",
         "menu.choice.ultra_quality": "ultra qualité",
