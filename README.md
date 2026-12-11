@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 44** (tag `vim-44`).
+Current version: **VI-M 45** (tag `vim-45`).
 
 ---
 
@@ -36,6 +36,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-45` | larp main to de4ae5b48: reused title-memory walk buffers (#3091), frame line copy time in ns (#4909), radar viewport follows the screen-edge layout (#4681), guards #4927, #3557, #2232, localized startup reasons (#5878), caps probe tool (#3037) |
 | `vim-44` | larp main to 77482fb12: lock-free per-thread cache for the added recording threads (#2697), session and total playtime in F10 (#3649), F9 VRAM target (#2220), frame generation counts only accepted presents (#5120), stall stacks at the first report (#5891), warm-start log line (#2993), #5126, #5894 |
 | `vim-43` | larp #5409 (batched region checks of table constant fills, larp's form of VI-M's batching), #2783 (window erased black at start), #4215 (F10 Controls default hint), PRs #5876, #5872 |
 | `vim-42` | larp main to 3e9fdb0dd: fewer CPU allocations (#3004, #3010, #3756), SLFG frees evicted inputs (#4409), the title's last two static samplers (#3431), RT meshlet bounds and NaN guards (#2004), Through layout checks (#1998); env switch parsing PRs #5847, #5852, #5856, #5861, #5862, #5863 |
