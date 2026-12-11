@@ -411,8 +411,13 @@ fn labels_for_with(
                     control,
                     C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight
                 );
+                // VI-M: with the pictures the right stick is the mouse, even
+                // where larp binds keyboard keys to it (I, J, K, L): a key
+                // there showed J at the trunk break-in.
+                if mouse_icons && moved {
+                    return Some(MOVE_LABEL);
+                }
                 keys.find_map(label)
-                    .or_else(|| (mouse_icons && moved).then_some(MOVE_LABEL))
             }
             None => label(fallback_key(control)),
         })
@@ -2082,6 +2087,17 @@ mod tests {
         // all four directions; without pictures the gamepad picture stays.
         let look = [PadControl::RightStickUp, PadControl::RightStickLeft, PadControl::RightStickDown, PadControl::RightStickRight];
         assert_eq!(labels_for_with(Some(bound), &look, true), Some(vec!["\u{E108}"]));
+        // With keys bound to the right stick (larp's I, J, K, L) the mouse
+        // picture still shows, once.
+        let keyed = vec![
+            (PadControl::RightStickUp, vec![b'I']),
+            (PadControl::RightStickDown, vec![b'K']),
+            (PadControl::RightStickLeft, vec![b'J']),
+            (PadControl::RightStickRight, vec![b'L']),
+        ];
+        assert_eq!(labels_for_with(Some(&keyed), &look, true), Some(vec!["\u{E108}"]));
+        assert_eq!(labels_for_with(Some(&keyed), &[PadControl::RightStickLeft], true), Some(vec!["\u{E108}"]));
+        assert_eq!(labels_for_with(Some(&keyed), &[PadControl::RightStickLeft], false), Some(vec!["J"]));
         assert_eq!(labels_for_with(Some(bound), &[PadControl::RightStickUp], false), None);
         // The pad's left and right together are the wheel.
         let sides = vec![(PadControl::Left, vec![0x25]), (PadControl::Right, vec![0x27])];
