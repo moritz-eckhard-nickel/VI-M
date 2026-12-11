@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 46.1** (tag `vim-46.1`).
+Current version: **VI-M 46.2** (tag `vim-46.2`).
 
 ---
 
@@ -36,6 +36,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-46.2` | Q/E single-stick drag starts only after a deliberate mouse pull (holding Q to drink walked sideways) |
 | `vim-46.1` | right-stick prompt icons show the mouse again, not larp's new I/J/K/L keys (trunk break-in showed J) |
 | `vim-46` | **larp main merged** (de4ae5b48, 660 commits): VI-M is level with upstream larp again; VI-M's own pieces kept (Q/E sticks, Esc pause, deferred record workers, raw mouse thread, hitchcpu, mods, playtime). Shader cache rebuilds once |
 | `vim-45` | larp main to de4ae5b48: reused title-memory walk buffers (#3091), frame line copy time in ns (#4909), radar viewport follows the screen-edge layout (#4681), guards #4927, #3557, #2232, localized startup reasons (#5878), caps probe tool (#3037) |

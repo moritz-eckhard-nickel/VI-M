@@ -1,4 +1,4 @@
-VI-M 46.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 46.2 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,11 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 46.2 (11.12. nachts): wie 46.1, nur ein Fix.
+  - Q oder E halten steuert den Stick erst, wenn du die Maus deutlich ziehst.
+    Vorher lief Jason beim Trinken (Q) zur Seite. Kein Shader-Neubau.
+  - Start: VI-M-46.2-starten.cmd.
 
 VI-M 46.1 (11.12. abends): wie VI-M 46, nur ein Fix.
   - Tastenbilder fuer den rechten Stick zeigen wieder die Maus statt J

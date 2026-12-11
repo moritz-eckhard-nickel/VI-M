@@ -53,3 +53,15 @@ Taste statt des Maus-Bilds. Jetzt zeigt jedes Bild des rechten Sticks mit
 `prompts.rs`, larp-game 110 gruen. Kein Shader-Neubau (Uebersetzer unveraendert).
 Nur das Exe (DC66A0E3...) und der Starter `VI-M-46.1-starten.cmd`; Titel ueber
 `VIM_LARP_WINDOW_NAME`.
+
+## VI-M 46.2
+
+Moritz (46.1, Getraenk in der Hand): Q druecken liess Jason nach links oder rechts laufen statt
+zu trinken. Mit `LARP_QE_STICKS` begann das Ziehen des linken Sticks schon nach 2 Mauszaehlern
+in einer Abfrage; die Hand bewegt die Maus beim Halten immer etwas. Jetzt startet das Ziehen
+erst, wenn die Maus seit dem Druecken 200 Zaehler gewandert ist (halbe Ziehweite); darunter
+bleibt Q seine eigene Aktion. Test in `mouse.rs` (82 Maus-Tests gruen). Kein Shader-Neubau.
+Exe 79C45A64..., Starter `VI-M-46.2-starten.cmd`.
+
+Absturz 11.12. 20:29 (46.1, nach 33 min): Zugriffsfehler im NVIDIA-Treiber (nvwgf2umx.dll)
+beim Present; kein larp-Fehler davor, Karte 7,8/11,3 GB. Einzelfall, beobachten.
