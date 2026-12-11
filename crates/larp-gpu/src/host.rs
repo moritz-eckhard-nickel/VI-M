@@ -1163,8 +1163,9 @@ mod oversized_generation_tests {
             oversized_generation_warning((1920, 1080), (2560, 1440), OFFERED),
             None
         );
+    }
 
-/// `frames_generated` is reached only after a frame is generated, so the
+    /// `frames_generated` is reached only after a frame is generated, so the
     /// states where it must say nothing are the ones before that: no window,
     /// no output size, and the once-per-run latch. The message itself is the
     /// helper's, covered above and by the sizing tests.
@@ -1186,7 +1187,6 @@ mod oversized_generation_tests {
         // most once, and nothing here asserts on the log text.
         OUTPUT_SIZE.store(((3840u64) << 32) | 2160, Ordering::Relaxed);
         frames_generated();
-    }
     }
 }
 
