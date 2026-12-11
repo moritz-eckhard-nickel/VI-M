@@ -27,6 +27,7 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 use crate::vehicle::Seat;
+use super::scopezoom::ScopeZoom;
 
 #[cfg(windows)]
 mod pad_cursor;
@@ -2422,7 +2423,39 @@ fn ads_multiplier() -> f32 {
 /// equipped weapon read (`crate::vehicle::install`).
 pub fn weapon_read_wanted() -> bool {
     let _ = load_config();
-    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
+    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0 || scope_wheel_zoom()
+}
+
+/// VI-M 48: through a sniper or marksman rifle's scope (aim held), the wheel
+/// zooms (D-pad Up / Down, the title's pad binds) instead of D-pad Left /
+/// Right. On unless `LARP_SCOPE_ZOOM=0`. From Praisser/DarlingLucia v2.3.0
+/// (`scroll_scope_zoom`, 2375e9c).
+fn scope_wheel_zoom() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SCOPE_ZOOM").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "mouse: the wheel zooms through a rifle's scope (LARP_SCOPE_ZOOM)");
+        on
+    })
+}
+
+static SCOPE_ZOOM: Mutex<ScopeZoom> = Mutex::new(ScopeZoom::new());
+
+/// What the wheel presses this poll: the scope's zoom while `zooming`
+/// (D-pad Up / Down, its own pacing), else [`wheel_press`] as before.
+fn wheel_buttons(zooming: bool, wheel_open: bool, radial_panels: bool, now: u64) -> u32 {
+    let mut zoom = SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner());
+    if zooming {
+        WHEEL_GAP.store(false, Ordering::Relaxed);
+        let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+        return match zoom.poll(wheel, now) {
+            1 => UP,
+            -1 => DOWN,
+            _ => 0,
+        };
+    }
+    zoom.reset();
+    wheel_scroll_buttons(wheel_press(), wheel_open, radial_panels)
 }
 
 /// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
@@ -3980,8 +4013,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT_SHOULDER;
     }
 
-    let wheel = wheel_press();
-    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -3991,6 +4022,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    // A zooming scope takes the wheel (DarlingLucia): the weapon is read only
+    // while aim is held on foot.
+    let zooming = scope_wheel_zoom()
+        && left_trigger > 0.5
+        && !wheel_open
+        && !map_open
+        && !driving
+        && !flying
+        && crate::vehicle::seat() == Seat::None
+        && crate::vehicle::equipped_weapon_hash().is_some_and(crate::vehicle::is_scoped_rifle);
+    buttons |= wheel_buttons(zooming, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed), super::now());
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
