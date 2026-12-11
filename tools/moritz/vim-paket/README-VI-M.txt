@@ -10,7 +10,7 @@ Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Dat
 VI-M 44 (11.12. nachmittags): larp-Fixes, sonst wie VI-M 43.
   - Weniger Sperren bei den zusaetzlichen Aufnahme-Threads (CPU, #2697).
   - F10 zeigt deine Spielzeit (Sitzung und gesamt); die Summe steht in
-    data952987A\playtime.txt (#3649). F9 nennt das VRAM-Ziel (#2220).
+    data\7952987A\playtime.txt (#3649). F9 nennt das VRAM-Ziel (#2220).
   - VI-M-44exp1-starten.cmd = Maus-Thread an.
   - Kein fps-Unterschied im Autotest. Zurueck: VI-M-43-starten.cmd.
 
