@@ -745,6 +745,18 @@ pub fn equipped_weapon_hash() -> Option<u32> {
     unsafe { equipped_weapon_hash_in(base) }
 }
 
+/// The rifles whose scope has a zoom of its own, by name hash: the sniper
+/// rifle, the heavy sniper and its Mk II, the marksman rifle and its Mk II,
+/// and a scoped rifle of build 1.0.2.1 whose scope zooms from 18 to under 9
+/// degrees. From Praisser/DarlingLucia v2.3.0 (2375e9c).
+const SCOPED_RIFLES: [u32; 6] =
+    [0x05fc_3c11, 0x0c47_2fe2, 0x0a91_4799, 0xc734_385a, 0x6a6c_02e0, 0x26ce_0483];
+
+/// Whether `weapon` ([`equipped_weapon_hash`]) is one of [`SCOPED_RIFLES`].
+pub fn is_scoped_rifle(weapon: u32) -> bool {
+    SCOPED_RIFLES.contains(&weapon)
+}
+
 /// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
 /// `Some(false)` when holding a weapon, or `None` when unknown / out of play.
 pub fn is_unarmed() -> Option<bool> {
