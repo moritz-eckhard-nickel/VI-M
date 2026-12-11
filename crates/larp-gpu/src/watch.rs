@@ -1691,6 +1691,99 @@ impl Spans {
     }
 }
 
+/// Changes of title memory's mapping in [`SPANS`], waiting or under way:
+/// a reader that finds none after showing itself in its [`ReaderSlot`]
+/// reads without [`SPANS`]' lock. Ported from VictoryX-dev/Revive 26093dd
+/// (#58, VictoryX-dev and Szabolcs05).
+#[repr(align(64))]
+struct ActiveChanges(std::sync::atomic::AtomicU32);
+
+static ACTIVE_CHANGES: ActiveChanges = ActiveChanges(std::sync::atomic::AtomicU32::new(0));
+
+/// Threads that can read without the lock at once; more take the lock.
+const READER_SLOTS: usize = 64;
+
+/// One thread's sign that it reads title memory in place, on a cache line
+/// of its own.
+#[repr(align(64))]
+struct ReaderSlot {
+    /// Non-zero while its thread holds a lock-free [`Reading`].
+    active: std::sync::atomic::AtomicU32,
+    /// Owned by a live thread (given back when it ends).
+    claimed: std::sync::atomic::AtomicBool,
+}
+
+static READER_SLOTS_TABLE: [ReaderSlot; READER_SLOTS] = [const {
+    ReaderSlot { active: std::sync::atomic::AtomicU32::new(0), claimed: std::sync::atomic::AtomicBool::new(false) }
+}; READER_SLOTS];
+
+struct ReaderSlotLease(Option<usize>);
+
+impl Drop for ReaderSlotLease {
+    fn drop(&mut self) {
+        if let Some(i) = self.0 {
+            READER_SLOTS_TABLE[i].claimed.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static READER_LEASE: ReaderSlotLease = {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        ReaderSlotLease(
+            READER_SLOTS_TABLE
+                .iter()
+                .position(|slot| slot.claimed.compare_exchange(false, true, AcqRel, Relaxed).is_ok()),
+        )
+    };
+}
+
+/// Whether reads in place may skip [`SPANS`]' lock (`LARP_FAST_READS=0`
+/// takes it for every read, as before).
+fn fast_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FAST_READS").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "title memory: reads in place without the lock while nothing remaps (LARP_FAST_READS)");
+        on
+    })
+}
+
+/// A lock-free [`Reading`]: this thread's slot shown, then no change seen
+/// (SeqCst on both sides, so a change either sees the slot or the reader
+/// sees the change). `None` while a change waits or runs, when this thread
+/// already reads lock-free (a nested read), or without a slot.
+#[inline]
+fn try_fast_read() -> Option<Reading> {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    if !fast_reads() {
+        return None;
+    }
+    let i = READER_LEASE.try_with(|lease| lease.0).ok().flatten()?;
+    let slot = &READER_SLOTS_TABLE[i];
+    if slot.active.load(Relaxed) != 0 {
+        return None;
+    }
+    slot.active.store(1, SeqCst);
+    if ACTIVE_CHANGES.0.load(SeqCst) == 0 {
+        return Some(Reading { inner: ReadingInner::Fast(i), _not_send: std::marker::PhantomData });
+    }
+    release_fast_slot(i);
+    None
+}
+
+#[inline]
+fn release_fast_slot(i: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    READER_SLOTS_TABLE[i].active.store(0, SeqCst);
+    if ACTIVE_CHANGES.0.load(SeqCst) != 0 {
+        let s = spans();
+        if s.waiting > 0 {
+            SPANS_LEFT.notify_all();
+        }
+    }
+}
+
 /// A read's or a change's place in [`SPANS`] (its number, and whether a
 /// change), given up when dropped.
 struct Span(u64, bool);
@@ -1700,6 +1793,7 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            ACTIVE_CHANGES.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -1880,8 +1974,10 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        ACTIVE_CHANGES.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
+            || READER_SLOTS_TABLE.iter().any(|r| r.active.load(std::sync::atomic::Ordering::SeqCst) != 0)
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
         }
@@ -1898,32 +1994,56 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     }
 }
 
+enum ReadingInner {
+    Fast(usize),
+    Slow(#[allow(dead_code)] Span),
+}
+
+impl Drop for ReadingInner {
+    fn drop(&mut self) {
+        if let ReadingInner::Fast(i) = *self {
+            release_fast_slot(i);
+        }
+    }
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+/// Bound to its thread (not `Send`), as its lock-free slot is.
+pub struct Reading {
+    #[allow(dead_code)]
+    inner: ReadingInner,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
 /// memory found mapped stays mapped. Not to be taken twice by one thread,
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
+    if let Some(fast) = try_fast_read() {
+        return fast;
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading { inner: ReadingInner::Slow(s.read(at, end)), _not_send: std::marker::PhantomData }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping of those bytes (or waits to), for a caller
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
+    if let Some(fast) = try_fast_read() {
+        return Some(fast);
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading { inner: ReadingInner::Slow(s.read(at, end)), _not_send: std::marker::PhantomData })
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -3282,5 +3402,24 @@ mod tests {
             "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
             old_writes_ms / new_writes_ms
         );
+    }
+
+    #[test]
+    fn a_nested_read_falls_back_and_both_give_their_slot_back() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A thread of its own: its slot is its own, whatever other tests hold.
+        std::thread::spawn(|| {
+            let outer = title_memory_reading_now(0x7100_0000, 4096).expect("outer read");
+            let inner = title_memory_reading_now(0x7100_1000, 4096).expect("nested read, by the lock");
+            assert!(matches!(outer.inner, ReadingInner::Fast(_)) || !fast_reads());
+            assert!(matches!(inner.inner, ReadingInner::Slow(_)));
+            let ReadingInner::Fast(i) = outer.inner else { return };
+            drop(inner);
+            assert_eq!(READER_SLOTS_TABLE[i].active.load(SeqCst), 1);
+            drop(outer);
+            assert_eq!(READER_SLOTS_TABLE[i].active.load(SeqCst), 0);
+        })
+        .join()
+        .unwrap();
     }
 }

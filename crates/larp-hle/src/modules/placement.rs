@@ -565,12 +565,65 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// [`title_priority`], then [`capped_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| !title_priorities_on(std::env::var("LARP_TITLE_PRIORITIES").ok().as_deref()));
     let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = capped_priority(priority, title_priority_max());
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority)
+}
+
+/// The highest priority a title thread is given on a CPU of 12 or fewer
+/// logical processors: above normal (+1), so the title's highest-priority
+/// workers cannot starve the layer's recording and submitting threads
+/// (`LARP_TITLE_PRIORITY_MAX`: a number from -2 to 15, or `off`; larger CPUs
+/// unclamped). Ported from skuza-oss/vodka a89d025 (MiniXS #501).
+fn title_priority_max() -> Option<i32> {
+    static MAX: OnceLock<Option<i32>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let max = priority_max_for(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref(), logical);
+        tracing::info!(?max, logical, "title thread priority cap (LARP_TITLE_PRIORITY_MAX)");
+        max
+    })
+}
+
+/// [`title_priority_max`] for the setting `raw` on `logical` processors.
+fn priority_max_for(raw: Option<&str>, logical: usize) -> Option<i32> {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") => None,
+        Some(s) if s.parse::<i32>().is_ok() => s.parse::<i32>().ok().map(|v| v.clamp(-2, 15)),
+        _ => (logical <= 12).then_some(1),
+    }
+}
+
+/// `priority` under `max`, except time critical (15 and up), which the
+/// title's real-time audio mixer keeps (vodka v0.5.1: lowering it crackled).
+fn capped_priority(priority: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if priority < TIME_CRITICAL && priority > max => max,
+        _ => priority,
+    }
+}
+
+#[cfg(test)]
+mod priority_cap_tests {
+    use super::{capped_priority, priority_max_for};
+
+    #[test]
+    fn six_core_cpus_cap_title_threads_but_keep_time_critical() {
+        assert_eq!(priority_max_for(None, 12), Some(1));
+        assert_eq!(priority_max_for(None, 16), None);
+        assert_eq!(priority_max_for(Some("off"), 12), None);
+        assert_eq!(priority_max_for(Some(" 2 "), 12), Some(2));
+        assert_eq!(priority_max_for(Some("99"), 12), Some(15));
+        assert_eq!(capped_priority(2, Some(1)), 1);
+        assert_eq!(capped_priority(0, Some(1)), 0);
+        assert_eq!(capped_priority(15, Some(1)), 15);
+        assert_eq!(capped_priority(2, None), 2);
+    }
 }
 
 /// `LARP_TITLE_PRIORITIES` as given: on only for `1` or `on`.
