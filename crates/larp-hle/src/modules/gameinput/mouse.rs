@@ -3527,19 +3527,26 @@ fn pair_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
 }
 
 /// VI-M (`LARP_QE_STICKS=1`): one of the two `both_sticks_drag` keys (Q, E)
-/// held alone drags its own stick once the mouse moves while it is held: the
-/// first key the left stick, the second the right. A tap without the mouse
-/// moving keeps the key's own action (cover, use).
+/// held alone drags its own stick once the mouse has moved far while it is
+/// held: the first key the left stick, the second the right. Holding the key
+/// with the mouse still or only nudged keeps the key's own action (cover,
+/// use, drinking).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SingleDrag {
     left: bool,
     right: bool,
+    /// Mouse counts moved since each key went down, before its drag started.
+    travel: [u32; 2],
 }
 
-static SINGLE_DRAG: Mutex<SingleDrag> = Mutex::new(SingleDrag { left: false, right: false });
+static SINGLE_DRAG: Mutex<SingleDrag> = Mutex::new(SingleDrag { left: false, right: false, travel: [0, 0] });
 
-/// Mouse counts in one poll that start a single-key drag (below: a tap's jitter).
-const SINGLE_DRAG_MOVE: u32 = 2;
+/// Mouse counts (|dx| + |dy|, summed while the key is held) that start a
+/// single-key drag. VI-M 46.2: was 2 counts in one poll, so the hand's small
+/// motion while holding Q to drink pushed the left stick and Jason walked
+/// sideways (Moritz, 2026-12-11). 200 counts is half the drag range
+/// (`stick_drag_range`, 400): a deliberate pull.
+const SINGLE_DRAG_START: u32 = 200;
 
 /// Whether `LARP_QE_STICKS` is on (read once).
 fn qe_sticks() -> bool {
@@ -3553,17 +3560,26 @@ fn qe_sticks() -> bool {
     })
 }
 
-/// The single-key drag after this poll: `held` the pair's two keys, `moved`
-/// whether the mouse moved, `allowed` whether a single-key drag may run
-/// (on foot, captured, no map or wheel). Both keys held is the pair drag.
-fn advance_single_drag(was: SingleDrag, held: [bool; 2], moved: bool, allowed: bool) -> SingleDrag {
+/// The single-key drag after this poll: `held` the pair's two keys, `motion`
+/// the mouse counts of this poll (|dx| + |dy|), `allowed` whether a
+/// single-key drag may run (on foot, captured, no map or wheel). A key's drag
+/// starts once its motion since the key went down reaches
+/// [`SINGLE_DRAG_START`]. Both keys held is the pair drag.
+fn advance_single_drag(was: SingleDrag, held: [bool; 2], motion: u32, allowed: bool) -> SingleDrag {
     if !allowed || (held[0] && held[1]) {
         return SingleDrag::default();
     }
-    SingleDrag {
-        left: held[0] && (was.left || moved),
-        right: held[1] && (was.right || moved),
+    let was_on = [was.left, was.right];
+    let mut travel = [0u32; 2];
+    let mut on = [false; 2];
+    for i in 0..2 {
+        if !held[i] {
+            continue;
+        }
+        on[i] = was_on[i] || was.travel[i].saturating_add(motion) >= SINGLE_DRAG_START;
+        travel[i] = if on[i] { 0 } else { was.travel[i].saturating_add(motion) };
     }
+    SingleDrag { left: on[0], right: on[1], travel }
 }
 
 /// The keys whose own binding is off this poll: a held pair drag's, and
@@ -3729,11 +3745,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         [first, second] if qe_sticks() => {
             let allowed = drag_ok && driving_seat == Seat::None && !flying && !wheel_open;
             let held = [bound_vk_held(keys, mb, first), bound_vk_held(keys, mb, second)];
-            let moved = RAW_DX.load(Ordering::Relaxed).unsigned_abs()
-                + RAW_DY.load(Ordering::Relaxed).unsigned_abs()
-                >= SINGLE_DRAG_MOVE;
+            let motion = RAW_DX
+                .load(Ordering::Relaxed)
+                .unsigned_abs()
+                .saturating_add(RAW_DY.load(Ordering::Relaxed).unsigned_abs());
             let mut slot = SINGLE_DRAG.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = advance_single_drag(*slot, held, moved, allowed);
+            *slot = advance_single_drag(*slot, held, motion, allowed);
             *slot
         }
         _ => SingleDrag::default(),
@@ -4620,16 +4637,32 @@ mod tests {
         // The hotwiring prompt shows Q (left stick) and E (right stick).
         assert_eq!(hotwire_keys_of(&b), Some(*b"QE"));
 
-        // VI-M (LARP_QE_STICKS): one key alone drags its stick once the mouse moves.
+        // VI-M (LARP_QE_STICKS): one key alone drags its stick once the mouse
+        // has moved far (SINGLE_DRAG_START) while it is held.
         let none = SingleDrag::default();
-        assert_eq!(advance_single_drag(none, [true, false], false, true), none, "a tap keeps its own action");
-        let left = advance_single_drag(none, [true, false], true, true);
-        assert_eq!(left, SingleDrag { left: true, right: false });
-        assert_eq!(advance_single_drag(left, [true, false], false, true), left, "latched while held");
-        assert_eq!(advance_single_drag(left, [false, false], false, true), none);
-        assert_eq!(advance_single_drag(none, [false, true], true, true), SingleDrag { left: false, right: true });
-        assert_eq!(advance_single_drag(left, [true, true], true, true), none, "both held is the pair drag");
-        assert_eq!(advance_single_drag(left, [true, false], true, false), none, "not in a seat");
+        let far = SINGLE_DRAG_START;
+        assert_eq!(advance_single_drag(none, [true, false], 0, true), none, "a tap keeps its own action");
+        let left = advance_single_drag(none, [true, false], far, true);
+        assert_eq!(left, SingleDrag { left: true, right: false, travel: [0, 0] });
+        assert_eq!(advance_single_drag(left, [true, false], 0, true), left, "latched while held");
+        assert_eq!(advance_single_drag(left, [false, false], 0, true), none);
+        assert_eq!(
+            advance_single_drag(none, [false, true], far, true),
+            SingleDrag { left: false, right: true, travel: [0, 0] }
+        );
+        assert_eq!(advance_single_drag(left, [true, true], far, true), none, "both held is the pair drag");
+        assert_eq!(advance_single_drag(left, [true, false], far, false), none, "not in a seat");
+        // Moritz 2026-12-11: holding Q to drink with the hand moving a little
+        // must not walk Jason sideways: small motion piles up below the start.
+        let mut drink = none;
+        for _ in 0..20 {
+            drink = advance_single_drag(drink, [true, false], 5, true);
+        }
+        assert!(!drink.left, "100 counts of nudging is still the key's own action");
+        assert_eq!(drink.travel, [100, 0]);
+        let pulled = advance_single_drag(drink, [true, false], 100, true);
+        assert!(pulled.left, "a deliberate pull starts the drag");
+        assert_eq!(advance_single_drag(drink, [false, false], 0, true), none, "letting go forgets the motion");
 
         // Hotwiring: both sticks inward, the mouse moves them up and down only.
         let (h, l, r) = hotwire_sticks(None, 0.0, 400.0, false);
