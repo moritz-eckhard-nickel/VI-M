@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 41** (tag `vim-41`).
+Current version: **VI-M 42** (tag `vim-42`).
 
 ---
 
@@ -36,6 +36,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-42` | larp main to 3e9fdb0dd: fewer CPU allocations (#3004, #3010, #3756), SLFG frees evicted inputs (#4409), the title's last two static samplers (#3431), RT meshlet bounds and NaN guards (#2004), Through layout checks (#1998); env switch parsing PRs #5847, #5852, #5856, #5861, #5862, #5863 |
 | `vim-41` | larp #1274 (padded numeric env values are read), #5840 (volumetrics_quality locale messages) |
 | `vim-40` | larp release v1.3.1 (#5804): FOV rows, vignette / film grain / lens flare switches, opt-in weather fix, Tab + Q item wheel at the wheel, alias pool priority (#4650, #4585), no double shader compiles (#4434); VI-M rows and rules kept |
 | `vim-39` | larp #4359 (title DLL imports stay inside the title folder), #2265 (crash handler path clamp), #3303 (warn on unparsable LARP_LOG) |

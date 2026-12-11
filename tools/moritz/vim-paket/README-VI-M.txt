@@ -1,4 +1,4 @@
-VI-M 41 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 42 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 42 (11.12. vormittags): 27 neue larp-Fixes, sonst wie VI-M 41.
+  - Weniger kleine CPU-Arbeit (copystat, Marker, FSR), Frame-Generation gibt
+    alte Eingaben frei, zwei fehlende Sampler: weniger Neukompilieren beim Start.
+  - Raytracing robuster (Grenzpruefung, NaN-Ecken), Textur-Layouts geprueft.
+  - VI-M-42exp1-starten.cmd = Maus-Thread an.
+  - Kein fps-Unterschied. Zurueck: VI-M-41-starten.cmd.
 
 VI-M 41 (11.12. morgens): zwei kleine Fixes aus larp, sonst wie VI-M 40.
   - Zahlen in LARP_-Schaltern mit Leerzeichen werden gelesen (#1274),
