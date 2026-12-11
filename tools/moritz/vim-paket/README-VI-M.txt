@@ -1,4 +1,4 @@
-VI-M 39 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 40 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 40 (11.12. morgens): larps neues Release v1.3.1 ist drin.
+  - F10: Sichtfeld (FOV), Vignette/Filmkorn/Linsenreflexe abschaltbar, Wetter-Fix (aus).
+    Standard bleibt wie das Spiel, solange du nichts umstellst.
+  - Maus/Tastatur: Tab + Q wechselt das Rad auch im Auto; Strg ist B in Kino-Kamera.
+  - Alles von VI-M 39 bleibt (VI-M-40exp1-starten.cmd = Maus-Thread an).
+  - Kein fps-Unterschied. Zurueck: VI-M-39-starten.cmd.
 
 VI-M 39 (11.12. frueh): drei kleine Sicherheits-/Stabilitaets-Fixes aus larp.
   - Loader nimmt Spiel-DLLs nur aus dem Spielordner (#4359), Absturzbericht geht
