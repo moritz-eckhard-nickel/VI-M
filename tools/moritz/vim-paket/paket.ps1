@@ -16,7 +16,7 @@ param(
     [string]$To = 'E:\gta6\VI-M-spiel',
     [string]$From = 'E:\gta6\larp-v1.1.8-windows-nvidia-FULL\Larp',
     [string]$DataFrom = '',
-    [string]$Label = 'VI-M 46',
+    [string]$Label = 'VI-M 47',
     [string]$Exe = '',
     [switch]$NoCacheCopy
 )

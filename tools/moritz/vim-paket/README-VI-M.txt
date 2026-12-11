@@ -1,4 +1,4 @@
-VI-M 46.2 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 47 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,15 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 47 (11.12. spaet nachts): larp auf dem neuesten Stand + vodka.
+  - 47 neue larp-Aenderungen, darunter 10 Shader-Fixes: der erste Start baut die Shader
+    neu (~1 Stunde). Der Cache von 46.2 bleibt, zurueck geht ohne Neubau.
+  - Von vodka: schnellere Deskriptor- und Speicher-Pfade (weniger CPU).
+  - Der Ladecache bleibt (VI-M behaelt seinen Textur-Decoder).
+  - Start: VI-M-47-starten.cmd. Zurueck: VI-M-46.2-starten.cmd.
+  - VI-M-47exp1-starten.cmd: 47 + Join-Wake (weckt die Arbeiter-Threads des Spiels frueher,
+    aus vodka #512). Nur lokal gebaut. Aus mit set VIM_LARP_JOIN_WAKE=0.
 
 VI-M 46.2 (11.12. nachts): wie 46.1, nur ein Fix.
   - Q oder E halten steuert den Stick erst, wenn du die Maus deutlich ziehst.
