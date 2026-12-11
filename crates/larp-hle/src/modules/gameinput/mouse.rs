@@ -4358,7 +4358,7 @@ mod tests {
             let mut spins = 0u32;
             while flag.load(Ordering::Acquire) != round {
                 spins = spins.wrapping_add(1);
-                if spins % 4096 == 0 {
+                if spins.is_multiple_of(4096) {
                     std::thread::yield_now();
                 } else {
                     std::hint::spin_loop();
@@ -4374,7 +4374,7 @@ mod tests {
         // even r, the poll for odd r, so they meet at many points.
         fn delays(round: usize) -> (usize, usize) {
             let d = (round / 2) % 64;
-            if round % 2 == 0 { (d, 0) } else { (0, d) }
+            if round.is_multiple_of(2) { (d, 0) } else { (0, d) }
         }
 
         let _guard = MOUSE_TEST_LOCK
