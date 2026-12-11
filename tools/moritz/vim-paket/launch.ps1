@@ -185,6 +185,10 @@ if ($env:VIM_DEFER_WORKERS) { $env:LARP_DEFER_WORKERS = $env:VIM_DEFER_WORKERS }
 # VI-M 27 (2026-12-10): Q / E held with the mouse moving drag the left / right stick (VI-M 25exp1,
 # Moritz: 'beide gut, einbauen'). Off again: set VIM_LARP_QE_STICKS=0 in a starter.
 $env:LARP_QE_STICKS = '1'
+# VI-M 48 (2026-12-11, his wish): the game's menus and subtitles in German. The title takes its language
+# from the Windows user's locale (en-US on his PC); this tells it de-DE instead, Windows stays as it is.
+# Back to the PC's language: set VIM_LARP_GAME_LANGUAGE=system in a starter (or en-US, fr-FR, ...).
+$env:LARP_GAME_LANGUAGE = 'de-DE'
 # Any other switch from a starter: VIM_LARP_<NAME> becomes LARP_<NAME> (set at the end, below).
 # --- VI-M 17.1 ------------------------------------------------------------------------------------
 # The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and
