@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 36** (tag `vim-36`).
+Current version: **VI-M 37** (tag `vim-37`).
 
 ---
 
@@ -36,6 +36,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-37` | opt-in raw-input thread for the mouse (`LARP_MOUSE_RAW_THREAD=1`, used by `VI-M-37exp1-starten.cmd`), ported from skuza-oss/vodka 79a6612; otherwise as vim-36 |
 | `vim-36` | 10 more upstream merges: #1025 (finals refresh without O(H x F) retain and hot-path allocations), #4011 (barriers keep depth twins and owned textures alive), #3372 (bounded card waits), #3328, #4380 and small fixes |
 | `vim-35` | ~40 single upstream merges from larp's GitHub sync: #4283 (an older frame's thread takes none of a newer frame's pipeline wait budget), #1893, #3669, #2670, #4257, #716, #2911 and stability fixes; no shader-translator changes |
 | `vim-34` | larp #5712; #5706 opt-in submit-ahead worker (`LARP_SUBMIT_AHEAD=1`, used by the 34exp1 starter) |
@@ -84,7 +85,7 @@ VI-M stands on the work of everyone behind **LarpCity**, **CNF's original `larp`
 **[VIctory](https://github.com/Marvisak/VIctory)**, **Darner** and **XCL**. The full credits are in
 larp's README, kept at [`docs/larp-README.md`](docs/larp-README.md#credits-contributors--license).
 
-Since VI-M 33, VI-M also ports CPU work from **[vodka](https://github.com/skuza-oss/vodka)** by
+Since VI-M 33, VI-M also ports CPU and input work (VI-M 37: the raw-input mouse thread) from **[vodka](https://github.com/skuza-oss/vodka)** by
 **skuza-oss** (GPL-3.0). Every ported piece names its vodka commit in the VI-M commit message and in
 [`docs/moritz/VI-M-NN.md`](docs/moritz/).
 

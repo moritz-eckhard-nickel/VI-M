@@ -1,4 +1,4 @@
-VI-M 36 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 37 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -6,6 +6,13 @@ Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x
 Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Options.
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
+
+VI-M 37 (11.12. nachts): neuer Schalter fuer die Maus, sonst wie VI-M 36.
+  - Eigener Maus-Thread (aus vodka): die Mausbewegung wird gezaehlt, wenn sie kommt,
+    und wartet nicht mehr auf den vollen Spiel-Thread. Im Standard AUS.
+  - VI-M-37exp1-starten.cmd: gleiche exe, Maus-Thread AN. Bitte fuehlen, ob die
+    Kamera ruhiger/direkter folgt (und ob Karte, Menue, Q/E noch gehen).
+  - Zurueck: VI-M-36-starten.cmd.
 
 VI-M 36 (11.12. nachts): 10 weitere Fixes aus larp, alles von VI-M 35 bleibt.
   - #1025: weniger CPU-Arbeit beim Abgleich der Puffer mit dem Spielspeicher.
