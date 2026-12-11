@@ -182,6 +182,9 @@ fn core_reaches_scoped_only_at_known_sites() {
     }
 
     let expected_refs: Vec<(String, String)> = vec![
+        // VI-M: its bitcode writer reads pair lanes' DX codes (pairs.rs, keyed).
+        ("emit/bitcode.rs", "let code = self.dx_code(i);"),
+        ("emit/bitcode.rs", "match self.dx_code(i) {"),
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
