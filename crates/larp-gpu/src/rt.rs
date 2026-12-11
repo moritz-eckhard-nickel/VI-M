@@ -2917,20 +2917,112 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
+    if job.top {
+        job.info = tlas_prebuild_info(ready, job.flags, job.count, stand_in);
+        return;
+    }
+    // The addresses the build sets later, as stand-ins in place (no clone of
+    // the geometries), put back after the size is known.
+    let mut kept: Vec<(usize, u8, u64)> = Vec::new();
+    // SAFETY (the union reads): `geometry()` only makes triangle geometries.
     for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        kept.push((g, 0, unsafe { job.geometries[g].Anonymous.Triangles.Transform3x4 }));
+        job.geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
     }
     for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        kept.push((g, 1, unsafe { job.geometries[g].Anonymous.Triangles.IndexBuffer }));
+        job.geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
     }
     for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        kept.push((g, 2, unsafe { job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress }));
+        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let key = blas_prebuild_key(job.flags, &job.geometries);
+    if let Some(info) = BLAS_PREBUILD_CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()) {
+        job.info = info;
+    } else {
+        let inputs = host_inputs(false, key.0, job.count, &job.geometries, 0);
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(crate::host::FastMap::default);
+        if map.len() >= PREBUILD_CACHE_MOST {
+            map.clear();
+        }
+        map.insert(key, job.info);
+    }
+    for (g, which, was) in kept.into_iter().rev() {
+        match which {
+            0 => job.geometries[g].Anonymous.Triangles.Transform3x4 = was,
+            1 => job.geometries[g].Anonymous.Triangles.IndexBuffer = was,
+            _ => job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = was,
+        }
+    }
+}
+
+/// Prebuild sizes asked of the driver, kept by what decides them: the top
+/// level's flags and instance count, a bottom level's flags and a hash of its
+/// geometries' kinds, formats and counts (never their addresses). Skips the
+/// driver's `GetRaytracingAccelerationStructurePrebuildInfo` and a clone of
+/// the geometries per job. Ported from Praisser/DarlingLucia v2.1.x (krighz).
+const PREBUILD_CACHE_MOST: usize = 4096;
+
+#[allow(clippy::type_complexity)]
+static TLAS_PREBUILD_CACHE: std::sync::RwLock<
+    Option<crate::host::FastMap<(u32, u32), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>>,
+> = std::sync::RwLock::new(None);
+
+#[allow(clippy::type_complexity)]
+static BLAS_PREBUILD_CACHE: std::sync::RwLock<
+    Option<crate::host::FastMap<(u32, u64), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>>,
+> = std::sync::RwLock::new(None);
+
+fn tlas_prebuild_info(
+    ready: &Ready,
+    flags: u32,
+    count: u32,
+    stand_in: u64,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let key = (flags & !0x20, count);
+    if let Some(info) = TLAS_PREBUILD_CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()) {
+        return info;
+    }
+    let instances = if count > 0 { stand_in } else { 0 };
+    let inputs = host_inputs(true, key.0, count, &[], instances);
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let mut cache = TLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let map = cache.get_or_insert_with(crate::host::FastMap::default);
+    if map.len() >= PREBUILD_CACHE_MOST {
+        map.clear();
+    }
+    map.insert(key, info);
+    info
+}
+
+/// The key a bottom level's prebuild size is kept under: what the driver
+/// sizes it by, not where its data lies (stand-in addresses count only as
+/// present or not).
+fn blas_prebuild_key(flags: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u32, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    geometries.len().hash(&mut h);
+    for g in geometries {
+        g.Type.0.hash(&mut h);
+        g.Flags.0.hash(&mut h);
+        // SAFETY: `geometry()` only makes triangle geometries.
+        let t = unsafe { g.Anonymous.Triangles };
+        (t.Transform3x4 != 0).hash(&mut h);
+        t.IndexFormat.0.hash(&mut h);
+        t.VertexFormat.0.hash(&mut h);
+        t.IndexCount.hash(&mut h);
+        t.VertexCount.hash(&mut h);
+        (t.IndexBuffer != 0).hash(&mut h);
+        (t.VertexBuffer.StartAddress != 0).hash(&mut h);
+        t.VertexBuffer.StrideInBytes.hash(&mut h);
+    }
+    (flags & !0x20, h.finish())
 }
 
 thread_local! {
