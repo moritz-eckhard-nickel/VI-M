@@ -256,15 +256,32 @@ fn give_back<T>(
 }
 
 /// Takes the first run of `n` free slots of a ring of `size` slots, looked
-/// for from `*next` on and then from the start (a run does not wrap past
-/// the end, and does not pass `*next`): its first slot. `*next` is left
-/// behind the run.
+/// for from `*next` to the end and then from the start up to `n - 1` slots
+/// past `*next` ([`search_back_to`]), so a free run that lies across `*next`
+/// is found too (larp #5930); a run does not wrap past the end: its first
+/// slot. `*next` is left behind the run.
 fn take_run(taken: &mut [u64], next: &mut u32, size: usize, n: usize) -> Option<usize> {
-    let from = *next as usize;
-    let first = free_run(taken, n, from, size).or_else(|| free_run(taken, n, 0, from))?;
+    let from = (*next as usize).min(size);
+    let back = search_back_to(size, from, n);
+    let first = free_run(taken, n, from, size).or_else(|| free_run(taken, n, 0, back))?;
     set_run(taken, first, n, true);
     *next = ((first + n) % size) as u32;
     Some(first)
+}
+
+/// Where the second part of a ring search from `next` for a run of `n` ends:
+/// `n - 1` slots past `next`, so a free run that lies across `next` is
+/// found. From `next == 0` the first part (from `next` to the end) was the
+/// whole ring and there is nothing to come back for: each slot is looked at
+/// once, and a failed search on a fragmented ring does not go over its first
+/// slots again under the lock.
+fn search_back_to(size: usize, next: usize, n: usize) -> usize {
+    let next = next.min(size);
+    if next == 0 {
+        0
+    } else {
+        (next + n.max(1) - 1).min(size)
+    }
 }
 
 /// Sets bit `index` of `words` (none past their end): whether it was set
@@ -462,7 +479,7 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let fits = |count: u32| {
+        let fits = |count: u32| -> windows::core::Result<()> {
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
@@ -473,17 +490,21 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
-            made.is_ok()
+            made.map(drop)
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
+        let (views, uncapped_probe_hresult) = if missing_wide_variants == 0 {
+            match fits(UNCAPPED_VIEWS) {
+                Ok(()) => (UNCAPPED_VIEWS, None),
+                Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+            }
         } else {
-            PORTABLE_VIEWS
+            (PORTABLE_VIEWS, None)
         };
         tracing::info!(
             views,
             missing_wide_variants,
+            uncapped_probe_hresult = ?uncapped_probe_hresult,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -1350,9 +1371,10 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start (a run cannot wrap
-        // past the end), by whole words where they are all taken or free;
-        // the run found is taken ([`take_run`]).
+        // From `next` to the end, then back to `n - 1` slots past `next`
+        // (larp #5930): a free run that lies across `next` is found too, and a
+        // run never wraps past the end. By whole words where they are all
+        // taken or free; the run found is taken ([`take_run`]).
         let found = if enough { take_run(taken, next, self.dynamic as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
@@ -4932,7 +4954,7 @@ mod tests {
     /// The search by words finds the run the search by slots found: runs
     /// inside a word, over a word's end, ending with the range, between
     /// taken slots, and in ranges that begin and end inside words (the ring
-    /// searches `[next, size)` and then `[0, next)`).
+    /// searches `[next, size)` and then `[0, next + n - 1)`).
     #[test]
     fn free_run_finds_the_run_a_search_by_slots_finds() {
         const SIZE: usize = 200;
@@ -4988,7 +5010,7 @@ mod tests {
 
     /// The ring of dynamic slots as it was before the bit words: a `bool`
     /// a slot, searched a slot at a time from `next` on and then from the
-    /// start.
+    /// start up to `n - 1` slots past `next` (larp #5930).
     struct RingBySlot {
         taken: Vec<bool>,
         next: u32,
@@ -4997,7 +5019,9 @@ mod tests {
     impl RingBySlot {
         fn take(&mut self, n: usize) -> Option<usize> {
             let size = self.taken.len();
-            let starts = (self.next as usize..size).chain(0..self.next as usize);
+            let next = self.next as usize;
+            let back = if next == 0 { 0 } else { (next + n - 1).min(size) };
+            let starts = (next..size).chain(0..back);
             let (mut run, mut found, mut last) = (0, None, usize::MAX);
             for at in starts {
                 // A run cannot wrap past the end.
@@ -6566,5 +6590,64 @@ mod heap_pass_tests {
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+/// The free-run search of [`super::HostHeap::dynamic`] ([`take_run`]), on
+/// its own (larp #5930).
+#[cfg(test)]
+mod free_run_tests {
+    use super::{search_back_to, take_run};
+
+    /// Takes a run of `n` from `next` in a ring written as `x` (taken) and
+    /// `.` (free).
+    fn take(taken: &str, next: u32, n: usize) -> Option<usize> {
+        let size = taken.len();
+        let mut words = vec![0u64; size.div_ceil(64)];
+        for (i, b) in taken.bytes().enumerate() {
+            if b == b'x' {
+                words[i >> 6] |= 1 << (i & 63);
+            }
+        }
+        let mut next = next;
+        take_run(&mut words, &mut next, size, n)
+    }
+
+    /// A run that begins before `next` and runs past it is found: the first
+    /// part of the search (from `next` to the end) cannot see it.
+    #[test]
+    fn a_run_that_lies_across_next_is_found() {
+        assert_eq!(take("xx....xx", 2, 4), Some(2));
+        // The same ring with `next` past the run's end: found from the start.
+        assert_eq!(take("xx....xx", 6, 4), Some(2));
+        // A run that starts before `next` and ends past it.
+        assert_eq!(take("xx....xx", 4, 4), Some(2));
+        // One free slot short of a run: none.
+        assert_eq!(take("xx....xx", 2, 5), None);
+        // A run never wraps past the end of the ring: the free slots 6, 7, 0 and 1
+        // are four, but not in a row on the ring.
+        assert_eq!(take("..xxxx..", 6, 4), None);
+        // From the start the first fit is the run at 0, not the wrap.
+        assert_eq!(take("..xxxx..", 0, 2), Some(0));
+    }
+
+    /// From 0 each slot is looked at once: a failed search on a fragmented
+    /// ring does not go over its first slots again under the lock.
+    #[test]
+    fn from_zero_each_slot_is_looked_at_once() {
+        assert_eq!(search_back_to(8, 0, 3), 0);
+        assert_eq!(take(".x.x.x.x", 0, 3), None);
+        // From elsewhere the search comes back n - 1 slots past `next`.
+        assert_eq!(search_back_to(8, 5, 3), 7);
+        // (`next` past the end: the first part is empty, the second the
+        // whole ring.)
+        assert_eq!(search_back_to(8, 9, 3), 8);
+    }
+
+    #[test]
+    fn nothing_free_or_too_long() {
+        assert_eq!(take("xxxx", 1, 1), None);
+        assert_eq!(take("....", 0, 5), None);
+        assert_eq!(take("....", 9, 4), Some(0));
     }
 }

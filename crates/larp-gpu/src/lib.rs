@@ -150,8 +150,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, erase_background, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, erase_background, is_title_window,
+    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    presentation_hwnd, set_borderless, window_destroyed,
 };
 /// `LARP_RT=off` (read once): every ray the title traces misses and no structure is
 /// built (`rt`'s docs); otherwise hardware ray tracing where the card has tier 1.1. For F1's
@@ -159,7 +160,7 @@ pub use host::{
 pub fn rays_off() -> bool {
     rt::off()
 }
-pub use output_mode::{set_default_present_cap, set_present_size};
+pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

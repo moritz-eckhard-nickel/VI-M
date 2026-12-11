@@ -1846,7 +1846,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // The file is read into a spare buffer of ours, never into the title's
         // pages: `into_destination` copies it in when the pages are opened.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file(request, size).map_err(|hr| fail(hr, "reading the plain source"))?)
+            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else {
             None
         };
@@ -2027,6 +2027,31 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Reads `request.source`'s file for `source_size` bytes at `offset`.
+///
+/// The range is checked against the file's length first: a request past the
+/// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
+/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
+///
+/// The bytes come back in a buffer of ours, read as [`read_file`] does.
+fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
+    let size = request.source_size as usize;
+    if size != 0 {
+        // SAFETY: a file object we created; the title keeps it open (a queued
+        // read holds a reference on it until it is done).
+        let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+        if request
+            .offset
+            .checked_add(u64::from(request.source_size))
+            .is_none_or(|end| end > file_len)
+        {
+            return Err(END_OF_FILE);
+        }
+    }
+    read_file(request, size)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Held, HRESULT> {
@@ -2037,7 +2062,7 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    Ok(Held::Scratch(read_file(request, size)?))
+    Ok(Held::Scratch(read_file_bytes(request)?))
 }
 
 /// A request's source bytes: the title's own memory, or a buffer of ours.
@@ -3232,4 +3257,32 @@ mod queue_tests {
         release(b);
     }
 
+    /// A file read whose range runs past the file's end fails with
+    /// `END_OF_FILE` before the request's size is allocated.
+    #[test]
+    fn a_past_eof_file_read_fails_without_allocating_source_size() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: u32::MAX,
+            source: file.cast_const(),
+            offset: 2,
+            source_size: u32::MAX,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(read_file_bytes(&request).err(), Some(END_OF_FILE));
+        assert_eq!(read_source(&request).err(), Some(END_OF_FILE));
+        // A range that fits is still read, and its bytes still come back.
+        let in_range = Request { offset: 1, source_size: 4, ..request };
+        assert_eq!(&*read_file_bytes(&in_range).unwrap(), b"ello");
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
 }
