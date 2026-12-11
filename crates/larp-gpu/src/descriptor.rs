@@ -114,16 +114,18 @@ impl Heap {
     }
 
     /// The handle of descriptor `index` of this heap.
+    #[inline]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        let shift = increment_shift(self.desc.kind)?;
+        (index < self.desc.count).then(|| self.start + (u64::from(index) << shift))
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -133,8 +135,9 @@ impl Heap {
     /// integers, floor((handle - start) / step) < count is
     /// handle - start < step * count. A run of handles from one that lies in
     /// the heap is so tested with no division.
+    #[inline]
     pub(crate) fn end(&self) -> u64 {
-        increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+        increment_shift(self.desc.kind).map_or(self.start, |shift| self.start + (u64::from(self.desc.count) << shift))
     }
 }
 
@@ -478,10 +481,18 @@ impl Drop for Heap {
     }
 }
 
+/// Log2 of [`increment`]: every descriptor stride is a power of two (32,
+/// 16, 128, 128), so [`Heap::index`]'s hot division is a shift.
+#[inline]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
+}
+
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+#[inline]
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    increment_shift(kind).map(|shift| 1u32 << shift)
 }
 
 /// Device method.
@@ -1103,15 +1114,15 @@ impl Views {
     }
 }
 
-/// The two words that name `view` in a record: the view itself where its
-/// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+/// The two words that name `view` in a record where its kind allows the
+/// view itself ([`Views`]): no table entry, no lock.
+fn whole_words(view: &View) -> Option<[u32; 2]> {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return words;
+                return Some(words);
             }
         }
         View::Placed(unordered, resource, desc) => {
@@ -1119,25 +1130,44 @@ fn words_for(view: View) -> [u32; 2] {
             if crate::mips::is_handle(address)
                 && let Some(shape) = shape_number(shape)
             {
-                return mip_words(shape, address);
+                return Some(mip_words(shape, address));
             }
             if address >> PLACED_ADDRESS_BITS == 0
                 && let Some(shape) = shape_number(shape)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+                return Some(placed_words(shape, address));
             }
         }
         _ => {}
     }
-    {
-        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(&i) = views.index.get(&view) {
-            return [i, views.list[i as usize].1];
-        }
+    None
+}
+
+/// `view`'s table entry, if it has one already (under the read lock).
+fn entry_kept(view: &View) -> Option<[u32; 2]> {
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    views.index.get(view).map(|&i| [i, views.list[i as usize].1])
+}
+
+/// The two words that name `view` in a record: the view itself where its
+/// kind allows ([`Views`]), else its table entry.
+fn words_for(view: View) -> [u32; 2] {
+    if let Some(words) = whole_words(&view).or_else(|| entry_kept(&view)) {
+        return words;
     }
     VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// [`words_for`] of a view the caller still uses after (`stage::carry`):
+/// the view is cloned only when it needs a new table entry, not on the
+/// common paths that name it whole or find its entry kept.
+fn words_for_ref(view: &View) -> [u32; 2] {
+    if let Some(words) = whole_words(view).or_else(|| entry_kept(view)) {
+        return words;
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1220,11 +1250,17 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Whether [`MADE_LATE`] may hold textures: set under its lock before the
+/// push (and before a [`publish_texture_made`] publish), cleared under it
+/// by [`make_waiting`], which skips the lock while it is clear.
+static MADE_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
 /// ([`stated_late`]): the next submission makes their copies.
 static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Whether [`STATED_LATE`] may hold textures ([`MADE_LATE_PENDING`]).
+static STATED_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A slot made inside a submission's drain holds a view of `resource`, a
 /// texture the title fills and has stated written, which has no host copy.
@@ -1236,7 +1272,9 @@ static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::ne
 /// stated written before the slot was waiting: that statement found no slot
 /// (`host::HostHeap::mirror_by`).
 pub(crate) fn stated_late(resource: usize) {
-    STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()).push(resource);
+    let mut stated = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    STATED_LATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    stated.push(resource);
 }
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
@@ -1281,10 +1319,9 @@ pub(crate) fn makings_line() {
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    MADE_LATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    made.push(resource);
 }
 
 /// [`texture_made`] for a copy being made: `publish` (which makes the copy
@@ -1292,6 +1329,9 @@ pub(crate) fn texture_made(resource: usize) {
 /// the copy drains its texture too ([`make_waiting`] takes the same lock).
 pub(crate) fn publish_texture_made(resource: usize, publish: impl FnOnce()) {
     let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    // Set before the copy is visible: a submission whose lists saw it sees
+    // the flag too, and then waits on the lock for the push.
+    MADE_LATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
     publish();
     made.push(resource);
 }
@@ -1324,13 +1364,29 @@ fn wait_for(resource: usize, handle: u64) {
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     // The copies a drain left to this submission ([`stated_late`]), first:
-    // each making notes its texture made, for the slots below.
-    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in stated {
-        crate::resource::host_copy_stated(resource as This);
+    // each making notes its texture made, for the slots below. Each list's
+    // lock is taken only when its flag says it may hold something (most
+    // submissions find both empty).
+    if STATED_LATE_PENDING.load(Acquire) {
+        let stated = {
+            let mut guard = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+            STATED_LATE_PENDING.store(false, Relaxed);
+            std::mem::take(&mut *guard)
+        };
+        for resource in stated {
+            crate::resource::host_copy_stated(resource as This);
+        }
     }
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !MADE_LATE_PENDING.load(Acquire) {
+        return;
+    }
+    let made = {
+        let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        MADE_LATE_PENDING.store(false, Relaxed);
+        std::mem::take(&mut *guard)
+    };
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1912,9 +1968,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for_ref(&view);
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -1972,9 +2027,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for_ref(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -2048,32 +2102,28 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    // Range `i` of `n` as (start, count), read in place (no list is made:
+    // the title copies views at every draw); a null size array means one
+    // descriptor per range.
+    let range = |i: usize, starts: *const u64, sizes: *const u32| -> (u64, u32) {
+        // SAFETY: the title passes `n` starts and sizes (or null sizes), and
+        // `i < n` at every call.
+        unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+    };
+    let mut next_dst = 0usize;
+    let (mut to, mut room) = (0u64, 0u32);
+    for si in 0..src_ranges as usize {
+        let (mut from, mut left) = range(si, src_starts, src_sizes);
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if next_dst >= dst_ranges as usize {
+                    return;
+                }
+                (to, room) = range(next_dst, dst_starts, dst_sizes);
+                next_dst += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
@@ -2403,5 +2453,116 @@ mod tests {
         let views = VIEWS.read().unwrap();
         assert_eq!(views.list.iter().filter(|(x, _)| *x == v).count(), 1);
         assert_eq!(views.index.get(&v), Some(&words[0][0]));
+    }
+
+    /// The shifts of `Heap::handle`, `index` and `end` are the strides'
+    /// multiplications and divisions, for every kind (vodka #440).
+    #[test]
+    fn heap_index_and_handle_shift_match_all_kinds() {
+        use super::{FUNCTIONS, Heap, HeapDesc, Object};
+        for (kind, step) in [(0u32, 32u64), (1, 16), (2, 128), (3, 128)] {
+            let (start, count) = (0x1_0000_0000u64, 64u32);
+            let heap = Heap {
+                object: Object::new(&FUNCTIONS),
+                desc: HeapDesc { kind, count, flags: 0, nodes: 0 },
+                start,
+                memory: None,
+                host: Default::default(),
+                pending: Default::default(),
+            };
+            assert_eq!(super::increment(kind), Some(step as u32));
+            assert_eq!(heap.end(), start + u64::from(count) * step);
+            assert_eq!(heap.index(start - 1), None);
+            assert_eq!(heap.index(heap.end()), None);
+            assert_eq!(heap.handle(count), None);
+            for i in [0u32, 1, 17, count - 1] {
+                let h = heap.handle(i).unwrap();
+                assert_eq!(h, start + u64::from(i) * step);
+                assert_eq!(heap.index(h), Some(i));
+                assert_eq!(heap.index(h + step - 1), Some(i));
+            }
+        }
+        let invalid = Heap {
+            object: Object::new(&FUNCTIONS),
+            desc: HeapDesc { kind: 4, count: 16, flags: 0, nodes: 0 },
+            start: 0x1000,
+            memory: None,
+            host: Default::default(),
+            pending: Default::default(),
+        };
+        assert_eq!(super::increment(4), None);
+        assert_eq!(invalid.end(), 0x1000);
+        assert_eq!(invalid.handle(0), None);
+        assert_eq!(invalid.index(0x1000), None);
+    }
+
+    /// `copy` reads the ranges in place: gathered and scattered in order,
+    /// empty ranges skipped, null sizes one descriptor each, and a short
+    /// destination ends the copy (vodka #440).
+    #[test]
+    fn copy_streams_ranges_in_order() {
+        use super::{SAMPLERS, copy};
+        let mut src_slots = [[0u8; 16]; 8];
+        for (i, slot) in src_slots.iter_mut().enumerate() {
+            slot.fill((i as u8 + 1) * 11);
+        }
+        let mut dst_slots = [[0u8; 16]; 8];
+        let src_base = src_slots.as_ptr() as u64;
+        let dst_base = dst_slots.as_mut_ptr() as u64;
+        // Gathers [0, 1], nothing, [4, 5, 6]; scatters to [1], nothing, [3..7).
+        let src_starts = [src_base, src_base + 32, src_base + 4 * 16];
+        let src_sizes = [2u32, 0, 3];
+        let dst_starts = [dst_base + 16, dst_base + 32, dst_base + 3 * 16];
+        let dst_sizes = [1u32, 0, 4];
+        copy(
+            std::ptr::null(),
+            3,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            3,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            SAMPLERS,
+        );
+        assert_eq!(dst_slots[0], [0u8; 16]);
+        assert_eq!(dst_slots[1], src_slots[0]);
+        assert_eq!(dst_slots[2], [0u8; 16]);
+        assert_eq!(dst_slots[3], src_slots[1]);
+        assert_eq!(dst_slots[4], src_slots[4]);
+        assert_eq!(dst_slots[5], src_slots[5]);
+        assert_eq!(dst_slots[6], src_slots[6]);
+        assert_eq!(dst_slots[7], [0u8; 16]);
+
+        let mut dst2 = [[0u8; 16]; 2];
+        let dst2_starts = [dst2.as_mut_ptr() as u64];
+        let src2_starts = [src_base + 2 * 16, src_base + 5 * 16];
+        copy(
+            std::ptr::null(),
+            1,
+            dst2_starts.as_ptr(),
+            std::ptr::null(),
+            2,
+            src2_starts.as_ptr(),
+            std::ptr::null(),
+            SAMPLERS,
+        );
+        assert_eq!(dst2[0], src_slots[2]);
+        assert_eq!(dst2[1], [0u8; 16]);
+    }
+
+    /// `words_for_ref` names a view as `words_for` does, whether it makes
+    /// the view's table entry or finds it kept (vodka #440).
+    #[test]
+    fn words_for_ref_names_as_words_for_does() {
+        use super::{View, words_for, words_for_ref};
+        let mut raw = [0u32; 13];
+        raw[0] = 0x2267_0440;
+        let made = View::Sampler(raw);
+        let first = words_for_ref(&made);
+        assert_eq!(first, words_for(made.clone()));
+        assert_eq!(first, words_for_ref(&made));
+        raw[0] = 0x2267_0441;
+        let other = View::Sampler(raw);
+        assert_eq!(words_for(other.clone()), words_for_ref(&other));
     }
 }
