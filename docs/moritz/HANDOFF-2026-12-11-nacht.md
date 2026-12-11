@@ -23,9 +23,8 @@ Für den nächsten Agenten. Lies diese Datei ganz. Danach liest du das Gedächtn
     „warm start reusing … (warm reuse)“ steht oder `sessionwatch` „in the world“ meldet.
   - Danach **dieses** larp schließen (nur PID 33516 und das zugehörige Starter-Fenster).
   - Ist er inzwischen selbst am Spielen (anderes Fenster, andere PID, oder er sagt es), **nichts schließen**.
-- **47exp1** baut beim Schreiben noch: `target\vim47exp1\larp.exe`.
-  - Bau-Log: `C:\Users\wcpbr\AppData\Local\Temp\claude\s\250520793841\scratchpad\c47x\build.log`.
-  - Fehlt die exe, den Bau neu anstoßen (Abschnitt 4.3) und dann nach `bin\larp.exe.vim47exp1` kopieren.
+- **47exp1 ist fertig gebaut:** `target\vim47exp1\larp.exe` (SHA-256 `9A9150929A378D3A...`), im Spielordner als
+  `bin\larp.exe.vim47exp1` mit Starter `VI-M-47exp1-starten.cmd`. Noch nicht gestartet oder getestet.
 - **Nachtschleife:** lief in der alten Sitzung als zwei CronCreate-Jobs. Die sterben mit der Sitzung.
   In der neuen Sitzung **neu anlegen**, mit dem Text aus `NAECHSTER-PROMPT.txt`.
 - **Er hat für heute fertig gespielt** („dann lassen wirs für heute mit zocken“). Bis er etwas anderes sagt,
@@ -265,7 +264,7 @@ Details je Version: `docs/moritz/VI-M-44.md` bis `VI-M-47.md`.
 ## 9. Offene Aufgaben (der Reihe nach)
 
 1. **Shader-Neubau VI-M 47 abwarten** (PID 33516), dann diese Instanz schließen. Nur wenn sie meine ist.
-2. **47exp1 fertig bauen** falls nötig, nach `bin\larp.exe.vim47exp1` kopieren.
+2. ~~47exp1 bauen~~ erledigt (liegt im Spielordner).
 3. **Je 2 Autotest-Läufe** für VI-M 47 und 47exp1 (Bilder ansehen, Join-Wake-Log prüfen), Werte in
    `VI-M-47.md` eintragen, committen, pushen. 47exp1 nur lokal dokumentieren: kein Code, nur Text in
    `VI-M-47.md` ist ok.
