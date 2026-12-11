@@ -78,8 +78,47 @@ fn deliberate_motion(dx: i32, dy: i32) -> bool {
     dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse motion pending one poll: dx in the low half, dy in the high
+/// half, one word so a packet's axes are added and taken together -- a
+/// poll between the two updates cannot split one diagonal packet across
+/// two samples (#5954). Same one-word pattern as `MOUSE_BUTTONS` below.
+static RAW_MOTION: AtomicU64 = AtomicU64::new(0);
+
+/// Packs one packet's axes: dx low, dy high (two's complement each).
+fn pack_motion(dx: i32, dy: i32) -> u64 {
+    (u64::from(dy as u32) << 32) | u64::from(dx as u32)
+}
+
+fn unpack_motion(v: u64) -> (i32, i32) {
+    (v as u32 as i32, (v >> 32) as u32 as i32)
+}
+
+/// Adds one raw packet's axes to the pending motion. The CAS loop
+/// recomputes both lanes per retry, so a carry out of the low half can
+/// never leak into dy, as a plain packed `fetch_add` could.
+fn add_raw_motion(dx: i32, dy: i32) {
+    loop {
+        let cur = RAW_MOTION.load(Ordering::Relaxed);
+        let (x, y) = unpack_motion(cur);
+        let next = pack_motion(x.wrapping_add(dx), y.wrapping_add(dy));
+        if RAW_MOTION
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+/// Takes the pending motion, both axes in one swap.
+fn take_raw_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
+}
+
+/// The pending motion, without taking it (VI-M: the Q/E single drag reads it).
+fn pending_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
+}
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 /// The poll after a wheel notch's press shows none ([`wheel_press`]).
 static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
@@ -2335,8 +2374,7 @@ fn reset_look_filter() {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_MOTION.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     WHEEL_GAP.store(false, Ordering::Relaxed);
     MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
@@ -2526,8 +2564,7 @@ fn take_raw_report(lparam: isize) {
         if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
             note_kbm_activity();
         }
-        RAW_DX.fetch_add(dx, Ordering::Relaxed);
-        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+        add_raw_motion(dx, dy);
         if dx != 0 || dy != 0 {
             crate::vehicle::note_mouse_motion();
         }
@@ -3893,10 +3930,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         [first, second] if qe_sticks() => {
             let allowed = drag_ok && driving_seat == Seat::None && !flying && !wheel_open;
             let held = [bound_vk_held(keys, mb, first), bound_vk_held(keys, mb, second)];
-            let motion = RAW_DX
-                .load(Ordering::Relaxed)
-                .unsigned_abs()
-                .saturating_add(RAW_DY.load(Ordering::Relaxed).unsigned_abs());
+            let (pdx, pdy) = pending_motion();
+            let motion = pdx.unsigned_abs().saturating_add(pdy.unsigned_abs());
             let mut slot = SINGLE_DRAG.lock().unwrap_or_else(|e| e.into_inner());
             *slot = advance_single_drag(*slot, held, motion, allowed);
             *slot
@@ -4015,8 +4050,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (pending_dx, pending_dy) = take_raw_motion();
+    let dx = pending_dx as f32;
+    let dy = pending_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     // VI-M: the pair drag in the driver's seat is hotwiring ([`hotwire_sticks`]).
