@@ -23,6 +23,12 @@ Ziele (Moritz): keine Abstuerze, Deutsch, und RT aus ohne haessliche Raeume.
 - **Deutsch**: im Spiel einmal Settings > Interface > Language > Deutsch. Die gespeicherte Sprache des Profils
   gewinnt gegen `LARP_GAME_LANGUAGE` (`VIM49-DEUTSCH.md`).
 
+## Urteil von Moritz zu RT aus (12.12., gespielt)
+
+- Drinnen mit dem Ersatz-Licht ganz huebsch, aber das Licht ist noch fehlerhaft.
+- Draussen haesslich: Schatten zu dunkel, graue Raender an Leuten, helle Ringe auf dem Boden.
+- RT an sieht in allen Faellen besser aus. **VI-M 49 laeuft mit RT an**, `LARP_RT=off` bleibt nur als Schalter.
+
 ## Pruefung
 
 - `cargo check --workspace --all-targets`: ohne Fehler.
