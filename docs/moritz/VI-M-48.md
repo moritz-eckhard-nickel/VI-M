@@ -69,3 +69,21 @@ Ob es so bleibt, entscheidet das Bild im Haus (VI-M 49).
   (5abd782af, #5980, `emit/mod.rs:2072/2078`), keiner aus VI-M-Code.
 - Exe `target\vim48a\larp.exe` SHA-256 f45bdc1c66ccf2c8...
 - Echter Start (22:36): Shader/Pipelines nach 6 min fertig ("every queued one is made", 89678).
+
+## Testlaeufe (11./12.12. nachts, je ~10 min, Autotest mit Bildern)
+
+| Lauf | fps (Welt, Minuten 2-9) | Absturz |
+|---|---|---|
+| 48 (v48-1/2) | ~24,6 | 1 von 2 (waehrend eines release-fat-Links nebenbei) |
+| 48exp1 (x48-1/2) | ~25 | 0 von 2 |
+| 48 RT aus (r48-1..4) | ~25,7 | 2 von 4 (einer waehrend eines Links) |
+| 48exp2 1680x1050 (y48-1/2) | ~26,4 (+7 %) | 0 von 2 |
+| 47 RT aus (r47-1/2) | ~25 | 0 von 2 |
+| 48 ohne RT-Cache / ohne #6026, RT aus (bis48A/B) | ~26 | 0 von 4 |
+
+- Abstuerze immer im NVIDIA-Treiber (`nvwgf2umx.dll+0xb1722c` beim Present wie 46.1, oder `+0x460b97`).
+  Kein einzelner Commit schuld (Bisect ohne Befund); haeufiger unter Speicherdruck durch Bauen nebenbei.
+  Regel: nie bauen, waehrend er spielt oder ein Testlauf laeuft.
+- Bilder: keine Bildfehler. 48exp2 fuellt 16:10 ganz aus, ohne Balken.
+- Deutsch: das Spiel fragt `GetUserDefaultLocaleName` ab und bekommt `de-DE`, die Ladetipps bleiben
+  trotzdem Englisch. Offen fuer VI-M 49 (Sprache kommt wohl aus dem Spielprofil).
