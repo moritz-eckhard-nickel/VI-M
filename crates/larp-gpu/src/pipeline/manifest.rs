@@ -51,7 +51,9 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 59] = [
+const RUNTIME_ONLY: [&str; 60] = [
+    // VI-M: whether the driver compiles again in the background, not what it is given.
+    "LARP_D3D12_BACKGROUND",
     // VI-M: how the list workers run and how static RT levels are built.
     "LARP_DEFER_BATCH",
     "LARP_DEFER_PRIORITY",
@@ -781,6 +783,7 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_D3D12_BACKGROUND", "on"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

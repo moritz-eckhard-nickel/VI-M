@@ -143,8 +143,8 @@ $env:LARP_SCRATCH_ON_CARD = '0'
 #   the driver's background recompile threads get the lowest priority and one core after the menu
 #                                                                    (LARP_D3D_BG=free)
 #   the game's Sleep(0) polls park after 32 rounds                   (LARP_SPIN0_PARK=0)
-# Turns the driver's background recompiles off entirely; works only with Windows' developer mode on:
-# $env:LARP_D3D12_BACKGROUND = 'off'
+# VI-M 50.2: the driver's background recompiles are off by themselves on NVIDIA (likely cause of the crashes in
+# nvwgf2umx.dll; needs Windows' developer mode). On again: set VIM_LARP_D3D12_BACKGROUND=on in a starter.
 #
 # --- VI-M 10 --------------------------------------------------------------------------------------
 # larp v1.2.3 made keeping the pipelines of the world's load opt-in; VI-M keeps them, as before

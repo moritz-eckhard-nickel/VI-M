@@ -64,3 +64,40 @@ VI-M 50 selbst kam nicht in den Spielordner, gespielt wird 50.1.
   Lichtstrahlen 1a4d2dc53, #1119). Jede Version bringt jetzt ihren Ordner
   `bin\shader-replace.<version>` mit, `launch.ps1` waehlt ihn passend zur Exe. Ein frischer Satz liegt nach dem Bau in
   `<Worktree>\target\shader-replace` (nicht in `VI-M\target`).
+
+## Was beim Spielen von 50.1 herauskam (12.12., Moritz von Hand)
+
+- **04:35 Absturz im NVIDIA-Treiber**, 45 Sekunden nach dem Laden der Welt: `nvwgf2umx.dll+0x460b97`, aufgerufen von
+  `SetPipelineState` (`draw.rs:4219`) auf einem Listen-Arbeiter. Das ist Absturz B aus `VIM49-ABSTURZ.md`. Die Schutz-Teile
+  aus VI-M 49 verhindern ihn also nicht, auch `DATA_VOLATILE` auf NVIDIA nicht.
+- Das Minidump zeigt zum ersten Mal alle Threads: **alle 6 "D3D Background Threads" uebersetzten gerade** (5 im
+  Compiler `nvgpucomp64.dll`, einer im Treiber selbst).
+- 04:36 bis 04:54: 17 Minuten, 6 Sterne, Airbase und Stadt, ohne Absturz, von Moritz beendet.
+
+Median-fps ohne Frame-Gen nach Draws. 49 rechnete 1920x1080, 50.1 rechnet 1680x1050 (15 % weniger Pixel), und die
+Szenen waren verschieden. Es ist also kein reiner Vergleich der Versionen.
+
+| Draws | 49 (zwei Laeufe) | 50.1 |
+|---|---|---|
+| 2000-3000 | 26,9 / 27,5 | 26,9 |
+| 5000-6000 | 21,7 / 18,5 | 22,2 |
+| 7000-9000 | 18,5 / 15,2 | 17,9 |
+| ueber 9000 | 15,5 / 14,2 | 16,3 |
+
+Airbase: 2.500 bis 3.200 Draws, 27 bis 28 fps im Minutenmittel, oft am Deckel von 30. Stadt: bis 10.000 Draws, 16 bis
+18 fps, Karte 95 bis 99 %. Auffaellig sind die letzten 2 Minuten: nur 6.700 Draws, trotzdem 15 bis 16 fps bei 99 % Karte.
+
+# VI-M 50.2 (12.12.2026)
+
+- **Absturz-Schutz**: auf NVIDIA unter Windows sind die Hintergrund-Compiler des Treibers jetzt von selbst aus
+  (`background_mode`, `host.rs`). Braucht den Windows-Entwicklermodus, der ist auf dem PC an.
+  Wieder an: `set VIM_LARP_D3D12_BACKGROUND=on` im Starter.
+- Dass die Abstuerze daher kommen, ist wahrscheinlich, aber **nicht bewiesen**. Bewiesen ist es erst nach vielen
+  Stunden ohne Absturz.
+- Preis: in VI-M 17 kostete der Schalter etwa 3 ms im Median. In 50.2 nicht gemessen.
+- Der Schalter entwertet die Pipeline-Liste nicht mehr (`manifest.rs`), Hin- und Herwechseln kostet also keine Wartezeit.
+  Cache: NONE. Nur die uebliche Vorbereitung der Pipelines beim ersten Start einer neuen Exe.
+
+Geprueft: alle Tests auf genau diesem Stand gruen, dazu ein neuer fuer den Schalter. Nur der bekannte Wackeltest
+`trim_empty_is_safe_on_empty_pools` war im vollen Lauf rot und allein gruen. Clippy laeuft durch, nur Stil-Hinweise.
+**Noch nicht geprueft: ein echter Start.** Moritz spielte etwas anderes, darum lief kein larp.

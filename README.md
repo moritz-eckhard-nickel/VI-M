@@ -9,7 +9,7 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 50.1** (tag `vim-50.1`), level with larp `main` at 85c5af108 (0 commits behind)
+Current version: **VI-M 50.2** (tag `vim-50.2`), level with larp `main` at 85c5af108 (0 commits behind)
 ([notes](docs/moritz/VI-M-50.md)).
 
 ---
@@ -37,6 +37,7 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-50.2` | the NVIDIA driver's background shader compiles are off by default: likely cause of crashes in `nvwgf2umx.dll` (needs Windows' developer mode; `LARP_D3D12_BACKGROUND=on` brings them back) |
 | `vim-50.1` | the interface fits the width of a 16:10 monitor (nothing cut off at the sides); each version brings its own replacement shaders |
 | `vim-50` | larp main merged whole, up to 85c5af108 (327 commits; shader rebuild); a 16:10 monitor always runs at its own size (1680x1050, 1920x1200); list workers woken per batch and run above normal (after larp #6004); static RT levels built to trace fast (#5498); decoded zlib kept in the streaming store (#3629); released textures' views go at once (after #4831, without its deadlock); #3700, #6123, #6124, #5018 |
 | `vim-49-test1` | test build: with `LARP_RT=off` a stand-in for the indirect light, reflections and room air (DarlingLucia v2.4.3, larp #3083, #4576); guards against NVIDIA driver crashes (larp #2438, #5497 off on NVIDIA, a minidump on a crash); larp main merged up to 82aecdd6a (shader and pipeline rebuild) |

@@ -3915,7 +3915,6 @@ fn create() -> windows::core::Result<Host> {
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
-        background_mode(&device);
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
@@ -4012,6 +4011,7 @@ fn create() -> windows::core::Result<Host> {
             .map(|d| d.VendorId);
         let nvidia = vendor == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
+        background_mode(&device, nvidia && native);
         let ps_keep_waterfall_default = ps_keep_waterfall_default_for(
             is_amd,
             on_wine(),
@@ -4259,15 +4259,27 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     Ok(device)
 }
 
+/// Whether the device is asked for no background work: what
+/// `LARP_D3D12_BACKGROUND` says, else (VI-M 50.2) only NVIDIA's own driver is.
+fn background_work_off(asked: Option<bool>, nvidia: bool) -> bool {
+    asked.map_or(nvidia, |on| !on)
+}
+
 /// The runtime's and driver's background work (`LARP_D3D12_BACKGROUND`):
 /// `off` asks the device for none (`D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK`):
 /// the driver no longer compiles shaders again on the "D3D Background Thread"s
 /// for minutes after pipelines were made or loaded, which took 1.4 of 12
 /// logical processors in play on a 6-core PC whose processors were all busy
-/// (VI-M autotest, 2026-12-07). Unset or anything else: left as it is.
-fn background_mode(device: &ID3D12Device) {
-    let off = std::env::var("LARP_D3D12_BACKGROUND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off") || v.trim() == "0");
-    if !off {
+/// (VI-M autotest, 2026-12-07). `on` leaves it as it is.
+///
+/// Unset it is off on NVIDIA under Windows since VI-M 50.2: driver 621.47
+/// crashed in `SetPipelineState` (`nvwgf2umx.dll+0x460b97`, a pipeline whose
+/// compiled code was null), and the minidump of 2026-12-12 shows all six
+/// background threads compiling at that moment. That the two belong together
+/// is likely, not proven. Windows allows the switch only in developer mode;
+/// without it the driver stays as it is.
+fn background_mode(device: &ID3D12Device, nvidia: bool) {
+    if !background_work_off(larp_core::switch::asked("LARP_D3D12_BACKGROUND"), nvidia) {
         return;
     }
     let result = device.cast::<ID3D12Device6>().and_then(|d6| {
@@ -4282,8 +4294,8 @@ fn background_mode(device: &ID3D12Device) {
         }
     });
     match result {
-        Ok(()) => tracing::info!("host device: background work off (LARP_D3D12_BACKGROUND=off): no shader recompiles on the D3D Background Threads"),
-        Err(e) => tracing::warn!(%e, "host device: background work could not be turned off (LARP_D3D12_BACKGROUND=off)"),
+        Ok(()) => tracing::info!("host device: background work off: no shader recompiles on the D3D Background Threads (LARP_D3D12_BACKGROUND=on lets them run)"),
+        Err(e) => tracing::warn!(%e, "host device: background work could not be turned off (LARP_D3D12_BACKGROUND; Windows wants developer mode for it)"),
     }
 }
 
@@ -6593,6 +6605,19 @@ mod release_range_tests {
         assert!(matches!(merged, Cow::Owned(_)));
         assert_eq!(&*merged, &[(4, 8), (12, 16), (20, 24)]);
         assert_eq!(duplicates, [(4, 8)]);
+    }
+}
+
+#[cfg(test)]
+mod background_mode_tests {
+    use super::background_work_off;
+
+    #[test]
+    fn background_work_is_off_on_nvidia_unless_asked_for() {
+        assert!(background_work_off(None, true));
+        assert!(!background_work_off(None, false));
+        assert!(!background_work_off(Some(true), true));
+        assert!(background_work_off(Some(false), false));
     }
 }
 
