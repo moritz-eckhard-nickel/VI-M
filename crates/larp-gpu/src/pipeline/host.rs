@@ -605,6 +605,101 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// With `LARP_RT=off` and `LARP_RT_OFF_SKIP` asking for it: its dispatches
+    /// are left out ([`skip_with_rt_off`]; larp PR #4576, iguessrob). False
+    /// with RT on.
+    pub(crate) no_rt_skip: bool,
+    /// With `LARP_RT=off`: a global UAV barrier before and after its dispatches
+    /// ([`barrier_with_rt_off`]; larp PR #4576, iguessrob). False with RT on.
+    pub(crate) no_rt_barrier: bool,
+}
+
+// RT off (`LARP_RT=off`, `crate::rt::off`): ported from larp PR #4576 (iguessrob,
+// c529c9c2d). There the question was "a host without inline ray queries"
+// (`larp_shader::emit::host_inline_rt`); in VI-M it is `crate::rt::off()`, where
+// every ray the title traces misses as well.
+
+/// `tiled_lighting:CS_MaterialTilesInitial` builds the material tile lists the
+/// following lighting passes read. Without ray tracing (A/B tested live on a GTX
+/// 1660 SUPER) its output was read before completion and tiles flickered black at
+/// geometry edges; a global UAV barrier before and after it removes that.
+const MATERIAL_TILES_INITIAL: &str = "bad01f53f53248e5";
+
+/// Whether `hash` gets a global UAV barrier around its dispatches.
+fn barrier_with_rt_off(hash: &str, rt_off: bool) -> bool {
+    rt_off && hash == MATERIAL_TILES_INITIAL
+}
+
+/// The all-miss primary light-probe passes: left out, the per-frame-reset
+/// primary probe table stays empty, so indoor floors and glass are not flooded
+/// with sky light nothing blocks.
+const RT_OFF_PROBE_PASSES: [&str; 2] = [
+    // indirect_light_probes:CS_Primary_RegisterAllocationRequests
+    "14264103296aa43a",
+    // indirect_light_probes:CS_Primary_UpdateVirtualTable
+    "715da27a0501263f",
+];
+
+/// Ray-traced passes whose rays all miss with RT off: irradiance cache and RT
+/// distant shadow traces (card time for nothing; may leave their old content
+/// standing).
+const RT_OFF_DEAD_PASSES: [&str; 9] = [
+    // indirect_light_probes:CS_IrradianceCache_RegisterAllocationRequests
+    "e07a678d3f79d4cd",
+    // indirect_light_probes:CS_IrradianceCache_UpdateVirtualTable
+    "5ff1c28eb25904c0",
+    // indirect_light_probes:CS_IrradianceCache_GatherVBuffer_WithFar
+    "b58eb3ca6ee46427",
+    // indirect_light_probes:CS_IrradianceCache_ShadowTrace_WithFar
+    "f607780aa8e502d0",
+    // indirect_light_probes:CS_IrradianceCache_Shade
+    "a53a7977fe762268",
+    // CS_RTDistantShadowTrace32_Tiled
+    "a1b20bc47e3c9597",
+    // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+    "17829ac71aab4e8d",
+    // CS_RTDistantShadowTraceLeakPlug32_Tiled
+    "e8c962358d862e3f",
+    // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+    "afeea48bbb9913ad",
+];
+
+/// `LARP_RT_OFF_SKIP` (only with `LARP_RT=off`): which of #4576's passes are left
+/// out. Unset, `0` or `off`: none (default); `probe`: the primary probe passes;
+/// `dead`: the dead RT passes; `1`, `on` or `all`: both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RtOffSkip {
+    probe: bool,
+    dead: bool,
+}
+
+fn parse_rt_off_skip(set: Option<&str>) -> RtOffSkip {
+    let none = RtOffSkip { probe: false, dead: false };
+    let Some(set) = set.map(str::trim).filter(|v| !v.is_empty()) else {
+        return none;
+    };
+    match set.to_ascii_lowercase().as_str() {
+        "1" | "on" | "all" => RtOffSkip { probe: true, dead: true },
+        "probe" => RtOffSkip { probe: true, dead: false },
+        "dead" => RtOffSkip { probe: false, dead: true },
+        _ => none,
+    }
+}
+
+fn rt_off_skip() -> RtOffSkip {
+    static SET: std::sync::OnceLock<RtOffSkip> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse_rt_off_skip(std::env::var("LARP_RT_OFF_SKIP").ok().as_deref());
+        if crate::rt::off() && set != (RtOffSkip { probe: false, dead: false }) {
+            tracing::info!(probe = set.probe, dead = set.dead, "RT off: ray-traced passes left out (LARP_RT_OFF_SKIP)");
+        }
+        set
+    })
+}
+
+/// Whether `hash`'s dispatches are left out.
+fn skip_with_rt_off(hash: &str, rt_off: bool, skip: RtOffSkip) -> bool {
+    rt_off && ((skip.probe && RT_OFF_PROBE_PASSES.contains(&hash)) || (skip.dead && RT_OFF_DEAD_PASSES.contains(&hash)))
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -886,7 +981,7 @@ impl HostPipeline {
                 },
             )
         };
-        if compute.is_some() {
+        if let Some(cs) = compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -917,6 +1012,15 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let rt_off = crate::rt::off();
+            let no_rt_skip = rt_off && skip_with_rt_off(&cs.hash, rt_off, rt_off_skip());
+            let no_rt_barrier = barrier_with_rt_off(&cs.hash, rt_off);
+            if no_rt_skip {
+                tracing::info!(shader = %cs.hash, "RT off: a ray-traced pass whose rays all miss is left out (LARP_RT_OFF_SKIP)");
+            }
+            if no_rt_barrier {
+                tracing::info!(shader = %cs.hash, "RT off: a global UAV barrier around MaterialTilesInitial");
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -933,6 +1037,8 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                no_rt_skip,
+                no_rt_barrier,
             });
         }
         let Some(g) = g else {
@@ -1005,6 +1111,8 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                no_rt_skip: false,
+                no_rt_barrier: false,
             });
         }
 
@@ -1144,6 +1252,8 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            no_rt_skip: false,
+            no_rt_barrier: false,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

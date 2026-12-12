@@ -5130,6 +5130,11 @@ impl State {
         if crate::rt::off() && self.sky_miss_left_out(p) {
             return;
         }
+        // RT off, `LARP_RT_OFF_SKIP`: a ray-traced pass whose rays all miss
+        // (larp PR #4576, iguessrob; never with RT on).
+        if p.no_rt_skip {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -5147,6 +5152,12 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        // RT off: MaterialTilesInitial's tile lists are read before they are
+        // complete (black tiles at edges) without a global UAV barrier around it
+        // (larp PR #4576, iguessrob; never with RT on).
+        if p.no_rt_barrier {
+            rt_off_uav_barrier(list);
+        }
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -5165,6 +5176,9 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        if p.no_rt_barrier {
+            rt_off_uav_barrier(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -8529,6 +8543,10 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (LARP_RAYMISS_SKIP=0 disables)");
             return Prepare::Dropped;
         }
+        // RT off, `LARP_RT_OFF_SKIP` (larp PR #4576): left out on purpose, not dropped.
+        if p.no_rt_skip {
+            return Prepare::Ready;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8661,6 +8679,9 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        if p.no_rt_barrier {
+            rt_off_uav_barrier(list);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         if let Some((param, dword)) = parts {
@@ -8684,6 +8705,9 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             });
+        }
+        if p.no_rt_barrier {
+            rt_off_uav_barrier(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -11167,6 +11191,18 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
         roots[0].contains(&format!("{:#x}", &list as *const _ as usize)),
         "{capture}"
     );
+}
+
+/// A global (null-resource) UAV barrier, as larp PR #4576 (iguessrob) records
+/// around `CS_MaterialTilesInitial` with RT off (`HostPipeline::no_rt_barrier`).
+fn rt_off_uav_barrier(list: &HostList) {
+    // SAFETY: an open list; a null-resource UAV barrier.
+    unsafe {
+        list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
+    }
 }
 
 // RT-off stand-in helpers (`crate::ambient`): ported from Praisser/DarlingLucia v2.4.3
