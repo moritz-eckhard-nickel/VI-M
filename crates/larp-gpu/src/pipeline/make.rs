@@ -4108,6 +4108,7 @@ mod tests {
             builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            ambient: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4226,6 +4227,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             builder_spilled: OnceLock::new(),
+            ambient: None,
         })
     }
 

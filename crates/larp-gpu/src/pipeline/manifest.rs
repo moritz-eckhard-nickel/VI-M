@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 48] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -92,6 +92,32 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    // The RT-off stand-in for the indirect light and its RT-off skips
+    // (`crate::ambient`, Praisser/DarlingLucia v2.4.3; larp PRs #3083 and
+    // #4576): read at dispatch or by passes compiled at run time, never in a
+    // pipeline's description, so A/B of them keeps the manifest (as larp
+    // dedfcfd21 did for LARP_AMBIENT and LARP_AMBIENT_SHADE).
+    "LARP_AMBIENT",
+    "LARP_AMBIENT_SPECULAR",
+    "LARP_AMBIENT_SPECULAR_ALPHA",
+    "LARP_AMBIENT_SPECULAR_BOUND",
+    "LARP_AMBIENT_AIR",
+    "LARP_AMBIENT_ALPHA",
+    "LARP_AMBIENT_MOST",
+    "LARP_AMBIENT_CELL_RISE",
+    "LARP_AMBIENT_SETTLE",
+    "LARP_AMBIENT_FILTER",
+    "LARP_AMBIENT_FLOOR",
+    "LARP_AMBIENT_SHADE",
+    "LARP_AMBIENT_ONCE",
+    "LARP_AMBIENT_CLEAN",
+    "LARP_AMBIENT_CHROMA_SCRUB",
+    "LARP_AMBIENT_PROBE_OUTLIERS",
+    "LARP_RAYMISS_SKIP",
+    "LARP_RT_OFF_FOG",
+    "LARP_RT_OFF_SKY_GATHER",
+    "LARP_RT_OFF_SKIP",
+    "LARP_MISS_GLASS_DEPTH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -847,6 +873,10 @@ mod tests {
         }
         for place in PLACES {
             assert!(!affects_blobs(OsStr::new(place)), "{place}");
+        }
+        // The RT-off stand-in's switches (`crate::ambient`) keep the manifest.
+        for knob in ["LARP_AMBIENT", "LARP_AMBIENT_CELL_RISE", "LARP_RT_OFF_SKIP", "LARP_RAYMISS_SKIP"] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
         // Whole names only: a longer name that starts with one still counts.
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));

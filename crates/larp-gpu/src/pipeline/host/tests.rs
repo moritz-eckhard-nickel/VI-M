@@ -2,7 +2,10 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{
+    Fallback, GraphicsState, RT_OFF_DEAD_PASSES, RT_OFF_PROBE_PASSES, RtOffSkip, barrier_with_rt_off,
+    parse_rt_off_skip, skip_with_rt_off, with_rect_fallback,
+};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -365,4 +368,47 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
     assert!(res.is_ok(), "root signature serialization failed: {res:?}");
     assert!(blob.is_some());
+}
+
+// From larp PR #4576 (iguessrob, c529c9c2d), with VI-M's gate (`LARP_RT=off`)
+// and the skip list behind `LARP_RT_OFF_SKIP` (default off).
+#[test]
+fn rt_off_skip_list_is_off_by_default_and_only_with_rt_off() {
+    let none = parse_rt_off_skip(None);
+    assert_eq!(none, RtOffSkip { probe: false, dead: false });
+    assert_eq!(parse_rt_off_skip(Some("")), none);
+    assert_eq!(parse_rt_off_skip(Some("0")), none);
+    assert_eq!(parse_rt_off_skip(Some("off")), none);
+    assert_eq!(parse_rt_off_skip(Some("nonsense")), none);
+    let all = parse_rt_off_skip(Some("1"));
+    assert_eq!(all, RtOffSkip { probe: true, dead: true });
+    assert_eq!(parse_rt_off_skip(Some(" ALL ")), all);
+    assert_eq!(parse_rt_off_skip(Some("on")), all);
+    let probe = parse_rt_off_skip(Some("probe"));
+    let dead = parse_rt_off_skip(Some("dead"));
+    assert_eq!(probe, RtOffSkip { probe: true, dead: false });
+    assert_eq!(dead, RtOffSkip { probe: false, dead: true });
+    for hash in RT_OFF_PROBE_PASSES {
+        assert!(!skip_with_rt_off(hash, true, none), "default keeps {hash}");
+        assert!(!skip_with_rt_off(hash, false, all), "RT on keeps {hash}");
+        assert!(skip_with_rt_off(hash, true, all));
+        assert!(skip_with_rt_off(hash, true, probe));
+        assert!(!skip_with_rt_off(hash, true, dead));
+    }
+    for hash in RT_OFF_DEAD_PASSES {
+        assert!(!skip_with_rt_off(hash, true, none), "default keeps {hash}");
+        assert!(!skip_with_rt_off(hash, false, all), "RT on keeps {hash}");
+        assert!(skip_with_rt_off(hash, true, all));
+        assert!(skip_with_rt_off(hash, true, dead));
+        assert!(!skip_with_rt_off(hash, true, probe));
+    }
+    assert_eq!(RT_OFF_PROBE_PASSES.len() + RT_OFF_DEAD_PASSES.len(), 11);
+    assert!(!skip_with_rt_off("0000000000000000", true, all));
+}
+
+#[test]
+fn material_tiles_barrier_is_added_only_with_rt_off() {
+    assert!(barrier_with_rt_off("bad01f53f53248e5", true));
+    assert!(!barrier_with_rt_off("bad01f53f53248e5", false));
+    assert!(!barrier_with_rt_off("0000000000000000", true));
 }

@@ -530,6 +530,20 @@ pub(crate) fn record_copy_sync(list: &ID3D12GraphicsCommandList, after: bool) {
     record_on(list, &[global], &[]);
 }
 
+/// One `Barrier` call of a global compute UAV sync (`SYNC_COMPUTE_SHADING`
+/// -> `SYNC_COMPUTE_SHADING`, `ACCESS_UNORDERED_ACCESS` ->
+/// `ACCESS_UNORDERED_ACCESS`) into `list` (the RT-off stand-in's passes,
+/// `crate::ambient`; ported from Praisser/DarlingLucia v2.4.3, 86e4aa1).
+pub(crate) fn compute_uav_sync(list: &HostList) {
+    record_global(
+        &list.list7,
+        SYNC_COMPUTE_SHADING,
+        SYNC_COMPUTE_SHADING,
+        ACCESS_UNORDERED_ACCESS,
+        ACCESS_UNORDERED_ACCESS,
+    );
+}
+
 fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, globals, textures),

@@ -65,6 +65,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The indirect-light role of a compute program ([`crate::ambient`]), never
+    /// cached on disk; only looked for with `LARP_RT=off` (`crate::rt::off`).
+    /// Ported from Praisser/DarlingLucia v2.4.3 (86e4aa1).
+    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -114,6 +118,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                ambient: (stage == "compute" && crate::rt::off()).then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
         .clone()
@@ -140,6 +145,12 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The container's bytes, as the title passed them (the RT-off stand-in
+    /// looks for the program's name in them, `crate::ambient::light_at`).
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (indicating the console's ray-tracing structure builder).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -411,6 +422,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         builder_spilled: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
+        ambient: None,
     }))
 }
 
@@ -676,7 +688,115 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+// RT off (`LARP_RT=off`, `crate::rt::off`): ported from Praisser/DarlingLucia v2.4.3
+// (86e4aa1; v2.4.2 5cb2eeb), GPL-3.0-or-later.
+
+/// The title's fog and haze composite (it lays the froxel fog and the quarter-size
+/// haze layer over the lit picture). With hardware ray tracing off its fog is lit by
+/// sky light nothing blocks indoors: rooms fill with a blue haze. Left out then
+/// (`LARP_RT_OFF_FOG=1` keeps it); outdoors keeps its sky, and loses only that haze.
+const RT_OFF_FOG: &str = "577248728544d74b";
+
+/// The two programs that write the rays' distances the materials read (a 2304x576
+/// list of rays, `Primary_GatherVBuffer_WithFar` and the pass after it), and where
+/// each writes them. With hardware ray tracing off every ray finds nothing and says
+/// open sky: indoor surfaces near windows (sheets, doors, frames, curtains) take the
+/// sky's light, white and grainy. Zeroed after them (each ray hit something unlit),
+/// shade outdoors goes black. So the share of rays zeroed follows how much of the
+/// picture is indoors ([`crate::ambient::indoor_weight`]); `LARP_RT_OFF_SKY_GATHER`.
+const RT_OFF_SKY_GATHER: [(&str, (u8, u32)); 2] = [("3592426e3e9142d8", (1, 120)), ("cfd83392ec9ae408", (1, 96))];
+
+/// Where `hash`, if it is one of the sky gathers, writes the rays' distances.
+pub(crate) fn sky_gather_slot(hash: &str) -> Option<(u8, u32)> {
+    RT_OFF_SKY_GATHER.iter().find(|(h, _)| *h == hash).map(|&(_, at)| at)
+}
+
+/// The share of a sky gather's rays to mark unlit now (0: none, and those marked
+/// before given back); `None` when nothing is to be done (RT on, or kept).
+pub(crate) fn sky_gather_share_now() -> Option<f32> {
+    (crate::rt::off() && gather() != Gather::Kept)
+        .then(|| sky_gather_share(false, gather(), crate::ambient::indoor_weight))
+}
+
+fn sky_gather_share(rt_active: bool, gather: Gather, indoors: impl FnOnce(f32, f32) -> f32) -> f32 {
+    if rt_active {
+        return 0.0;
+    }
+    match gather {
+        Gather::Kept => 0.0,
+        Gather::LeftOut => 1.0,
+        Gather::Indoors { full, none, most } => indoors(full, none) * most,
+    }
+}
+
+/// `LARP_RT_OFF_SKY_GATHER`: `1` keeps the gathers' distances, `skip` always zeroes
+/// them, `indoors[:<full>,<none>[,<most>]]` (unset: `indoors:0.9,0.6,0.85`; a doorway or a
+/// covered porch reads 0.35-0.6, a room 0.93-1) zeroes
+/// `most` of them from that interior share of the picture up, none from the second
+/// down, as it was between (the rest keep the sky that comes in through doors and
+/// windows).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gather {
+    Kept,
+    LeftOut,
+    Indoors { full: f32, none: f32, most: f32 },
+}
+
+fn parse_gather(set: Option<&str>) -> Gather {
+    let usual = Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 };
+    let Some(set) = set.map(str::trim).filter(|v| !v.is_empty()) else {
+        return usual;
+    };
+    if set == "1" || set.eq_ignore_ascii_case("keep") {
+        return Gather::Kept;
+    }
+    if set.eq_ignore_ascii_case("skip") || set == "0" {
+        return Gather::LeftOut;
+    }
+    let Some(rest) = set.strip_prefix("indoors") else {
+        return usual;
+    };
+    let parts: Vec<Option<f32>> = rest.trim_start_matches(':').split(',').map(|v| v.trim().parse::<f32>().ok()).collect();
+    let unit = |v: f32| (0.0..=1.0).contains(&v);
+    let (full, none, most) = match parts.as_slice() {
+        [Some(full)] => (*full, full * 0.3, 0.85),
+        [Some(full), Some(none)] => (*full, *none, 0.85),
+        [Some(full), Some(none), Some(most)] => (*full, *none, *most),
+        _ => return usual,
+    };
+    if unit(full) && unit(most) && (0.0..=full).contains(&none) {
+        Gather::Indoors { full, none, most }
+    } else {
+        usual
+    }
+}
+
+fn gather() -> Gather {
+    static SET: OnceLock<Gather> = OnceLock::new();
+    *SET.get_or_init(|| parse_gather(std::env::var("LARP_RT_OFF_SKY_GATHER").ok().as_deref()))
+}
+
+/// Whether RT off leaves out `hash`: the fog composite, unless kept.
+fn rt_off_left_out(hash: &str, rt_active: bool, fog_kept: bool) -> bool {
+    !rt_active && !fog_kept && hash == RT_OFF_FOG
+}
+
+fn rt_off_fog_kept() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var("LARP_RT_OFF_FOG").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    if crate::rt::off()
+        && let Some(shader) = shaders.iter().find(|s| s.hash == RT_OFF_FOG)
+        && rt_off_left_out(&shader.hash, false, rt_off_fog_kept())
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("RT off: the fog composite is left out, its sky light would haze rooms (LARP_RT_OFF_FOG=1 keeps it)");
+        });
+        return Some(shader.hash.as_str());
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
@@ -1257,4 +1377,33 @@ mod stream_tests {
         bad.code = vec![0xFF, 0xFF];
         assert_eq!(super::store_flags(&bad), (true, true, true));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rt_off_leaves_out_the_fog_composite_and_zeroes_the_sky_gathers_by_indoor_share() {
+    assert!(rt_off_left_out(RT_OFF_FOG, false, false));
+    assert!(!rt_off_left_out(RT_OFF_FOG, true, false));
+    assert!(!rt_off_left_out(RT_OFF_FOG, false, true));
+    assert!(!rt_off_left_out("3592426e3e9142d8", false, false));
+    assert_eq!(sky_gather_slot("3592426e3e9142d8"), Some((1, 120)));
+    assert_eq!(sky_gather_slot("cfd83392ec9ae408"), Some((1, 96)));
+    assert_eq!(sky_gather_slot(RT_OFF_FOG), None);
+    let usual = parse_gather(None);
+    assert!((sky_gather_share(false, usual, |_, _| 1.0) - 0.85).abs() < 1e-6);
+    assert_eq!(sky_gather_share(true, usual, |_, _| 0.7), 0.0);
+    assert_eq!(sky_gather_share(false, Gather::Kept, |_, _| 1.0), 0.0);
+    assert_eq!(sky_gather_share(false, Gather::LeftOut, |_, _| 0.0), 1.0);
+}
+
+#[cfg(test)]
+#[test]
+fn sky_gather_settings() {
+    assert_eq!(parse_gather(None), Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 });
+    assert_eq!(parse_gather(Some("1")), Gather::Kept);
+    assert_eq!(parse_gather(Some("skip")), Gather::LeftOut);
+    assert_eq!(parse_gather(Some("indoors:0.6,0.3")), Gather::Indoors { full: 0.6, none: 0.3, most: 0.85 });
+    assert_eq!(parse_gather(Some("indoors:0.6,0.3,1")), Gather::Indoors { full: 0.6, none: 0.3, most: 1.0 });
+    assert_eq!(parse_gather(Some("indoors:0.3,0.6")), Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 });
+    assert_eq!(parse_gather(Some("nonsense")), Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 });
 }
