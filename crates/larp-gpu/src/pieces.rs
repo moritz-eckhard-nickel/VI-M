@@ -954,7 +954,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    // The streaming arena's own memory straight, with nothing asked first
+    // (the idea of larpneo, aa60a1f); a page that is gone, and any other
+    // source, as before.
+    let straight = crate::pager::in_arena(system, len) && crate::safecopy::copy_known(system as *const u8, data, len);
+    if !straight && !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
     let mut g = state();

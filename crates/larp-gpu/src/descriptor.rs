@@ -1767,6 +1767,7 @@ pub(crate) fn forget(resource: usize) {
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gone = Vec::with_capacity(entries.len());
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1785,7 +1786,12 @@ pub(crate) fn forget(resource: usize) {
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
+        gone.push((i, generation));
     }
+    // (The locks back first: `stage::let_go_forgotten`.)
+    drop(ended);
+    drop(views);
+    stage::let_go_forgotten(&gone);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold

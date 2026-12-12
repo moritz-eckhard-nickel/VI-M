@@ -2380,7 +2380,9 @@ impl Mine {
 
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
+/// Called with the view table locked, so it takes no lock of its own: a
+/// making holds its entry's lock while it asks the view table
+/// ([`take_kept`]).
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
     if let Some(e) = entry_made(i) {
@@ -2390,6 +2392,43 @@ pub(crate) fn forgot(i: u32, generation: u32) {
             count(N::Cleared);
         }
     }
+}
+
+/// After [`forgot`], with the view table's lock given back: the views kept
+/// of the `ended` entries (index, generation) are retired now, not when
+/// [`sweep`] next comes by (held back for seconds under load), so that the
+/// layer's own reference beside each slot (`Staged::resource`) goes with
+/// the title's. After larp PR #4831 (ZorionTen, issue #4810), which took
+/// the entry's lock under the view table's: against [`take_kept`], which
+/// takes them the other way round, that could wait for ever.
+pub(crate) fn let_go_forgotten(ended: &[(u32, u32)]) {
+    let views: Vec<Ended> = ended.iter().filter_map(|&(i, g)| let_go_in(&TABLE, &RANGED, i, g)).collect();
+    if !views.is_empty() {
+        retire_all(views);
+    }
+}
+
+/// Takes the view of `generation` out of entry `i`, if it is still the one
+/// kept there (a later generation's making retires the one it replaces).
+fn let_go_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, generation: u32) -> Option<Ended> {
+    let e = table.made(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref()?.key != u64::from(generation) << 32 | u64::from(i) {
+        return None;
+    }
+    // A making that had read the view before its release may have put the
+    // key back: cleared for good here (keys are only set under this lock).
+    if e.key.swap(0, AcqRel) != 0 {
+        moved_now();
+    }
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
 }
 
 /// Whether `view` is one the title made of no resource: a null view of its
@@ -3288,7 +3327,6 @@ mod ready_scratch_tests {
     ) {
         let e = table.entry(idx).expect("valid page index");
         e.used.store(used, Relaxed);
-        e.key.store(key_val, Release);
         if let Some((a, b)) = range {
             ranged
                 .lock()
@@ -3296,7 +3334,13 @@ mod ready_scratch_tests {
                 .get_or_insert_with(Ranged::default)
                 .insert(idx, 1, a, b);
         }
-        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+        let kept = fake_kept(key_val, range);
+        // As `put_kept` writes them: the kept view, then its place.
+        *e.kept.lock().unwrap() = Some(kept);
+        e.view.store(e.kept.lock().unwrap().as_ref().map_or(std::ptr::null_mut(), |k| Arc::as_ptr(k).cast_mut()), Release);
+        // The place before the key, as `put_kept` writes it: a bind that
+        // reads the key finds the place already there.
+        e.key.store(key_val, Release);
     }
 
     #[test]
@@ -3383,6 +3427,41 @@ mod ready_scratch_tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    /// A released resource's view leaves its entry at once; one of another
+    /// generation stays, and a second call finds nothing.
+    #[test]
+    fn a_released_resources_view_is_let_go_at_once() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let (idx, generation) = (7u32, 3u32);
+        init_page(&table, idx as usize / PAGE);
+        let record = u64::from(generation) << 32 | u64::from(idx);
+        put_entry(&table, &ranged, idx, 10, record, Some((0x2000, 0x2100)));
+        let e = table.made(idx).expect("page just initialized");
+        assert!(let_go_in(&table, &ranged, idx, generation + 1).is_none());
+        assert!(e.kept.lock().unwrap().is_some() && e.key.load(Acquire) != 0);
+
+        assert!(matches!(let_go_in(&table, &ranged, idx, generation), Some(Ended::Kept(_))));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+        assert!(let_go_in(&table, &ranged, idx, generation).is_none());
+    }
+
+    /// The entry's lock is not asked for under the view table's
+    /// ([`forgot`]): it returns while a making holds the entry.
+    #[test]
+    fn forgetting_waits_for_no_making() {
+        let i = (PAGES * PAGE - 1) as u32;
+        let e = entry(i).expect("the table's last entry");
+        let key = 5u64 << 32;
+        let _making = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+        e.key.store(key, Release);
+        forgot(i, 5);
+        assert_eq!(e.key.load(Acquire), 0);
     }
 
     #[test]
