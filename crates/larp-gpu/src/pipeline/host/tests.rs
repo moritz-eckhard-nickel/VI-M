@@ -288,15 +288,22 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         larp_shader::emit::SLOT_SHIFTS,
     ] {
         assert_eq!(
-            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, false),
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
+    }
+    // On NVIDIA hosts those two stay DATA_VOLATILE as well.
+    for slot in [larp_shader::emit::SLOT_STRIDES, larp_shader::emit::SLOT_SHIFTS] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, true),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
         );
     }
     // Title root CBVs stay DATA_VOLATILE (256B-aligned CBVs can bind GPU-owned
     // mutable `shadow.buffer` memory across cached `Sent` bindings).
     for slot in [0u8, 1, 7, 15] {
         assert_eq!(
-            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot, false),
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
         );
     }
@@ -310,7 +317,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         larp_shader::emit::sites::SLOT_RTAS + 1,
     ] {
         assert_eq!(
-            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, false),
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
         );
     }
@@ -325,7 +332,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         crate::rt::SLOT_POOL,
     ] {
         assert_eq!(
-            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot),
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot, false),
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
         );
     }
@@ -346,7 +353,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                 ShaderRegister: u32::from(slot),
                 RegisterSpace: 1,
-                Flags: super::root_descriptor_flags(kind, slot),
+                Flags: super::root_descriptor_flags(kind, slot, false),
             },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,

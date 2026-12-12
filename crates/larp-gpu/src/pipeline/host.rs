@@ -927,7 +927,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: root_descriptor_flags(kind, slot),
+                                Flags: root_descriptor_flags(kind, slot, larp_shader::emit::host_nvidia()),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -1520,16 +1520,22 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
 ///   CPU-mapped directory buffer concurrently while earlier lists run.
 /// - Title root SRVs, ray-tracing TLAS SRVs (`SLOT_RTAS + k`), and all UAVs
 ///   stay `DATA_VOLATILE`.
+/// - On an NVIDIA host (`nvidia`) everything stays `DATA_VOLATILE`, as before
+///   larp #5497: the promise lets the driver make shader variants of its own,
+///   and VI-M saw crashes in that variant store only from the merge that
+///   brought it on (docs/moritz/VIM49-ABSTURZ.md).
 fn root_descriptor_flags(
     kind: D3D12_ROOT_PARAMETER_TYPE,
     slot: u8,
+    nvidia: bool,
 ) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
     match kind {
         D3D12_ROOT_PARAMETER_TYPE_SRV
-            if matches!(
-                slot,
-                larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
-            ) =>
+            if !nvidia
+                && matches!(
+                    slot,
+                    larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
+                ) =>
         {
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
         }
