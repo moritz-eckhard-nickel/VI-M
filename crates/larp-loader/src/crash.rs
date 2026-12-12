@@ -427,6 +427,79 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: as above.
+    unsafe { write_dump(info) };
+}
+
+/// Writes a small minidump (every thread's stack and the loaded modules, no
+/// heap) next to the crash log as `crash-<process>.dmp`, once a run: a crash
+/// inside a driver says nothing without what its own threads were doing.
+/// The last [`DUMPS_KEPT`] are kept. The file stays on this PC: `zip-logs`
+/// does not take it.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+unsafe fn write_dump(info: *const EXCEPTION_POINTERS) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        MINIDUMP_EXCEPTION_INFORMATION, MiniDumpNormal, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules,
+        MiniDumpWriteDump,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(dir) = LOG.get().and_then(|f| f.parent()) else { return };
+    if info.is_null() || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    prune_dumps(dir, DUMPS_KEPT - 1);
+    let path = dir.join(format!("crash-{}.dmp", std::process::id()));
+    let Ok(file) = std::fs::File::create(&path) else { return };
+    // SAFETY: our own process and thread, an open file, and the exception the
+    // caller passes on.
+    let written = unsafe {
+        let exception = MINIDUMP_EXCEPTION_INFORMATION {
+            ThreadId: GetCurrentThreadId(),
+            ExceptionPointers: info.cast_mut(),
+            ClientPointers: 0,
+        };
+        MiniDumpWriteDump(
+            GetCurrentProcess(),
+            GetCurrentProcessId(),
+            file.as_raw_handle(),
+            MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules,
+            &raw const exception,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if written == 0 {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    append_to_log(&format!("minidump: {}", path.display()));
+}
+
+/// Minidumps left next to the crash log.
+const DUMPS_KEPT: usize = 5;
+
+/// Removes the oldest `crash-*.dmp` in `dir` until `keep` are left.
+fn prune_dumps(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut dumps: Vec<_> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("crash-") && name.ends_with(".dmp")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    dumps.sort();
+    let extra = dumps.len().saturating_sub(keep);
+    for (_, path) in dumps.drain(..extra) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -1229,6 +1302,27 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod dump_tests {
+    #[test]
+    fn only_the_newest_dumps_are_kept() {
+        let dir = std::env::temp_dir().join(format!("larp-dump-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH;
+        for n in 0..4u64 {
+            let file = std::fs::File::create(dir.join(format!("crash-{n}.dmp"))).unwrap();
+            file.set_modified(old + std::time::Duration::from_secs(n + 1)).unwrap();
+        }
+        std::fs::write(dir.join("crashes.log"), "x").unwrap();
+        super::prune_dumps(&dir, 2);
+        let left: Vec<_> = (0..4).filter(|n| dir.join(format!("crash-{n}.dmp")).exists()).collect();
+        let log = dir.join("crashes.log").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [2, 3]);
+        assert!(log);
+    }
+}
 
 #[cfg(test)]
 mod handler_tests {
