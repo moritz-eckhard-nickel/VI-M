@@ -65,14 +65,19 @@ float3 linear_to_pq(float3 nits) {
 float4 texel(Corner c) : SV_Target {
     // bar_u_scale != 0: a 16:9 interface plane over a native output of
     // another aspect, drawn over the whole width. The plane's 16:9 area is
-    // the middle: on a taller output (16:10) its sides are cropped; on a
+    // the middle. On a taller output (16:10, below 1) it spans the width,
+    // so nothing of it is cut off, and its first and last rows go on above
+    // and below it (a menu's ground and a fade fill the screen, the HUD's
+    // are clear). On a
     // wider one (21:9, 32:9), past it only the rows that are opaque black at
     // both of the plane's edges (a cinematic's bars) go on, so the bars span
     // the output (issue #1266). A row black at one edge only is left out, so
     // a dark texel at one edge cannot paint a line across that side.
     float2 uv = c.uv;
-    if (bar_u_scale != 0.0) {
+    if (bar_u_scale > 1.0) {
         uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+    } else if (bar_u_scale > 0.0) {
+        uv.y = (uv.y - 0.5) / bar_u_scale + 0.5;
     }
     float4 col = plane.Sample(stretch, saturate(uv));
     if (uv.x < 0.0 || uv.x > 1.0) {
@@ -410,8 +415,10 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 /// the factor the pass's shader maps the plane's u with when it draws over
 /// the whole width. Above 1 (21:9, 32:9) the interface stays in the middle
 /// and only its opaque black rows, a cinematic's bars, go on to the sides
-/// (issue #1266); below 1 (16:10) the plane's sides are cropped, as the
-/// widened viewport this replaces did. 0 (the plane over the whole target)
+/// (issue #1266); below 1 (16:10) the interface spans the width and the
+/// shader maps v with it instead (VI-M 50.1: larp crops the sides there,
+/// which cut off the start screen's prompts and the HUD's edges), the area
+/// [`interface_area`] gives the pointer. 0 (the plane over the whole target)
 /// for a 16:9 output, a plane that is not 16:9, or an empty size.
 fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
     if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
@@ -545,9 +552,12 @@ mod tests {
         // 16:9 outputs keep the plane over the whole target.
         assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
         assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
-        // A 16:10 output crops the plane's sides, as the widened viewport did.
+        // 16:10: below 1, the shader keeps the width and maps v.
         assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
         assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
+        assert!((interface_u_scale([1680, 1050], [1920, 1080]) - 0.9).abs() < 1e-6);
+        // The share of the height it then takes is the pointer's area.
+        assert!(near(interface_area_for([1680, 1050], (1680, 1050), (3840, 2160), false), [0.0, 0.05, 1.0, 0.9]));
         // A plane that is not 16:9, or an empty size, is left alone.
         assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
         assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);

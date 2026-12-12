@@ -195,6 +195,17 @@ $env:LARP_GAME_LANGUAGE = 'de-DE'
 $exeText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $bin 'larp.exe')))
 $env:LARP_RESOLUTION = if ($exeText.Contains('1680x1050')) { '1680x1050' } else { '1920x1080' }
 $exeText = $null
+# VI-M 50.1: the replacement shaders belong to a build. bin\shader-replace stayed the one of 2026-12-08
+# through every version that came as an exe alone; a version brings its own as bin\shader-replace.<version>
+# now, taken here whichever starter runs (larp.exe is the version whose file is the same).
+$exeNow = Get-Item -LiteralPath (Join-Path $bin 'larp.exe')
+foreach ($d in Get-ChildItem -LiteralPath $bin -Directory -Filter 'shader-replace.*') {
+    $own = Join-Path $bin ('larp.exe.' + $d.Name.Substring('shader-replace.'.Length))
+    if ((Test-Path -LiteralPath $own) -and (Get-Item -LiteralPath $own).Length -eq $exeNow.Length -and
+        (Get-FileHash -LiteralPath $own).Hash -eq (Get-FileHash -LiteralPath $exeNow.FullName).Hash) {
+        $env:LARP_SHADER_REPLACE = $d.FullName
+    }
+}
 # Any other switch from a starter: VIM_LARP_<NAME> becomes LARP_<NAME> (set at the end, below).
 # --- VI-M 17.1 ------------------------------------------------------------------------------------
 # The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and
