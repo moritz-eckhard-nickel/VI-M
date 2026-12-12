@@ -7,12 +7,18 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
+VI-M 49 Test (12.12. nachts): RT aus mit richtigem Licht, Schutz gegen Abstuerze.
+  - VI-M-49-RT-aus-starten.cmd: ohne Raytracing, Raeume bekommen Ersatz-Licht (aus DarlingLucia).
+  - VI-M-49-starten.cmd: mit Raytracing.
+  - Deutsch: im Spiel einmal Settings > Interface > Language > Deutsch.
+  - Der erste Start baut Shader und Pipelines neu. Zurueck: VI-M-48-starten.cmd.
+
 VI-M 48 (12.12. nachts): larp neu + Teile aus vodka, DarlingLucia, Delusion, Revive.
   - Spiel auf Deutsch (Menues, Untertitel). Zurueck: set VIM_LARP_GAME_LANGUAGE=system im Starter.
   - Mausrad zoomt durch das Zielfernrohr (Scharfschuetzengewehr, beim Zielen).
   - Schnelle Mausschwenks gehen bei Rucklern nicht mehr verloren. Bunte Wasserraender weg.
   - larp-Shader-Fixes: der erste Start baut die Shader neu (~1 Stunde).
-  - Start: VI-M-48-starten.cmd. Ohne Raytracing: VI-M-48-RT-aus-starten.cmd.
+  - Start: VI-M-48-starten.cmd.
   - VI-M-48exp1-starten.cmd: + zwei CPU-Experimente (Thread-Prioritaeten, Lesen ohne Sperre).
   - VI-M-48exp2-starten.cmd: rechnet genau 1680x1050 (dein Monitor) + Fix fuer schnelle Drehungen.
 
