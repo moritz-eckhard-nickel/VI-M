@@ -189,6 +189,12 @@ $env:LARP_QE_STICKS = '1'
 # from the Windows user's locale (en-US on his PC); this tells it de-DE instead, Windows stays as it is.
 # Back to the PC's language: set VIM_LARP_GAME_LANGUAGE=system in a starter (or en-US, fr-FR, ...).
 $env:LARP_GAME_LANGUAGE = 'de-DE'
+# VI-M 50 (2026-12-12, his wish): always the monitor's 1680x1050, whatever the settings file says and
+# whichever starter is used. Versions up to VI-M 49 (except 48exp2) do not know that size: they get
+# 1920x1080 as before. Another size: set VIM_LARP_RESOLUTION=1920x1080 in a starter.
+$exeText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $bin 'larp.exe')))
+$env:LARP_RESOLUTION = if ($exeText.Contains('1680x1050')) { '1680x1050' } else { '1920x1080' }
+$exeText = $null
 # Any other switch from a starter: VIM_LARP_<NAME> becomes LARP_<NAME> (set at the end, below).
 # --- VI-M 17.1 ------------------------------------------------------------------------------------
 # The driver's background recompile threads run free again (VI-M 9 gave them the lowest priority and

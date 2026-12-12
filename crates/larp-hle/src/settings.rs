@@ -793,6 +793,35 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// The primary monitor's mode in pixels, whatever the process' DPI setting
+/// (none in tests, which must not depend on the PC they run on).
+fn monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    if cfg!(test) {
+        return None;
+    }
+    // SAFETY: a plain structure the call fills.
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = size_of_val(&mode) as u16;
+    // SAFETY: the primary display's current mode into our structure.
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (ok != 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+/// VI-M: the choice a 16:10 monitor gets instead of a larger `asked` size
+/// (or of none asked, the title's own): its own size. A 16:9 size larger
+/// than such a monitor is only scaled down again, so it costs and shows
+/// less. Other monitors keep what was asked.
+fn fit_monitor(s: &Setting, asked: Option<(u32, u32)>, monitor: (u32, u32)) -> Option<&'static larp_game::settings::Choice> {
+    if !matches!(monitor, (1680, 1050) | (1920, 1200)) {
+        return None;
+    }
+    if asked.is_some_and(|(w, h)| (w, h) == monitor || w < monitor.0 || h < monitor.1) {
+        return None;
+    }
+    s.choices.iter().find(|c| size_of(c.value) == monitor)
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -876,6 +905,18 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+        if matches!(o.def.target, Target::OutputSize { .. })
+            && o.env.is_none()
+            && let Some(size) = monitor_size()
+            && let Some(choice) = fit_monitor(o.def, o.wanted.map(|i| size_of(o.def.choices[i].value)), size)
+        {
+            println!(
+                "resolution     the monitor is {0}x{1}: the title runs at {0}x{1} (the file's size is larger; \
+                 LARP_RESOLUTION keeps another)",
+                size.0, size.1
+            );
+            o.env = Some((choice.text.to_owned(), choice.value));
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -1571,7 +1612,7 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, apply_draw_scale, applying, asking, env,
-        env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, parse_scale_env, put,
+        env_values, env_with, file, fit_monitor, get, legacy_ui_size, lod_hold, lod_say, menu, parse, parse_scale_env, put,
         state, test_globals,
     };
 
@@ -2283,6 +2324,22 @@ mod tests {
             resolution_from_env(&[("LARP_RESOLUTION", Some("1080p"))]),
             Some(("1080p".to_owned(), at("1080p")))
         );
+    }
+
+    /// A 16:10 monitor gets its own size instead of a larger one (his
+    /// 1680x1050 with 1920x1080 in the file); a smaller size, the same one
+    /// and every other monitor stay as asked.
+    #[test]
+    fn a_16_10_monitor_gets_its_own_size() {
+        let s = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. })).unwrap();
+        let fit = |asked, monitor| fit_monitor(s, asked, monitor).map(|c| c.text);
+        assert_eq!(fit(Some((1920, 1080)), (1680, 1050)), Some("1680x1050"));
+        assert_eq!(fit(None, (1680, 1050)), Some("1680x1050"));
+        assert_eq!(fit(Some((3840, 2160)), (1920, 1200)), Some("1920x1200"));
+        assert_eq!(fit(Some((1680, 1050)), (1680, 1050)), None);
+        assert_eq!(fit(Some((1280, 720)), (1680, 1050)), None);
+        assert_eq!(fit(Some((3840, 2160)), (2560, 1440)), None);
+        assert_eq!(fit(Some((1920, 1080)), (1920, 1080)), None);
     }
 
     /// Empty, whitespace-only, or invalid values in a higher-priority variable
