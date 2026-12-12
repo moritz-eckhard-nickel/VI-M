@@ -7410,6 +7410,7 @@ static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 /// Since the last frame-rate line: tables' constant views in the fed
 /// graphics heap read where they are, in the heap view
 /// (`crate::draw`'s `table_constants`).
+#[cfg(feature = "diagnostics")]
 pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Constant views whose bytes are in a buffer on the card
 /// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
@@ -7422,6 +7423,7 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 /// not copied, so in neither count of copies), and those still copied on
 /// the card: of a piece a program was declared to write, with no scratch
 /// memory.
+#[cfg(feature = "diagnostics")]
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
@@ -8362,7 +8364,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Without a published host there are no flights to settle. A CPU fence
+    // wait must neither start nor wait for the creation of the D3D12 device.
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -22920,8 +22924,29 @@ mod timing_switch_tests {
 
 #[cfg(test)]
 mod initialized_host_tests {
-    use super::initialized;
+    use super::{HOST, initialized, late, settle_for_fence};
     use std::sync::OnceLock;
+
+    #[test]
+    fn early_fence_wait_does_not_create_a_host() {
+        const CHILD: &str = "LARP_TEST_EARLY_FENCE_WAIT";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", "host::initialized_host_tests::early_fence_wait_does_not_create_a_host"])
+                .env(CHILD, "1")
+                .env("LARP_GPU_TIMING", "0")
+                .output()
+                .expect("run the fence wait with no host from other tests");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        assert!(late());
+        assert!(HOST.get().is_none());
+        settle_for_fence();
+        assert!(HOST.get().is_none(), "a CPU fence wait initialized D3D12");
+    }
 
     #[test]
     fn optional_lookup_does_not_initialize_the_cell() {

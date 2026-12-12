@@ -105,7 +105,7 @@
 //! [`show`]), never a title address. A build's compacted-size asks are answered [`OFF_SIZE`]
 //! ([`answer_off`]), not left to whatever bytes the title's slot holds.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -165,6 +165,25 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
 const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
 const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+
+/// Build bottom levels that are never updated (the world's, the rehydrated
+/// ones among them) with `PREFER_FAST_TRACE`: rays cross them every frame,
+/// they are built once (larp PR #5498, larp-local; DarlingLucia 3fe09bd,
+/// Krighz). On unless `LARP_RT_FAST_TRACE_STATIC` is `0`/`off`.
+fn fast_trace_static_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_RT_FAST_TRACE_STATIC", "static bottom levels built to be traced fast")
+}
+
+/// `flags` of a level for [`fast_trace_static_blas`]: D3D12 forbids both
+/// preferences together, and a level that is or may be updated keeps its own.
+fn static_trace_flags(top: bool, flags: u32, on: bool) -> u32 {
+    if on && !top && flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+        (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+    } else {
+        flags
+    }
+}
 
 #[inline]
 fn effective_flags(top: bool, raw_flags: u32, fast_tlas: bool, fast_dynamic_blas: bool) -> u32 {
@@ -1197,6 +1216,7 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
     count: usize,
+    buffer_key: impl Fn(&B) -> usize,
 ) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
     I: IntoIterator<
@@ -1218,7 +1238,8 @@ where
 {
     let mut table = Vec::with_capacity(count * 2);
     let mut offsets = Vec::with_capacity(count);
-    let mut buffers = Vec::with_capacity(count);
+    let mut buffers = Vec::new();
+    let mut held_buffers = HashSet::new();
     let mut leases = Vec::with_capacity(count);
     let mut spans = Vec::with_capacity(count);
     let mut ranges = Vec::with_capacity(count);
@@ -1228,7 +1249,10 @@ where
         }
         table.extend_from_slice(&[address, gpu]);
         offsets.push(offset);
-        buffers.push(buffer.clone());
+        // Hold a shared slab once, without AddRef/Release for each BLAS in it.
+        if held_buffers.insert(buffer_key(buffer)) {
+            buffers.push(buffer.clone());
+        }
         if let Some(lease) = lease {
             leases.push(lease.clone());
         }
@@ -1409,7 +1433,7 @@ fn live() -> Arc<Live> {
         return live.clone();
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
+    let (at, table, offsets, buffers, leases, spans, ranges) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1417,9 +1441,7 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        // Build the persistent arrays directly from the map. The old
-        // intermediate tuple Vec cloned every resource and Arc, then
-        // cloned the Arcs again into the arrays below.
+        // Build the persistent arrays directly, in the order of title addresses.
         let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
         let items = m
             .as_ref()
@@ -1437,12 +1459,10 @@ fn live() -> Arc<Live> {
                     s.range.as_ref(),
                 )
             });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
+        let (table, offsets, buffers, leases, spans, ranges) =
+            live_parts(items, count, |r| r.as_raw() as usize);
         (at, table, offsets, buffers, leases, spans, ranges)
     };
-    // (in the order of the title addresses: the map's)
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
     let entries = (table.len() / 2) as u32;
     let gpu = upload_live_tables(&table, &offsets);
     // Without diagnostics, the CPU Vecs are only needed if the GPU buffer could not be made.
@@ -2627,7 +2647,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            job.flags = static_trace_flags(job.top, job.flags & !PERFORM_UPDATE, fast_trace_static_blas());
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -3087,7 +3107,11 @@ fn header(at: u64) -> Result<Header, Refusal> {
     let top = kind == 0;
     Ok(Header {
         top,
-        flags: effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
+        flags: static_trace_flags(
+            top,
+            effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
+            fast_trace_static_blas(),
+        ),
         count,
         descs,
     })
@@ -6299,13 +6323,28 @@ mod live_parts_tests {
                 Some(&ranges[1]),
             ),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3, |r| usize::from(*r));
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn live_parts_holds_shared_slab_once_without_dropping_ranges() {
+        let slab = 7u8;
+        let ranges = [10u8, 20];
+        let items = [
+            (false, 0x10, 0x110, 1, &slab, None::<&u8>, None::<&u8>, Some(&ranges[0])),
+            (false, 0x20, 0x220, 2, &slab, None, None, Some(&ranges[1])),
+        ];
+        let (table, offsets, buffers, _, _, ranges) = live_parts(items, 2, |r| usize::from(*r));
+        assert_eq!(table, [0x10, 0x110, 0x20, 0x220]);
+        assert_eq!(offsets, [1, 2]);
+        assert_eq!(buffers, [7]);
+        assert_eq!(ranges, [10, 20]);
     }
 
     #[test]
@@ -6431,6 +6470,21 @@ mod live_parts_tests {
         assert_eq!(resolve_job_flags(false, 0x25, None), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((true, true))), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((false, false))), (0x05, true));
+    }
+
+    #[test]
+    fn static_bottom_levels_are_built_to_be_traced_fast() {
+        use super::{ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE, static_trace_flags};
+        for raw in 0u32..=0x3F {
+            let out = static_trace_flags(false, raw, true);
+            if raw & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+                assert_eq!(out & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE, "{raw:#x}");
+            } else {
+                assert_eq!(out, raw);
+            }
+            assert_eq!(static_trace_flags(true, raw, true), raw);
+            assert_eq!(static_trace_flags(false, raw, false), raw);
+        }
     }
 
     #[test]

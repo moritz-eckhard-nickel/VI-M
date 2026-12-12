@@ -51,7 +51,11 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 56] = [
+const RUNTIME_ONLY: [&str; 59] = [
+    // VI-M: how the list workers run and how static RT levels are built.
+    "LARP_DEFER_BATCH",
+    "LARP_DEFER_PRIORITY",
+    "LARP_RT_FAST_TRACE_STATIC",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",

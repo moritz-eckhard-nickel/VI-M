@@ -4875,8 +4875,11 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // larp: m_ListsCount, not 0 as released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for
+    // the same function (larp PR #3700, Pop993). From 0, a heap with no room walked every free block,
+    // each too small, before it said so. Results are the same.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 

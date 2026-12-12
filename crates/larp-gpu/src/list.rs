@@ -206,7 +206,13 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let queued = unsafe { &(*this.cast::<List>()).queued };
     let len = queued.push(Box::new(f));
     if crate::perf_flags::defer_worker() {
-        workers::schedule(this);
+        // VI-M 50: a worker is woken for a batch, not for each command: one
+        // that keeps up was woken again and again for a handful. What stays
+        // below a batch runs in the list's next `drain` (its close at the
+        // latest), in order as ever.
+        if len >= workers::batch() {
+            workers::schedule(this);
+        }
         // Backpressure: a title thread that records faster than the workers
         // run its list stops and runs the queue itself (counted by this
         // line in the "list queues" report), so a queue never holds more
@@ -336,7 +342,11 @@ mod stats {
     static RUNS: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn queued(len: usize) {
-        LONGEST.fetch_max(len as u64, Relaxed);
+        // (Read first: every command of every thread comes by here, and a
+        // write takes the line from the others.)
+        if LONGEST.load(Relaxed) < len as u64 {
+            LONGEST.fetch_max(len as u64, Relaxed);
+        }
     }
 
     pub(super) fn worker_ran(took: std::time::Duration) {
@@ -397,8 +407,51 @@ mod workers {
         pool.wake.notify_one();
     }
 
+    /// How many commands a list holds before a worker is asked to run them:
+    /// `LARP_DEFER_BATCH` (1 to 4096, default 64; 1 = at each command).
+    pub(super) fn batch() -> usize {
+        static BATCH: OnceLock<usize> = OnceLock::new();
+        *BATCH.get_or_init(|| {
+            let batch = batch_of(std::env::var("LARP_DEFER_BATCH").ok().as_deref());
+            tracing::info!(batch, "perf: commands a list queues before a worker is woken (LARP_DEFER_BATCH)");
+            batch
+        })
+    }
+
+    pub(super) fn batch_of(value: Option<&str>) -> usize {
+        value.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=4096).contains(n)).unwrap_or(64)
+    }
+
+    /// The workers' thread priority, `LARP_DEFER_PRIORITY`: `normal`,
+    /// `above` or `highest`. The title's job threads run at highest; on a
+    /// full processor a worker at normal keeps a list's lock and waits for a
+    /// core, and the submission waits for it (after larp PR #6004, yahiake,
+    /// which raises the title's own recording threads: here the workers do
+    /// that work).
+    pub(super) fn priority_of(value: Option<&str>) -> i32 {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("normal" | "0" | "off") => 0,
+            Some("highest" | "2") => 2,
+            _ => 1,
+        }
+    }
+
+    fn raise() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let level = priority_of(std::env::var("LARP_DEFER_PRIORITY").ok().as_deref());
+        SAID.call_once(|| tracing::info!(level, "perf: the list workers' thread priority (LARP_DEFER_PRIORITY)"));
+        if level != 0 {
+            // SAFETY: this thread's own pseudo handle.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(level));
+            }
+        }
+    }
+
     fn run() {
         larp_tracy::title_thread_name("larp: list worker");
+        raise();
         let pool = pool();
         loop {
             let this = {
@@ -419,6 +472,18 @@ mod workers {
             super::stats::worker_ran(started.elapsed());
             crate::object::release_boxed::<List>(this);
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_setting_tests {
+    use super::workers::{batch_of, priority_of};
+
+    #[test]
+    fn batch_and_priority_read_their_values() {
+        assert_eq!([None, Some(""), Some("0"), Some("9999"), Some("x")].map(batch_of), [64; 5]);
+        assert_eq!([Some("1"), Some(" 256 ")].map(batch_of), [1, 256]);
+        assert_eq!([None, Some("above"), Some("normal"), Some("HIGHEST")].map(priority_of), [1, 1, 0, 2]);
     }
 }
 
