@@ -1314,7 +1314,13 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         queued: Default::default(),
-        kept: Default::default(),
+        kept: {
+            let kept = Kept::default();
+            if crate::perf_flags::defer_record() {
+                kept.keep(&[pipeline]);
+            }
+            kept
+        },
         scheduled: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
@@ -1386,6 +1392,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     drain(this);
     // SAFETY: the title passes one of our lists.
     unsafe { &(*this.cast::<List>()).kept }.release_all();
+    // The initial pipeline is named by queued draws as any other set later.
+    keep(this, &[pipeline]);
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);

@@ -8216,6 +8216,21 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// Whether the swap chain's buffers may be made again: frame generation's
+/// lists must have run, or they may still name a buffer. Said for the first
+/// few refusals and then at each doubling (larp PR #2438, RedactedMule).
+fn before_resize_ready(frame: u64) -> bool {
+    if crate::dlssfg::before_resize() {
+        return true;
+    }
+    static NOT_YET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NOT_YET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(frame, times = n, "swap chain: buffers not made again yet, frame generation's lists still run");
+    }
+    false
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
@@ -12099,11 +12114,18 @@ impl Host {
     }
 
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        let list = list.cast()?;
+        // A signal that fails after the run counts as sent: the caller must
+        // neither reuse nor release what the card may still run (larp PR
+        // #2438, RedactedMule).
         // SAFETY: a closed list, our queue and the caller's fence.
-        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+        let signalled = self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
+            queue.ExecuteCommandLists(&[Some(list)]);
             queue.Signal(fence, value)
-        })?;
+        });
+        if let Err(e) = signalled {
+            tracing::warn!(error = %e, "own list: sent with no signal after it; kept");
+        }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
     }
@@ -19478,7 +19500,9 @@ impl Host {
             // swap chain / back buffers so a reused COM pointer can never hit
             // a stale cached RTV (`self.presenter` is locked throughout).
             invalidate_target_views();
-            crate::dlssfg::before_resize();
+            if !before_resize_ready(frame) {
+                return None;
+            }
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
             window_destroyed(p.hwnd.0);
@@ -19501,7 +19525,9 @@ impl Host {
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
             p.present_flights.clear();
-            crate::dlssfg::before_resize();
+            if !before_resize_ready(frame) {
+                return None;
+            }
             crate::slfg::resizing();
             let buffer_count = buffers();
             // SAFETY: no back buffer is held; every submission was waited for.
