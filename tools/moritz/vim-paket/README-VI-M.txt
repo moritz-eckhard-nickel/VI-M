@@ -1,4 +1,4 @@
-VI-M 48 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
+VI-M 50.1 - lokaler Fork (larp + VIctory-NVIDIA-M). Nur lokal, nirgends hochladen.
 
 Starten:   series-s.cmd  (wie bisher bei larp, Series-S-Modus)   oder   series-x.cmd
            Der erste Start fragt in einem Fenster, wo das Spiel liegt (der Ordner mit
@@ -7,11 +7,16 @@ Menue:     F1 (F10 geht auch). Controller: View+Menu, beim DualShock Share+Optio
 Werte:     F9 zeigt Bildzeit und VRAM.
 Log:       logs\play-DATUM_UHRZEIT-series-s.log, fuer jeden Lauf eine eigene Datei.
 
-VI-M 49 Test (12.12. nachts): RT aus mit richtigem Licht, Schutz gegen Abstuerze.
-  - VI-M-49-RT-aus-starten.cmd: ohne Raytracing, Raeume bekommen Ersatz-Licht (aus DarlingLucia).
-  - VI-M-49-starten.cmd: mit Raytracing.
+VI-M 50.1 (12.12.): larp komplett auf dem neuesten Stand, 1680x1050 immer.
+  - Start: VI-M-50.1-starten.cmd. Raytracing ist an.
+  - Das Spiel rechnet immer genau 1680x1050 (dein Monitor). Andere Groesse:
+    set VIM_LARP_RESOLUTION=1920x1080 im Starter.
+  - Menues und HUD passen ganz ins Bild, links und rechts fehlt nichts mehr.
+  - Weniger CPU-Arbeit beim Aufnehmen und beim Fahren, Schutz gegen Abstuerze aus 49.
   - Deutsch: im Spiel einmal Settings > Interface > Language > Deutsch.
-  - Der erste Start baut Shader und Pipelines neu. Zurueck: VI-M-48-starten.cmd.
+  - Zurueck: VI-M-49-starten.cmd (rechnet 1920x1080).
+
+VI-M 49 Test (12.12. nachts): Schutz gegen Abstuerze. VI-M-49-starten.cmd, Raytracing an.
 
 VI-M 48 (12.12. nachts): larp neu + Teile aus vodka, DarlingLucia, Delusion, Revive.
   - Spiel auf Deutsch (Menues, Untertitel). Zurueck: set VIM_LARP_GAME_LANGUAGE=system im Starter.

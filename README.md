@@ -9,8 +9,8 @@ first and picture quality second.
 VI-M is not affiliated with or endorsed by the game's developer or publisher, and it is not an
 official LarpCity release.
 
-Current version: **VI-M 48** (tag `vim-48`). `main` already holds **VI-M 49 as a test build** (tag `vim-49-test1`):
-it is being played, its test suite, Clippy and long runs are still to come ([notes](docs/moritz/VI-M-49.md)).
+Current version: **VI-M 50.1** (tag `vim-50.1`), level with larp `main` at 85c5af108 (0 commits behind)
+([notes](docs/moritz/VI-M-50.md)).
 
 ---
 
@@ -37,6 +37,8 @@ Experiments that are not in the main line yet live on their own tags (for exampl
 
 | Tag | What |
 |---|---|
+| `vim-50.1` | the interface fits the width of a 16:10 monitor (nothing cut off at the sides); each version brings its own replacement shaders |
+| `vim-50` | larp main merged whole, up to 85c5af108 (327 commits; shader rebuild); a 16:10 monitor always runs at its own size (1680x1050, 1920x1200); list workers woken per batch and run above normal (after larp #6004); static RT levels built to trace fast (#5498); decoded zlib kept in the streaming store (#3629); released textures' views go at once (after #4831, without its deadlock); #3700, #6123, #6124, #5018 |
 | `vim-49-test1` | test build: with `LARP_RT=off` a stand-in for the indirect light, reflections and room air (DarlingLucia v2.4.3, larp #3083, #4576); guards against NVIDIA driver crashes (larp #2438, #5497 off on NVIDIA, a minidump on a crash); larp main merged up to 82aecdd6a (shader and pipeline rebuild) |
 | `vim-48` | larp main merged up to 6827bce9a (19 commits, shader fixes: ~1 h rebuild) and PR #6026; water halo fix from vodka 79a6612; RT prebuild-size cache and mouse-wheel scope zoom from DarlingLucia; mouse swipe blend and EcoQoS off from Delusion; game language `LARP_GAME_LANGUAGE` (de-DE in VI-M's launcher) |
 | `vim-48exp1` | vim-48 + title thread priority cap on <=12 threads (vodka a89d025, MiniXS #501) + lock-free title memory reads (Revive 26093dd, #58, Szabolcs05) |
@@ -116,5 +118,9 @@ The light with ray tracing off (VI-M 49) is **Praisser**'s from DarlingLucia v2.
 **beloooo** (VIctory-Belobug-AMD), **lobomfz** (VIctory-xmem #186), **ReTerryDavis** (ReVIctory), **HUAXIANs**
 (VIctory-RTX) and **avatarmanz** (VIctory-7900XTX), with pieces of **Dan** (larp #3083, #3084) and **iguessrob**
 (larp #4576). The frame generation lifetime fixes are **RedactedMule**'s (larp #2438).
+
+VI-M 50 carries work of **yahiake** and **Psy4Jok3r** (larp #6004, #3751), **larp-local** (#5498), **Pop993** (#3700),
+**Logan** (#6123, #6124), **stpwin** (#5018), **byburak3525** and **Altroo** (#3629), **ZorionTen** (#4831), and an idea of
+**larpneo** (aa60a1f).
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
