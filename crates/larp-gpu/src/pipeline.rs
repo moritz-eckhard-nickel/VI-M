@@ -145,6 +145,12 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The container's bytes, as the title passed them (the RT-off stand-in
+    /// looks for the program's name in them, `crate::ambient::light_at`).
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (indicating the console's ray-tracing structure builder).
     pub(crate) fn is_builder_spilled(&self) -> bool {

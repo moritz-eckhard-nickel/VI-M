@@ -5390,7 +5390,9 @@ impl State {
             Some((desc, slot, offset, table, resource, view))
         };
         let at = match role {
-            Role::Resolve => LIGHT,
+            // The Series S checkerboard resolve writes it further on (larp PR
+            // #3083, Dan, dedfcfd21).
+            Role::Resolve => p.stages.first().map_or(LIGHT, |s| crate::ambient::light_at(s.shader.container())),
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Alpha => ALPHA,

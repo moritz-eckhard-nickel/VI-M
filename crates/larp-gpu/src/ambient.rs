@@ -3,7 +3,7 @@
 // (VIctory-Belobug-AMD), lobomfz/VIctory-xmem PR #186 (alpha volume),
 // ReTerryDavis/ReVIctory (40b5f9c, cac3d3c: interior stencil), HUAXIANs/VIctory-RTX
 // (e49340b: clean/chroma scrub), avatarmanz/VIctory-7900XTX (b4ba4bb, 9576c45: settle),
-// and Dan's larp PRs #3083/#3084.
+// and Dan's larp PRs #3083/#3084 (dedfcfd21: Series S checkerboard resolve, `light_at`).
 // VI-M: active only with `LARP_RT=off` (`crate::rt::off()`, larp PR #676); with RT on
 // nothing here runs.
 
@@ -143,6 +143,17 @@ fn tails<'a>(container: &'a [u8], prefix: &'static [u8]) -> impl Iterator<Item =
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// [`LIGHT`] in the Series S checkerboard resolve
+/// (`CS_ScreenProbes_TemporalResolve_CB_*`), which writes it further on
+/// (larp PR #3083, Dan, dedfcfd21).
+pub(crate) const LIGHT_CHECKERBOARD: (u8, u32) = (1, 184);
+
+/// Where the resolve in `container` writes the diffuse light.
+pub(crate) fn light_at(container: &[u8]) -> (u8, u32) {
+    const CB: &[u8] = b"CS_ScreenProbes_TemporalResolve_CB_";
+    if container.windows(CB.len()).any(|w| w == CB) { LIGHT_CHECKERBOARD } else { LIGHT }
+}
+
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
@@ -2341,6 +2352,13 @@ mod tests {
         assert_eq!(parse_air("2.0"), 2.0);
         assert_eq!(parse_air("-1"), 0.0);
         assert_eq!(parse_air("nan"), 0.0);
+    }
+
+    #[test]
+    fn checkerboard_resolve_writes_its_light_further_on() {
+        assert_eq!(light_at(b"..CS_ScreenProbes_TemporalResolve_CB_1f2e3d4c_Wrapped.."), LIGHT_CHECKERBOARD);
+        assert_eq!(light_at(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), LIGHT);
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_CB_1f2e3d4c_Wrapped.."), Some(Role::Resolve));
     }
 
     #[test]
