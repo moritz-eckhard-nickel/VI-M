@@ -1055,7 +1055,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = workers();
+        // larp: no more than four on a host that shares its memory with the card.
+        let workers = if larp_gpu::host_is_uma() && std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
+            workers().min(4)
+        } else {
+            workers()
+        };
         let priority = priority();
         let started = (0..workers)
             .filter(|i| {

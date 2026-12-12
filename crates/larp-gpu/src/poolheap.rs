@@ -607,7 +607,7 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
-fn castable_info(
+pub(crate) fn castable_info(
     device: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Device12>,
     desc: &D3D12_RESOURCE_DESC,
     casts: &[u32],

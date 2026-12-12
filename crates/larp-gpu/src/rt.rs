@@ -245,7 +245,7 @@ struct Ready {
 struct Copies {
     /// The pool, held for the process's life (the passes and binds use `gpu`): a reserved
     /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
-    _pool: ID3D12Resource,
+    pool: ID3D12Resource,
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
@@ -474,7 +474,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { pool, gpu, triangles, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -2740,7 +2740,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (pre_targets, pre_len) = pre_copy_uav_targets(
             &from_resource,
             &resource,
-            copy_positions.then_some(&ready.copies._pool),
+            copy_positions.then_some(&ready.copies.pool),
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
         l.note_rt_write();
@@ -2772,7 +2772,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
             if copy_positions {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies.pool)]);
             } else {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
@@ -3484,26 +3484,6 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
 }
 
-/// Whether a top-level instance dispatch writing into `_pool` at `array_at` needs a UAV
-/// barrier on `_pool` beforehand.
-///
-/// The first top-level dispatch of a batch always emits one (ordering behind any earlier
-/// dispatch on this command list that read `_pool`). Subsequent top-level dispatches in the
-/// same batch write disjoint `Range` slices of `_pool` and can overlap on the GPU unless a
-/// later dispatch targets the same `array_at` offset again.
-fn needs_pool_barrier(emitted: &mut bool, seen_arrays: &mut Vec<u64>, array_at: u64) -> bool {
-    let repeated = seen_arrays.contains(&array_at);
-    if !repeated {
-        seen_arrays.push(array_at);
-    }
-    if !*emitted {
-        *emitted = true;
-        true
-    } else {
-        repeated
-    }
-}
-
 /// Whether all keys extracted from `items` are pairwise distinct without
 /// allocating for batches of up to 32 elements.
 fn all_distinct_by<T>(items: &[T], key: impl Fn(&T) -> u64) -> bool {
@@ -3696,8 +3676,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array.
     let mut tables: Vec<(usize, (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>))> = Vec::new();
     let mut cached_live: Option<Arc<Live>> = None;
-    let mut pool_barrier_emitted = false;
-    let mut seen_arrays: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3752,7 +3730,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, &live.table, &live.offsets);
         let array_gpu = ready.copies.gpu + array.at;
-        let need_barrier = needs_pool_barrier(&mut pool_barrier_emitted, &mut seen_arrays, array.at);
         // SAFETY: an open list, live buffers; root signature, table/offsets SRVs and counts UAV
         // were bound once above for this batch.
         unsafe {
@@ -3761,11 +3738,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it. Distinct top levels in this batch write disjoint slices of `_pool`.
-            if need_barrier {
-                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
-            }
+            // The array and counts may be written again in place: order writes into
+            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
+            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -3774,11 +3749,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + if tables.is_empty() { 0 } else { 2 });
-        if !tables.is_empty() {
-            barriers.push(uav_barrier_for(&ready.counts));
-            barriers.push(uav_barrier_for(&ready.copies._pool));
-        }
+        let mut barriers = Vec::with_capacity(written.len() + 2);
+        barriers.push(uav_barrier_for(&ready.copies.pool));
+        barriers.push(uav_barrier_for(&ready.counts));
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -4502,7 +4475,7 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
+                // SAFETY: a borrowed pointer; the barrier never releases it.
                 pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
@@ -4514,7 +4487,7 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 /// copy dispatch in [`copied`]: always `from`, `dest` when distinct from `from`
 /// (ordering against prior reads/writes to a reused destination buffer on the
 /// same list), and `pool` when the positions copy dispatch runs (RAW/WAR on
-/// `ready.copies._pool`).
+/// `ready.copies.pool`).
 fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
     let mut out = [from; 3];
     let mut len = 1;
@@ -4589,7 +4562,15 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
             String::from_utf8_lossy(b).into_owned()
         });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
+        if crate::host::on_wine() {
+            tracing::warn!(
+                what,
+                errors = text.unwrap_or_default(),
+                "host ray tracing: a pass of ours does not compile (under Wine/Proton, install native d3dcompiler_47.dll e.g. via `winetricks d3dcompiler_47`)"
+            );
+        } else {
+            tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
+        }
         return None;
     }
     let code = code?;
@@ -6276,7 +6257,7 @@ mod meshlet_bounds_tests {
 #[cfg(test)]
 mod live_parts_tests {
     use super::{
-        all_distinct_by, live_parts, live_table_layout, needs_pool_barrier, next_table, resolve_job_flags,
+        all_distinct_by, live_parts, live_table_layout, next_table, resolve_job_flags,
     };
 
     #[test]
@@ -6413,21 +6394,6 @@ mod live_parts_tests {
         assert_eq!(tot17 % 256, 0);
         assert!(off17 >= 34 * 8);
         assert!(tot17 >= off17 + 17 * 4);
-    }
-
-    #[test]
-    fn needs_pool_barrier_skips_disjoint_arrays_and_re_barriers_duplicates() {
-        let mut emitted = false;
-        let mut seen = Vec::new();
-        // First dispatch in the batch always barriers against prior list work.
-        assert!(needs_pool_barrier(&mut emitted, &mut seen, 0x1000));
-        // Disjoint arrays in the same batch can run in parallel.
-        assert!(!needs_pool_barrier(&mut emitted, &mut seen, 0x2000));
-        assert!(!needs_pool_barrier(&mut emitted, &mut seen, 0x3000));
-        // Rewriting the same array offset in the same batch requires ordering.
-        assert!(needs_pool_barrier(&mut emitted, &mut seen, 0x2000));
-        // Another fresh disjoint array needs no barrier.
-        assert!(!needs_pool_barrier(&mut emitted, &mut seen, 0x4000));
     }
 
     #[test]
